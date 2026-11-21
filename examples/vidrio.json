@@ -1,0 +1,49 @@
+{
+  "name": "vidrio",
+  "environment": {"preset": "sky", "rotation": 200, "background": true},
+  "materials": [
+    {"name": "vidrio", "color": "#ffffff", "roughness": 0, "transmission": 1},
+    {"name": "botella", "color": "#ffffff", "roughness": 0.02, "transmission": 1,
+     "attenuation_color": "#3fae5a", "attenuation_distance": 0.12},
+    {"name": "esmerilado", "color": "#ffffff", "roughness": 0.35, "transmission": 1},
+    {"name": "agua", "color": "#ffffff", "roughness": 0, "transmission": 1, "ior": 1.33,
+     "attenuation_color": "#9fd4ff", "attenuation_distance": 0.5},
+    {"name": "ventana", "color": "#e8f4ff", "roughness": 0, "transmission": 1, "thickness": 0},
+    {"name": "madera", "color": "#a87a52", "roughness": 0.55},
+    {"name": "naranja", "color": "#e8731c", "roughness": 0.45}
+  ],
+  "objects": [
+    {"name": "mesa", "material": "madera", "ops": [
+      {"op": "cube", "size": [2.4, 0.04, 1.0], "center": [0, -0.02, 0]}
+    ]},
+    {"name": "bola", "material": "vidrio", "smooth_angle": 60, "ops": [
+      {"op": "sphere", "radius": 0.16, "segments": 64, "rings": 32, "center": [-0.68, 0.16, 0.12]}
+    ]},
+    {"name": "botella", "material": "botella", "smooth_angle": 50, "ops": [
+      {"op": "lathe", "segments": 48, "points": [
+        [0.0, 0.0], [0.09, 0.0], [0.1, 0.02], [0.1, 0.3], [0.08, 0.36], [0.035, 0.42],
+        [0.03, 0.52], [0.035, 0.53], [0.0, 0.53]
+      ], "center": [-0.3, 0, -0.1]}
+    ]},
+    {"name": "vaso", "material": "vidrio", "smooth_angle": 50, "ops": [
+      {"op": "lathe", "segments": 48, "points": [
+        [0.0, 0.0], [0.06, 0.0], [0.07, 0.2], [0.064, 0.2], [0.055, 0.012], [0.0, 0.012]
+      ], "center": [0.12, 0, 0.15]}
+    ]},
+    {"name": "agua", "material": "agua", "smooth_angle": 50, "ops": [
+      {"op": "lathe", "segments": 48, "points": [
+        [0.0, 0.013], [0.0549, 0.013], [0.0605, 0.13], [0.0, 0.13]
+      ], "center": [0.12, 0, 0.15]}
+    ]},
+    {"name": "cubo", "material": "esmerilado", "ops": [
+      {"op": "cube", "size": [0.22, 0.22, 0.22], "center": [0.5, 0.11, -0.05]}
+    ]},
+    {"name": "cristal", "material": "ventana", "rotation": [0, -20, 0], "position": [0.8, 0.2, 0.22], "ops": [
+      {"op": "cube", "size": [0.3, 0.4, 0.006], "center": [0, 0, 0]}
+    ]},
+    {"name": "naranja", "material": "naranja", "smooth_angle": 60, "ops": [
+      {"op": "sphere", "radius": 0.07, "segments": 24, "rings": 12, "center": [-0.05, 0.07, -0.3]}
+    ]}
+  ],
+  "cameras": [{"name": "bodegon", "position": [0.05, 0.62, 3.1], "target": [0.05, 0.2, 0], "fov": 36}]
+}

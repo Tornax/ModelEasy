@@ -155,6 +155,34 @@ fn material_json(name: &str, color: Color, metallic: f32, roughness: f32, opacit
     m
 }
 
+/// Transmisión, índice de refracción y volumen del material como
+/// extensiones de glTF. `auto` es el grosor de los objetos que lo usan.
+fn optics_extensions(value: &mut Value, m: &modeleasy_core::Material, auto: Option<f32>) {
+    let mut ext = serde_json::Map::new();
+    if m.ior != 1.5 {
+        ext.insert("KHR_materials_ior".into(), json!({"ior": m.ior}));
+    }
+    if m.transmission > 0.0 {
+        ext.insert("KHR_materials_transmission".into(), json!({"transmissionFactor": m.transmission}));
+        let thickness = m.thickness.or(auto).unwrap_or(0.0);
+        if thickness > 0.0 {
+            let mut volume = json!({"thicknessFactor": thickness});
+            if let Some(c) = m.attenuation_color {
+                volume["attenuationColor"] = json!(c.linear());
+                volume["attenuationDistance"] = json!(m.attenuation_distance.unwrap_or(1.0));
+            }
+            ext.insert("KHR_materials_volume".into(), volume);
+        }
+    }
+    if ext.is_empty() {
+        return;
+    }
+    match value.get_mut("extensions").and_then(Value::as_object_mut) {
+        Some(existing) => existing.extend(ext),
+        None => value["extensions"] = Value::Object(ext),
+    }
+}
+
 /// `uv_transform` (v hacia arriba) como KHR_texture_transform, que trabaja
 /// con el origen de la UV arriba: s' = offset + R·S·s con R = [[c, s], [-s, c]].
 fn khr_transform(t: &modeleasy_core::UvTransform) -> Value {
@@ -409,6 +437,19 @@ pub fn write_glb_with(
     // Mapas horneados por objeto original, y sus texturas (normal, ao, color) ya escritas.
     let bakes = modeleasy_geom::bake::bake_scene(doc, scene, None)?;
     let mut bake_textures: HashMap<usize, [Option<usize>; 3]> = HashMap::new();
+    // Grosor de cada material que transmite (KHR_materials_volume): la menor
+    // medida de las mallas que lo usan, en sus coordenadas.
+    let mut thickness: HashMap<String, f32> = HashMap::new();
+    for o in &scene.objects {
+        let Some((lo, hi)) = o.mesh.bbox() else { continue };
+        let size = (hi - lo).min_element() as f32;
+        for name in o.mesh.material_names.iter().chain(o.material.as_ref()) {
+            if doc.material(name).is_some_and(|m| m.transmission > 0.0) && size > 0.0 {
+                let t = thickness.entry(name.clone()).or_insert(size);
+                *t = t.min(size);
+            }
+        }
+    }
     let mut materials: Vec<Value> = Vec::new();
     let mut material_index: HashMap<String, usize> = HashMap::new();
     // Material de unas caras; con `bake` (objeto original horneado), una copia con sus mapas.
@@ -480,6 +521,7 @@ pub fn write_glb_with(
                         }
                     }
                 }
+                optics_extensions(&mut value, m, thickness.get(&m.name).copied());
                 value
             }
             None => material_json("default", Color::GRAY, 0.0, 0.6, 1.0, None),
@@ -578,7 +620,9 @@ pub fn write_glb_with(
                 .map(|t| {
                     let name = tri_material_name(o, tm.tri_material[t]);
                     let m = name.as_deref().and_then(|n| doc.material(n));
-                    m.is_none_or(|m| m.texture.is_none()).then(|| palette.add(tri_colors(&tm, t, m)))
+                    // Lo que transmite lleva sus extensiones: va con su material.
+                    m.is_none_or(|m| m.texture.is_none() && m.transmission == 0.0 && m.ior == 1.5)
+                        .then(|| palette.add(tri_colors(&tm, t, m)))
                 })
                 .collect();
             tri_cells.insert(key.clone(), cells);
@@ -1097,7 +1141,13 @@ pub fn write_glb_with(
         used.push("MSFT_lod");
     }
     let text = serde_json::to_string(&materials).unwrap_or_default();
-    for ext in ["KHR_texture_transform", "KHR_materials_emissive_strength"] {
+    for ext in [
+        "KHR_texture_transform",
+        "KHR_materials_emissive_strength",
+        "KHR_materials_transmission",
+        "KHR_materials_ior",
+        "KHR_materials_volume",
+    ] {
         if text.contains(ext) {
             used.push(ext);
         }
@@ -1670,6 +1720,56 @@ mod tests {
     fn json_chunk(bytes: &[u8]) -> Value {
         let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         serde_json::from_slice(&bytes[20..20 + len]).unwrap()
+    }
+
+    #[test]
+    fn transmission_goes_as_khr_extensions_and_comes_back() {
+        let doc = Document::from_json(
+            r##"{"name": "t", "materials": [
+                {"name": "vidrio", "color": "#ffffff", "roughness": 0, "transmission": 1,
+                 "attenuation_color": "#40c060", "attenuation_distance": 0.2},
+                {"name": "ventana", "color": "#eef6ff", "transmission": 0.9, "thickness": 0},
+                {"name": "diamante", "color": "#ffffff", "ior": 2.42}],
+            "objects": [
+                {"name": "vaso", "material": "vidrio", "ops": [{"op": "cylinder", "radius": 0.1, "height": 0.3}]},
+                {"name": "cristal", "material": "ventana", "ops": [{"op": "cube", "size": [1, 1, 0.01], "center": [1, 0, 0]}]},
+                {"name": "gema", "material": "diamante", "ops": [{"op": "sphere", "radius": 0.05, "center": [2, 0, 0]}]}]}"##,
+        )
+        .unwrap();
+        let scene = evaluate(&doc).unwrap();
+        // La paleta no junta los que llevan extensiones.
+        let (bytes, _) = write_glb_with(&doc, &scene, GlbOptions { palette: true, ..GlbOptions::default() }).unwrap();
+        let json = json_chunk(&bytes);
+        let used = json["extensionsUsed"].as_array().unwrap();
+        for ext in ["KHR_materials_transmission", "KHR_materials_volume", "KHR_materials_ior"] {
+            assert!(used.contains(&json!(ext)), "{used:?}");
+        }
+        let mat = |name: &str| json["materials"].as_array().unwrap().iter().find(|m| m["name"] == name).unwrap().clone();
+        let glass = &mat("vidrio")["extensions"];
+        assert_eq!(glass["KHR_materials_transmission"]["transmissionFactor"], json!(1.0));
+        // Grosor automático: lo más estrecho del vaso (su diámetro).
+        let thickness = glass["KHR_materials_volume"]["thicknessFactor"].as_f64().unwrap();
+        assert!((thickness - 0.2).abs() < 0.01, "{thickness}");
+        assert!((glass["KHR_materials_volume"]["attenuationDistance"].as_f64().unwrap() - 0.2).abs() < 1e-6);
+        assert!(glass.get("KHR_materials_ior").is_none());
+        // Pared fina: sin volumen.
+        assert!(mat("ventana")["extensions"].get("KHR_materials_volume").is_none());
+        assert!((mat("diamante")["extensions"]["KHR_materials_ior"]["ior"].as_f64().unwrap() - 2.42).abs() < 1e-6);
+
+        // Y el import los recupera.
+        let dir = std::env::temp_dir().join(format!("modeleasy-vidrio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("vidrio.glb");
+        std::fs::write(&path, &bytes).unwrap();
+        let data = modeleasy_geom::import::load(&path).unwrap();
+        let back = |key: &str| data.materials.iter().find(|m| m.key == key).unwrap().clone();
+        let (glass, window, gem) = (back("vidrio"), back("ventana"), back("diamante"));
+        assert_eq!((glass.transmission, glass.thin), (1.0, false));
+        let (color, distance) = glass.attenuation.unwrap();
+        assert!((distance - 0.2).abs() < 1e-6 && (color[1] - Color::from_hex("#40c060").unwrap().linear()[1]).abs() < 1e-4);
+        assert!((window.transmission - 0.9).abs() < 1e-6 && window.thin);
+        assert!((gem.ior - 2.42).abs() < 1e-6 && gem.transmission == 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

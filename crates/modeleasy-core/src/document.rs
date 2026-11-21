@@ -141,6 +141,27 @@ pub struct Material {
     /// 1 = opaco.
     #[serde(default = "one_f32", skip_serializing_if = "is_one_f32")]
     pub opacity: f32,
+    /// Luz que atraviesa el material (vidrio, agua, gemas): 0 = nada, 1 =
+    /// todo. A diferencia de `opacity`, la refracta según `ior` y la tiñe
+    /// con el color.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub transmission: f32,
+    /// Índice de refracción (1.5 vidrio, 1.33 agua, 2.42 diamante): cuánto
+    /// dobla la luz y cuánto refleja de frente.
+    #[serde(default = "default_ior", skip_serializing_if = "is_default_ior")]
+    pub ior: f32,
+    /// Grosor (m) con que los motores aproximan la refracción
+    /// (KHR_materials_volume); sin él, el del objeto. 0 = pared fina: la luz
+    /// pasa sin doblarse (una ventana hecha con un plano).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness: Option<f32>,
+    /// Color que toma la luz tras recorrer `attenuation_distance` metros por
+    /// dentro (vidrio verde, agua azul, zumo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attenuation_color: Option<Color>,
+    /// Metros (1 si no se da).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attenuation_distance: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<Texture>,
     /// Mapa de normales (PNG o JPEG, espacio tangente, verde = +v como en
@@ -168,6 +189,14 @@ pub struct Material {
     /// Desplaza, escala y gira las UV de todas las texturas del material.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv_transform: Option<UvTransform>,
+}
+
+fn default_ior() -> f32 {
+    1.5
+}
+
+fn is_default_ior(x: &f32) -> bool {
+    *x == 1.5
 }
 
 fn half_f32() -> f32 {
@@ -253,6 +282,11 @@ impl Material {
             roughness: default_roughness(),
             emissive: None,
             opacity: 1.0,
+            transmission: 0.0,
+            ior: default_ior(),
+            thickness: None,
+            attenuation_color: None,
+            attenuation_distance: None,
             texture: None,
             normal_map: None,
             metal_rough_map: None,
@@ -267,6 +301,35 @@ impl Material {
     /// El modo de alfa efectivo.
     pub fn alpha(&self) -> AlphaMode {
         self.alpha_mode.unwrap_or(if self.opacity < 1.0 { AlphaMode::Blend } else { AlphaMode::Opaque })
+    }
+
+    /// Pared fina: la luz que lo atraviesa no se dobla.
+    pub fn thin(&self) -> bool {
+        self.thickness == Some(0.0)
+    }
+
+    /// Absorción por metro de cada canal (lineal) de lo que atraviesa su
+    /// volumen, por `attenuation_color` y `attenuation_distance`.
+    pub fn absorption(&self) -> Option<[f32; 3]> {
+        let c = self.attenuation_color.filter(|_| self.transmission > 0.0 && !self.thin())?;
+        let d = self.attenuation_distance.unwrap_or(1.0).max(1e-6);
+        Some(c.linear().map(|x| -x.max(1e-4).ln() / d))
+    }
+
+    /// Modo de alfa en las vistas que no refractan (rasterizadas, visor): lo
+    /// que transmite luz se mezcla como lo transparente.
+    pub fn view_alpha(&self) -> AlphaMode {
+        match self.alpha() {
+            AlphaMode::Opaque if self.transmission > 0.0 => AlphaMode::Blend,
+            mode => mode,
+        }
+    }
+
+    /// Opacidad en esas vistas: la transmisión deja ver lo de detrás (sin
+    /// doblarlo) y queda algo de la superficie para sus reflejos.
+    pub fn view_opacity(&self) -> f32 {
+        let base = if self.alpha() == AlphaMode::Opaque { 1.0 } else { self.opacity.clamp(0.0, 1.0) };
+        base * (1.0 - 0.8 * self.transmission.clamp(0.0, 1.0))
     }
 
     /// Las UV con las que se leen sus texturas.
@@ -1437,6 +1500,18 @@ impl Document {
                     "material '{}': metallic, roughness y opacity van de 0 a 1",
                     m.name
                 ));
+            }
+            if !(0.0..=1.0).contains(&m.transmission) {
+                problems.push(format!("material '{}': transmission va de 0 a 1", m.name));
+            }
+            if !(1.0..=4.0).contains(&m.ior) {
+                problems.push(format!("material '{}': ior va de 1 a 4 (vidrio 1.5)", m.name));
+            }
+            if m.thickness.is_some_and(|t| !(t.is_finite() && t >= 0.0)) {
+                problems.push(format!("material '{}': thickness es 0 (pared fina) o más", m.name));
+            }
+            if m.attenuation_distance.is_some_and(|d| !(d.is_finite() && d > 0.0)) {
+                problems.push(format!("material '{}': attenuation_distance es mayor que 0", m.name));
             }
             if let Some(Err(e)) = m.texture.as_ref().map(Texture::validate) {
                 problems.push(format!("material '{}': texture: {e}", m.name));

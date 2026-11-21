@@ -90,7 +90,8 @@ impl Shade {
 /// Uso del alfa de un material para el shader.
 fn alpha_of(m: &modeleasy_core::Material) -> [f32; 2] {
     use modeleasy_core::AlphaMode;
-    let mode = match m.alpha() {
+    // Lo que transmite luz se mezcla como lo transparente (el visor no refracta).
+    let mode = match m.view_alpha() {
         AlphaMode::Opaque => 0.0,
         AlphaMode::Blend => 1.0,
         AlphaMode::Mask => 2.0,
@@ -98,13 +99,9 @@ fn alpha_of(m: &modeleasy_core::Material) -> [f32; 2] {
     [mode, m.alpha_cutoff]
 }
 
-/// Opacidad que se usa (lo opaco no la usa).
+/// Opacidad que se usa (lo opaco no la usa; la transmisión deja ver detrás).
 fn opacity_of(m: &modeleasy_core::Material) -> f32 {
-    if m.alpha() == modeleasy_core::AlphaMode::Opaque {
-        1.0
-    } else {
-        m.opacity.clamp(0.0, 1.0)
-    }
+    m.view_opacity()
 }
 
 /// Horneado de un objeto: su malla original y los mapas.

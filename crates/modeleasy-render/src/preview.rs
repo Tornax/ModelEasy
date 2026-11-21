@@ -292,6 +292,21 @@ pub(crate) struct Tri {
     pub(crate) alpha: (AlphaMode, f32),
     /// Transformación de las UV del material, para leer sus texturas.
     pub(crate) uvt: Option<modeleasy_core::UvTransform>,
+    /// Índice de refracción (el reflejo de frente de los dieléctricos).
+    pub(crate) ior: f32,
+    /// Luz que lo atraviesa, si transmite.
+    pub(crate) glass: Option<Glass>,
+}
+
+/// Un material que transmite luz: el trazado la refracta y las vistas
+/// rápidas lo mezclan como lo transparente.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Glass {
+    pub(crate) transmission: f32,
+    /// Pared fina: la luz pasa sin doblarse.
+    pub(crate) thin: bool,
+    /// Absorción por metro de cada canal dentro del volumen.
+    pub(crate) absorption: [f32; 3],
 }
 
 impl Tri {
@@ -302,7 +317,7 @@ impl Tri {
 
     /// Se mezcla con lo de detrás.
     pub(crate) fn blends(&self) -> bool {
-        self.alpha.0 == AlphaMode::Blend
+        self.alpha.0 == AlphaMode::Blend || self.glass.is_some()
     }
 }
 
@@ -427,6 +442,21 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
         };
         let default_pbr = pbr_of(obj.material.as_deref());
         let face_pbr: Vec<[f32; 2]> = mesh.material_names.iter().map(|n| pbr_of(Some(n))).collect();
+        let optics_of = |name: Option<&str>| -> (f32, Option<Glass>) {
+            match name.and_then(|n| doc.material(n)) {
+                Some(m) => (
+                    m.ior,
+                    (m.transmission > 0.0).then(|| Glass {
+                        transmission: m.transmission.clamp(0.0, 1.0),
+                        thin: m.thin(),
+                        absorption: m.absorption().unwrap_or([0.0; 3]),
+                    }),
+                ),
+                None => (1.5, None),
+            }
+        };
+        let default_optics = optics_of(obj.material.as_deref());
+        let face_optics: Vec<(f32, Option<Glass>)> = mesh.material_names.iter().map(|n| optics_of(Some(n))).collect();
         let face_materials: Vec<([f32; 3], [f32; 3], f32)> = mesh
             .material_names
             .iter()
@@ -493,6 +523,10 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
                 Some(m) => face_look[m as usize],
                 None => default_look,
             };
+            let (ior, mut glass) = match tm.tri_material[t] {
+                Some(m) => face_optics[m as usize],
+                None => default_optics,
+            };
             if let Some(mask) = highlight {
                 if mask.get(tm.tri_face[t] as usize).copied().unwrap_or(false) {
                     color = HIGHLIGHT;
@@ -500,6 +534,7 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
                     opacity = 1.0;
                     texture = None;
                     alpha.0 = AlphaMode::Opaque;
+                    glass = None;
                 }
             }
             let uv = idx.map(|i| tm.uvs[i as usize]);
@@ -519,6 +554,8 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
                 pbr: tm.tri_material[t].map_or(default_pbr, |m| face_pbr[m as usize]),
                 alpha,
                 uvt,
+                ior,
+                glass,
             });
         }
         if mesh.has_uv() {
@@ -575,6 +612,8 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
                             pbr: [0.0, 1.0],
                             alpha: (AlphaMode::Blend, 0.5),
                             uvt: None,
+                            ior: 1.5,
+                            glass: None,
                         });
                     }
                     for f in &part.faces {
@@ -798,6 +837,11 @@ fn rasterize(
             }
             if tri.alpha.0 == AlphaMode::Mask && !checker_mode && alpha < tri.alpha.1 {
                 continue;
+            }
+            // Lo que transmite se ve como transparente (sin doblar lo de
+            // detrás), como en `Material::view_opacity`.
+            if let Some(g) = tri.glass {
+                alpha *= 1.0 - 0.8 * g.transmission;
             }
             // Lo transparente se mezcla sin tapar lo que quede detrás.
             if !transparent {

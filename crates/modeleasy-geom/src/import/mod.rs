@@ -59,6 +59,13 @@ pub struct FileMaterial {
     pub metallic: f32,
     pub roughness: f32,
     pub opacity: f32,
+    /// Transmisión (KHR_materials_transmission) e índice de refracción.
+    pub transmission: f32,
+    pub ior: f32,
+    /// Transmite sin volumen (pared fina).
+    pub thin: bool,
+    /// Color de absorción en lineal y distancia (KHR_materials_volume).
+    pub attenuation: Option<([f32; 3], f32)>,
     /// Emisión en lineal.
     pub emissive: Option<[f32; 3]>,
     pub image: Option<FileImage>,
@@ -83,6 +90,10 @@ impl FileMaterial {
             metallic: 0.0,
             roughness: 0.6,
             opacity: 1.0,
+            transmission: 0.0,
+            ior: 1.5,
+            thin: false,
+            attenuation: None,
             emissive: None,
             image: None,
             normal: None,
@@ -889,6 +900,15 @@ fn scene_material(
     m.metallic = fm.metallic.clamp(0.0, 1.0);
     m.roughness = fm.roughness.clamp(0.0, 1.0);
     m.opacity = fm.opacity.clamp(0.0, 1.0);
+    m.transmission = fm.transmission.clamp(0.0, 1.0);
+    m.ior = fm.ior.clamp(1.0, 4.0);
+    if m.transmission > 0.0 {
+        m.thickness = fm.thin.then_some(0.0);
+        if let Some((color, distance)) = fm.attenuation {
+            m.attenuation_color = Some(Color::from_linear(color));
+            m.attenuation_distance = Some(distance);
+        }
+    }
     m.emissive = fm.emissive.filter(|e| e.iter().any(|x| *x > 0.0)).map(Color::from_linear);
     m.alpha_mode = fm.alpha_mode;
     m.alpha_cutoff = fm.alpha_cutoff.clamp(0.0, 1.0);

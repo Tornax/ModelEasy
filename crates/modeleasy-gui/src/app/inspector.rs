@@ -1218,6 +1218,9 @@ impl ModelEasyApp {
                     if m.metallic > 0.0 {
                         extra.push_str(&format!(" · metálico {}", fmt_num(m.metallic as f64)));
                     }
+                    if m.transmission > 0.0 {
+                        extra.push_str(&format!(" · transmisión {}", fmt_num(m.transmission as f64)));
+                    }
                     ui.weak(extra);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if w::icon(ui, true, "×", "Borrar el material") {
@@ -1456,6 +1459,45 @@ fn material_fields(ui: &mut Ui, ed: &mut Ed, doc: &mut Document, i: usize) {
         "opacity: 1 = opaco; menos, transparente",
         |ui| w::number_f32(ui, ed, "opacity", &mut m.opacity),
     );
+    row(
+        ui,
+        "Transmisión",
+        "transmission: luz que lo atraviesa refractada (vidrio, agua), teñida por el color; el visor la muestra como transparencia y el render trazado la refracta",
+        |ui| w::number_f32(ui, ed, "transmission", &mut m.transmission),
+    );
+    if m.transmission > 0.0 || m.ior != 1.5 {
+        row(ui, "IOR", "ior: índice de refracción (1.5 vidrio, 1.33 agua, 2.42 diamante)", |ui| {
+            w::number_f32_in(ui, ed, "ior", &mut m.ior, 0.01, 1.0..=4.0)
+        });
+    }
+    if m.transmission > 0.0 {
+        let mut thin = m.thin();
+        row(ui, "Pared fina", "thickness 0: la luz pasa sin doblarse (una ventana hecha con un plano)", |ui| {
+            w::flag(ui, ed, &mut thin, "")
+        });
+        if thin != m.thin() {
+            m.thickness = thin.then_some(0.0);
+        }
+        if !thin {
+            row(ui, "Grosor", "thickness: metros con que los motores aproximan la refracción; sin marcar, el del objeto", |ui| {
+                w::optional(ui, ed, &mut m.thickness, 0.1, |ui, ed, t| {
+                    w::number_f32_in(ui, ed, "thickness", t, 0.005, 0.0001..=100.0)
+                })
+            });
+            row(ui, "Absorción", "attenuation_color: color que toma la luz tras cruzar attenuation_distance metros por dentro", |ui| {
+                w::optional(ui, ed, &mut m.attenuation_color, Color([0.5, 0.8, 0.6]), |ui, ed, c| {
+                    w::color(ui, ed, "attenuation_color", c)
+                })
+            });
+            if m.attenuation_color.is_some() {
+                let mut d = m.attenuation_distance.unwrap_or(1.0);
+                row(ui, "Distancia", "attenuation_distance: metros", |ui| {
+                    w::number_f32_in(ui, ed, "attenuation_distance", &mut d, 0.01, 0.001..=1000.0)
+                });
+                m.attenuation_distance = (d != 1.0).then_some(d);
+            }
+        }
+    }
     row(ui, "Emisión", "emissive: color de luz propia", |ui| {
         w::optional(
             ui,

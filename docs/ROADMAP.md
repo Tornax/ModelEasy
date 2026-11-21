@@ -1,12 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: formas clave en el `import` de escenas `.json`
-(9.4). Un asset de la biblioteca trae la malla base, una forma clave por cada
-una del objeto y sus hijos (las del mismo nombre, juntas) con su peso en reposo,
-y las pistas `shapes` de sus animaciones, como un glTF con morph targets.
+**2026-11-21.** Última tarea: vidrio (9.5). Los materiales tienen
+`transmission`, `ior`, `thickness` (0 = pared fina) y `attenuation_color`/
+`_distance`; el path tracer los refracta con una BSDF dieléctrica GGX y absorbe
+dentro del volumen, y van al `.glb` como `KHR_materials_transmission`/`ior`/
+`volume` (y vuelven con `import`). Ejemplo en `examples/vidrio.json`.
 
-**Siguiente:** `transmission` + `ior` en el path tracer y en el `.glb` (9.5).
+**Siguiente:** sombras en las vistas rápidas y el visor (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -37,6 +38,8 @@ diario completo que había aquí).
   cuádricas de atributos, `bevel` exacto, `apply_scale`, `boolean` con
   `max_aspect`, `convex` con planos de aristas cóncavas y cortes por adelantado, `heat`
   entre piezas que se tocan, pesos `voxel`, formas clave en el `import` de escenas.
+- **Fase 9.5 (parte):** vidrio (`transmission`, `ior`, volumen) en el trazado y
+  en el `.glb`.
 
 ## Pendiente
 
@@ -45,8 +48,6 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.5 Render y exportación**
-- [ ] `transmission` + `ior` en el path tracer (BSDF dieléctrica) y en el `.glb`
-  (`KHR_materials_transmission`/`ior`/`volume`)
 - [ ] Sombras en las vistas rápidas y el visor: luz direccional dominante del cielo
   con mapa de sombras y SSAO; en el `.glb`, como `KHR_lights_punctual`
 - [ ] Suelo que recoge sombras como plano difuso real en los rebotes, y los rayos
@@ -56,6 +57,10 @@ diario completo que había aquí).
   interfaz, three.js `GLTFLoader` en Node y `gltf-validator` de Khronos
 
 ## Decisiones que no conviene repetir
+- Vidrio con volumen: si la luz directa solo llega por los caminos refractados
+  (lo exacto), sus sombras salen negras (las cáusticas del sol no se encuentran
+  muestreando la BSDF); y contar los cruces como rebotes dejaba negra el agua
+  de un vaso con 6 rebotes.
 - Pesos `voxel`: sembrar cada hueso en todos los grupos del volumen (en los
   más cercanos a él) da el costado del torso al brazo que tiene al lado. Y si
   el volumen fuera solo celdas, se unirían las piezas que se acercan a menos de
@@ -151,8 +156,14 @@ diario completo que había aquí).
 - La luz de entorno de las vistas rápidas y del visor no hace sombras ni
   oclusión entre objetos (para eso, la op `ao`, `bake` o `quality` trazada) y
   no va en el `.glb` (glTF no tiene un estándar para ello).
-- El path tracer no refracta (la opacidad es cobertura, como en los motores)
-  ni hace cáusticas nítidas. El suelo que recoge sombras no refleja ni se
+- Vidrio (`transmission`): el trazado no hace cáusticas; las sombras del
+  vidrio dejan pasar la luz recta (teñida y absorbida) solo desde superficies
+  rugosas y el suelo, y un espejo pulido no ve la luz a través de él más que
+  refractando. Los volúmenes no se anidan (el agua dentro de un vaso refracta
+  con su `ior` contra el aire) y el tinte del color se aplica en cada cruce. El
+  visor y las vistas rápidas lo muestran como transparencia, sin refracción. En
+  el `.obj` solo va `Ni`. La opacidad sigue siendo cobertura, como en los
+  motores. El suelo que recoge sombras no refleja ni se
   colorea con la luz rebotada de los objetos (sí con la de los emisivos), y
   los objetos ven por debajo del horizonte el suelo del cielo, no ese suelo.
   Con `draft` (16 muestras) el filtro puede dejar manchas suaves en sombras

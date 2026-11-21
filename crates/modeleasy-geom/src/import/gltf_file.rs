@@ -155,6 +155,29 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
             }
             gltf::material::AlphaMode::Opaque => {}
         }
+        if let Some(t) = m.transmission() {
+            fm.transmission = t.transmission_factor();
+            if t.transmission_texture().is_some() {
+                notes.push("transmissionTexture no se importa (vale transmissionFactor)".into());
+            }
+            match m.volume() {
+                Some(v) => {
+                    fm.thin = v.thickness_factor() <= 0.0;
+                    let (color, distance) = (v.attenuation_color(), v.attenuation_distance());
+                    if distance.is_finite() && distance > 0.0 && color != [1.0; 3] {
+                        fm.attenuation = Some((color, distance));
+                    }
+                    if v.thickness_texture().is_some() {
+                        notes.push("thicknessTexture no se importa".into());
+                    }
+                }
+                // Sin volumen, glTF la trata como pared fina.
+                None => fm.thin = true,
+            }
+        }
+        if let Some(ior) = m.ior().filter(|i| *i >= 1.0) {
+            fm.ior = ior;
+        }
         let strength = m.emissive_strength().unwrap_or(1.0);
         fm.emissive = Some(m.emissive_factor().map(|e| e * strength)).filter(|e| e.iter().any(|x| *x > 0.0));
         let mut image = |tex: gltf::Texture, tex_coord: u32, notes: &mut Vec<String>| -> Option<FileImage> {

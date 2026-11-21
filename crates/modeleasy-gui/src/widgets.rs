@@ -124,6 +124,14 @@ pub fn number_f32(ui: &mut Ui, ed: &mut Ed, field: &str, value: &mut f32) {
     }
 }
 
+/// Un número f32 que se arrastra dentro de `range`.
+pub fn number_f32_in(ui: &mut Ui, ed: &mut Ed, field: &str, value: &mut f32, speed: f64, range: std::ops::RangeInclusive<f64>) {
+    let mut v = *value as f64;
+    if drag_value(ui, ed, field, &mut v, speed) {
+        *value = v.clamp(*range.start(), *range.end()) as f32;
+    }
+}
+
 pub fn integer(ui: &mut Ui, ed: &mut Ed, field: &str, value: &mut u32, min: u32) {
     let r = ui.add_sized(
         [NUM_WIDTH, ui.spacing().interact_size.y],

@@ -87,8 +87,8 @@ una primitiva).
 
 La escena se evalúa en segundo plano: mientras se recalcula una escena pesada
 la ventana sigue respondiendo («Calculando…» en la barra de estado) y se ve la
-última versión. Los materiales con `opacity` menor que 1 se dibujan
-transparentes (ordenados de atrás adelante y por las dos caras), y se ven las
+última versión. Los materiales con `opacity` menor que 1 (o con
+`transmission`) se dibujan transparentes (ordenados de atrás adelante y por las dos caras), y se ven las
 texturas con su relieve y el color por vértice.
 
 **Gizmos.** Con un objeto seleccionado, el visor muestra el gizmo de mover
@@ -383,6 +383,27 @@ En el MCP, `set_material` con `maps`, `alpha_mode`, `alpha_cutoff` y
  "alpha_mode": "mask", "alpha_cutoff": 0.5},
 {"name": "placa_girada", "color": "#b0884a", "normal_map": "assets/placa_normal.png",
  "uv_transform": {"offset": [0.1, 0.25], "scale": [2, 2], "rotation": 45}}
+```
+
+**Vidrio y agua.** `transmission` (0–1) deja pasar la luz refractada según `ior`
+(1.5 vidrio, 1.33 agua, 2.42 diamante) y teñida por el color (usa blanco para
+un vidrio claro); `attenuation_color` es el color que toma tras recorrer
+`attenuation_distance` metros por dentro (vidrio verde, agua azulada) y
+`thickness: 0` hace una pared fina que no dobla la luz (una ventana hecha con un
+plano). El trazado (`quality` draft o final) refracta de verdad con la malla
+(dale `smooth_angle` a las piezas curvas o cada faceta será un prisma); las
+sombras del vidrio dejan pasar la luz recta y teñida, sin cáusticas. El visor y
+las vistas rápidas lo muestran como transparente. Va al `.glb` como
+`KHR_materials_transmission`, `KHR_materials_ior` y `KHR_materials_volume` (con
+el grosor de los objetos que lo usan si no das `thickness`), que leen three.js
+y Blender; Godot y glTFast (Unity) no los importan y `target` lo avisa. En el
+MCP, `set_material` con `transmission`, `ior`, `thickness` y `attenuation:
+{color, distance}`; ejemplo en `examples/vidrio.json`:
+
+```json
+{"name": "botella", "color": "#ffffff", "roughness": 0.02, "transmission": 1,
+ "attenuation_color": "#3fae5a", "attenuation_distance": 0.12},
+{"name": "ventana", "color": "#e8f4ff", "roughness": 0, "transmission": 1, "thickness": 0}
 ```
 
 `export --palette` (o `palette` en la herramienta MCP) lleva el color de cada

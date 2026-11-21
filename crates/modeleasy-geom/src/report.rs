@@ -116,6 +116,17 @@ pub fn scene_summary(doc: &Document, scene: Option<&EvaluatedScene>, with_ops: b
                 if m.opacity < 1.0 {
                     t.push_str(&format!(" opac {}", m.opacity));
                 }
+                if m.transmission > 0.0 {
+                    t.push_str(&format!(" transm {} ior {}", m.transmission, m.ior));
+                    if m.thin() {
+                        t.push_str(" fina");
+                    }
+                    if let Some(c) = m.attenuation_color {
+                        t.push_str(&format!(" absorbe {} a {} m", c.to_hex(), m.attenuation_distance.unwrap_or(1.0)));
+                    }
+                } else if m.ior != 1.5 {
+                    t.push_str(&format!(" ior {}", m.ior));
+                }
                 if m.emissive.is_some() {
                     t.push_str(" emite");
                 }

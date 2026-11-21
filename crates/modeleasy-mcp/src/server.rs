@@ -26,7 +26,7 @@ type ToolResult = Result<String, String>;
 const INSTRUCTIONS: &str = "\
 ModelEasy crea modelos 3D poligonales (juegos, diseño, impresión 3D, renders) a partir de operaciones.
 
-Modelo: una escena es un archivo JSON con MATERIALES (PBR: color, metallic, roughness, emissive, opacity) y \
+Modelo: una escena es un archivo JSON con MATERIALES (PBR: color, metallic, roughness, emissive, opacity; transmission e ior para vidrio y agua) y \
 OBJETOS. Cada objeto tiene transformación (position, rotation en grados XYZ, scale), un padre opcional y una \
 lista de OPERACIONES que construye su malla: primitivas que añaden geometría y ediciones que actúan sobre una \
 selección de caras. Las primitivas etiquetan sus caras (top, bottom, side, front…) y extrude, inset y bisect \
@@ -228,6 +228,19 @@ fn slim_schema(schema: &mut Value) {
 /// Mapas, alfa y transformación de UV de un material, para el resumen.
 fn material_extras(m: &Material) -> String {
     let mut out = String::new();
+    if m.transmission > 0.0 {
+        out += &format!(" transmission {} ior {}", m.transmission, m.ior);
+        match m.thickness {
+            Some(0.0) => out += " pared fina",
+            Some(t) => out += &format!(" thickness {t}"),
+            None => {}
+        }
+        if let Some(c) = m.attenuation_color {
+            out += &format!(" attenuation {} a {} m", c.to_hex(), m.attenuation_distance.unwrap_or(1.0));
+        }
+    } else if m.ior != 1.5 {
+        out += &format!(" ior {}", m.ior);
+    }
     for (field, path) in m.maps() {
         out += &format!(" {} {path}", field.trim_end_matches("_map"));
     }
@@ -361,6 +374,16 @@ pub struct SetMaterialArgs {
     pub emissive: Option<String>,
     /// 1 opaco .. 0 transparente.
     pub opacity: Option<f32>,
+    /// 0..1 luz que lo atraviesa refractada (vidrio, agua; la tiñe color: usa #ffffff). Con caras curvas, smooth_angle.
+    pub transmission: Option<f32>,
+    /// Índice de refracción (1.5 vidrio, 1.33 agua, 2.42 diamante).
+    pub ior: Option<f32>,
+    /// Grosor en m para los motores; 0 = pared fina (no dobla la luz: ventana de un plano); <0 automático.
+    pub thickness: Option<f32>,
+    /// {color, distance=1 m}: color que toma la luz al cruzar distance por dentro; "" la quita.
+    #[serde(default)]
+    #[schemars(schema_with = "texture_schema")]
+    pub attenuation: Option<Value>,
     /// Textura (necesita UV: op uv): {pattern: checker | stripes | tiles | bricks | noise | wood | dots
     /// (mezcla color y color2) | image (PNG/JPEG en image, ruta relativa a la escena, teñida por color:
     /// usa #ffffff), color2, repeat (veces por unidad de UV; 4, o 1 en image), bump=0 (relieve 0-1),
@@ -869,6 +892,36 @@ impl ModelEasyServer {
             }
             if let Some(x) = a.opacity {
                 m.opacity = x;
+            }
+            if let Some(x) = a.transmission {
+                m.transmission = x;
+            }
+            if let Some(x) = a.ior {
+                m.ior = x;
+            }
+            if let Some(x) = a.thickness {
+                m.thickness = (x >= 0.0).then_some(x);
+            }
+            match &a.attenuation {
+                Some(Value::String(t)) if t.is_empty() => {
+                    m.attenuation_color = None;
+                    m.attenuation_distance = None;
+                }
+                Some(Value::Object(o)) => {
+                    for k in o.keys() {
+                        if k != "color" && k != "distance" {
+                            return Err(format!("attenuation: '{k}' no existe (color, distance)"));
+                        }
+                    }
+                    let color = o.get("color").and_then(Value::as_str).ok_or("attenuation necesita color \"#rrggbb\"")?;
+                    m.attenuation_color = Some(parse_color("attenuation.color", color)?);
+                    m.attenuation_distance = match o.get("distance") {
+                        None => None,
+                        Some(d) => Some(d.as_f64().ok_or("attenuation.distance: metros")? as f32),
+                    };
+                }
+                Some(_) => return Err("attenuation: {color, distance} o \"\"".into()),
+                None => {}
             }
             match a.emissive.as_deref() {
                 Some("") => m.emissive = None,
@@ -1648,6 +1701,26 @@ mod tests {
         let doc = Document::load(root.join(p)).unwrap();
         let m = doc.material("placa").unwrap();
         assert!(m.normal_map.is_none() && m.uv_transform.is_none() && m.alpha() == modeleasy_core::AlphaMode::Mask);
+
+        // Vidrio: transmisión, ior, pared fina y absorción.
+        let err = s
+            .set_material(args(json!({"path": p, "name": "vidrio", "color": "#ffffff", "transmission": 1, "ior": 0.5})))
+            .await
+            .unwrap_err();
+        assert!(err.contains("ior va de 1 a 4"), "{err}");
+        let out = s
+            .set_material(args(json!({"path": p, "name": "vidrio", "color": "#ffffff", "transmission": 1, "ior": 1.33,
+                "attenuation": {"color": "#3080ff", "distance": 0.5}})))
+            .await
+            .unwrap();
+        assert!(out.contains("transmission 1 ior 1.33") && out.contains("attenuation #3080ff a 0.5 m"), "{out}");
+        let out = s
+            .set_material(args(json!({"path": p, "name": "vidrio", "thickness": 0, "attenuation": ""})))
+            .await
+            .unwrap();
+        assert!(out.contains("pared fina") && !out.contains("attenuation"), "{out}");
+        let doc = Document::load(root.join(p)).unwrap();
+        assert!(doc.material("vidrio").unwrap().thin());
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -274,6 +274,7 @@ pub fn check(doc: &Document, scene: &EvaluatedScene, target: Target) -> EngineRe
 
     // Materiales.
     let mut transparent: BTreeSet<String> = BTreeSet::new();
+    let mut glass: BTreeSet<String> = BTreeSet::new();
     let mut vertex_color = false;
     for o in &exported {
         let mut names: Vec<&str> = o.mesh.material_names.iter().map(String::as_str).collect();
@@ -281,6 +282,9 @@ pub fn check(doc: &Document, scene: &EvaluatedScene, target: Target) -> EngineRe
         for n in names {
             if doc.material(n).is_some_and(|m| m.opacity < 1.0) {
                 transparent.insert(n.to_string());
+            }
+            if doc.material(n).is_some_and(|m| m.transmission > 0.0) {
+                glass.insert(n.to_string());
             }
         }
         let baked_color =
@@ -292,6 +296,14 @@ pub fn check(doc: &Document, scene: &EvaluatedScene, target: Target) -> EngineRe
         out.push(format!(
             "transparentes ({}): {engine} ordena lo transparente por objeto, no por cara; si dos piezas \
              transparentes se cruzan, sepáralas en objetos",
+            short_list(&list, 6)
+        ));
+    }
+    if !glass.is_empty() && matches!(target, Target::Godot | Target::Unity) {
+        let list: Vec<String> = glass.into_iter().collect();
+        out.push(format!(
+            "transmiten luz ({}): {engine} no importa KHR_materials_transmission, ior ni volume y los \
+             deja opacos; para verlos a través en el juego, baja opacity (blend)",
             short_list(&list, 6)
         ));
     }
@@ -454,7 +466,7 @@ mod tests {
     #[test]
     fn checks_depend_on_the_engine() {
         let (doc, scene) = scene(
-            r##"{"name": "x", "materials": [{"name": "vidrio", "color": "#88ccff", "opacity": 0.4}],
+            r##"{"name": "x", "materials": [{"name": "vidrio", "color": "#88ccff", "opacity": 0.4, "transmission": 0.6}],
             "objects": [
             {"name": "caja.001", "ops": [{"op": "cube"}, {"op": "translate", "offset": [0, 3, 0]}]},
             {"name": "caja_001", "ops": [{"op": "plane"}], "material": "vidrio"},
@@ -471,6 +483,7 @@ mod tests {
         assert!(godot.contains("'caja_001': malla abierta"), "{godot}");
         assert!(godot.contains("'caja.001': el origen queda fuera"), "{godot}");
         assert!(godot.contains("transparentes (vidrio)"), "{godot}");
+        assert!(godot.contains("transmiten luz (vidrio)"), "{godot}");
         assert!(godot.contains("· lod: Godot"), "{godot}");
         assert!(!godot.contains("cizalla"), "{godot}");
 
@@ -482,6 +495,7 @@ mod tests {
         let three = report(&doc, &scene, Target::Threejs);
         assert!(three.contains("caja.001 → caja001"), "{three}");
         assert!(three.contains("userData.collision"), "{three}");
+        assert!(!three.contains("transmiten luz"), "{three}");
 
         let unity = report(&doc, &scene, Target::Unity);
         assert!(!unity.contains("cambia estos nombres"), "{unity}");

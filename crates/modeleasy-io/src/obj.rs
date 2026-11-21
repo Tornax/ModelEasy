@@ -193,7 +193,9 @@ pub fn write_obj(doc: &Document, scene: &EvaluatedScene, path: &Path, unit: f64)
         let lines = texture_lines(&format!("{stem}_{}", sanitize(variant)), &img, use_alpha, &mut images);
         textures.insert(variant.clone(), lines);
     }
-    let mut write_mat = |name: &str, color: Color, roughness: f32, opacity: f32, emissive: Option<Color>| {
+    // Índice de refracción (Ni) de lo que transmite o no es el de por defecto.
+    let ior_of = |m: &modeleasy_core::Material| (m.transmission > 0.0 || m.ior != 1.5).then_some(m.ior);
+    let mut write_mat = |name: &str, color: Color, roughness: f32, opacity: f32, emissive: Option<Color>, ior: Option<f32>| {
         let [r, g, b] = color.0;
         let _ = writeln!(mtl, "newmtl {}", sanitize(name));
         match textures.get(name) {
@@ -211,6 +213,9 @@ pub fn write_obj(doc: &Document, scene: &EvaluatedScene, path: &Path, unit: f64)
         }
         let _ = writeln!(mtl, "Ns {:.1}", (1.0 - roughness).powi(2) * 900.0 + 10.0);
         let _ = writeln!(mtl, "d {opacity:.3}");
+        if let Some(ior) = ior {
+            let _ = writeln!(mtl, "Ni {ior:.3}");
+        }
         if let Some(e) = emissive {
             let [r, g, b] = e.0;
             let _ = writeln!(mtl, "Ke {r:.4} {g:.4} {b:.4}");
@@ -218,15 +223,15 @@ pub fn write_obj(doc: &Document, scene: &EvaluatedScene, path: &Path, unit: f64)
         let _ = writeln!(mtl);
     };
     for m in &doc.materials {
-        write_mat(&m.name, m.color, m.roughness, m.opacity, m.emissive);
+        write_mat(&m.name, m.color, m.roughness, m.opacity, m.emissive, ior_of(m));
     }
     if used_default {
-        write_mat("default", Color::GRAY, 0.6, 1.0, None);
+        write_mat("default", Color::GRAY, 0.6, 1.0, None, None);
     }
     for (variant, base, _) in &variants {
         match base.as_deref().and_then(|b| doc.material(b)) {
-            Some(m) => write_mat(variant, m.color, m.roughness, m.opacity, m.emissive),
-            None => write_mat(variant, Color::GRAY, 0.6, 1.0, None),
+            Some(m) => write_mat(variant, m.color, m.roughness, m.opacity, m.emissive, ior_of(m)),
+            None => write_mat(variant, Color::GRAY, 0.6, 1.0, None, None),
         }
     }
     std::fs::write(path, obj).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -9,6 +9,17 @@
 //! opacidad es cobertura, como en los motores: el rayo atraviesa con
 //! probabilidad 1 - opacity, sin refracción.
 //!
+//! La transmisión (`transmission`, como KHR_materials_transmission) es una
+//! BSDF dieléctrica: reflejo con el Fresnel exacto del `ior` y, debajo,
+//! refracción por microfacetas GGX (Walter 2007) teñida por el color; dentro
+//! del volumen la luz se absorbe según `attenuation_color` (Beer-Lambert).
+//! La pared fina (`thickness` 0) deja pasar la luz recta, como la cobertura
+//! pero teñida, así que también la cruzan los rayos de sombra. Sin
+//! cáusticas, las sombras del vidrio con volumen se aproximan igual: los
+//! rayos de sombra de las superficies rugosas (y del suelo) lo cruzan rectos,
+//! teñidos y absorbidos, y los caminos que desde ellas llegan a la luz
+//! refractando se descartan. Los cruces del vidrio no cuentan como rebotes.
+//!
 //! El suelo (y = 0, o lo más bajo de la escena) solo recoge sombras: su
 //! color es el fondo multiplicado por la luz que le llega con los objetos
 //! entre la luz que le llegaría sin ellos.
@@ -121,38 +132,80 @@ impl TraceScene {
         }
     }
 
-    /// El primer impacto que el rayo no atraviesa (la opacidad decide al azar).
-    fn intersect(&self, prep: &Prepared, o: DVec3, d: DVec3, rng: &mut Rng) -> Option<Hit> {
+    /// La luz que pasa recta por el punto que encontró un rayo `d`: lo que no
+    /// cubre y, en lo que transmite con pared fina (o en todo lo que
+    /// transmite con `volume`), la parte refractada sin doblar y teñida.
+    fn pass(&self, prep: &Prepared, hit: &Hit, d: DVec3, volume: bool) -> DVec3 {
+        let tri = &prep.tris[hit.tri as usize];
+        let glass = tri.glass.filter(|g| !self.checker && (g.thin || volume));
+        if glass.is_none() && (self.checker || tri.alpha.0 == AlphaMode::Opaque) {
+            return DVec3::ZERO;
+        }
+        let a = self.opacity(prep, hit);
+        let mut pass = DVec3::splat(1.0 - a);
+        if let Some(g) = glass {
+            let s = self.surface(prep, hit, d);
+            let f = fresnel_exact(s.ng.dot(-d).abs(), tri.ior as f64);
+            pass += s.albedo * (a * (1.0 - s.metallic) * g.transmission as f64 * (1.0 - f));
+        }
+        pass
+    }
+
+    /// El primer impacto que el rayo no atraviesa (lo que pasa recto decide
+    /// al azar) y el factor por el que se multiplica la luz del camino.
+    fn intersect(&self, prep: &Prepared, o: DVec3, d: DVec3, rng: &mut Rng) -> (Option<Hit>, DVec3) {
         let mut start = o;
         let mut travelled = 0.0;
+        let mut weight = DVec3::ONE;
         for _ in 0..16 {
-            let hit = self.bvh.closest(start, d, f64::INFINITY)?;
-            let opacity = self.opacity(prep, &hit);
-            if opacity >= 1.0 || rng.next() < opacity {
-                return Some(Hit { t: travelled + hit.t, ..hit });
+            let Some(hit) = self.bvh.closest(start, d, f64::INFINITY) else { return (None, weight) };
+            let pass = self.pass(prep, &hit, d, false);
+            let q = luma(pass).clamp(0.0, 1.0);
+            if q <= 0.0 || rng.next() >= q {
+                // Lo que no pasa es la superficie según su cobertura.
+                let hit_weight = self.opacity(prep, &hit) / (1.0 - q);
+                return (Some(Hit { t: travelled + hit.t, ..hit }), weight * hit_weight);
             }
+            weight *= pass / q;
             travelled += hit.t + self.eps;
             start = o + d * travelled;
         }
-        None
+        (None, DVec3::ZERO)
     }
 
-    /// La fracción de luz que pasa de `o` hacia `d` en `max` metros.
-    fn transmittance(&self, prep: &Prepared, o: DVec3, d: DVec3, max: f64) -> f64 {
-        let mut through = 1.0;
+    /// La luz que pasa de `o` hacia `d` en `max` metros y si ha cruzado
+    /// vidrio con volumen. Con `volume`, ese vidrio la deja pasar recta (con
+    /// su absorción por dentro); si no, la tapa.
+    fn transmittance(&self, prep: &Prepared, o: DVec3, d: DVec3, max: f64, volume: bool) -> (DVec3, bool) {
+        let mut through = DVec3::ONE;
         let mut travelled = 0.0;
+        let mut crossed = false;
+        // Dónde entró en cada volumen que absorbe.
+        let mut inside: Option<(f64, DVec3)> = None;
         for _ in 0..16 {
-            let Some(hit) = self.bvh.closest(o + d * travelled, d, max - travelled) else { return through };
-            through *= 1.0 - self.opacity(prep, &hit);
-            if through < 1e-3 {
-                return 0.0;
+            let Some(hit) = self.bvh.closest(o + d * travelled, d, max - travelled) else { return (through, crossed) };
+            let at = travelled + hit.t;
+            through *= self.pass(prep, &hit, d, volume);
+            let tri = &prep.tris[hit.tri as usize];
+            if let Some(g) = tri.glass.filter(|g| volume && !g.thin && !self.checker) {
+                crossed = true;
+                if g.absorption != [0.0; 3] {
+                    if tri.face_n.dot(d) < 0.0 {
+                        inside = Some((at, rgb(g.absorption)));
+                    } else if let Some((start, sigma)) = inside.take() {
+                        through *= (-sigma * (at - start)).exp();
+                    }
+                }
             }
-            travelled += hit.t + self.eps;
+            if through.max_element() < 1e-3 {
+                return (DVec3::ZERO, crossed);
+            }
+            travelled = at + self.eps;
             if travelled >= max {
-                return through;
+                return (through, crossed);
             }
         }
-        0.0
+        (DVec3::ZERO, crossed)
     }
 
     /// El punto de la superficie que encontró un rayo `d`.
@@ -215,6 +268,11 @@ impl TraceScene {
         };
         let emissive = texture.and_then(|t| t.sample_emissive(tuv)).unwrap_or(tri.emissive);
         let rough = rough.clamp(0.04, 1.0);
+        let glass = tri.glass.filter(|_| !self.checker);
+        // Las normales miran hacia fuera: el rayo entra si llega por delante.
+        let entering = tri.face_n == DVec3::ZERO || tri.face_n.dot(d) < 0.0;
+        let ior = (tri.ior as f64).max(1.0);
+        let thin = glass.is_some_and(|g| g.thin);
         Surface {
             p,
             ng,
@@ -223,19 +281,29 @@ impl TraceScene {
             metallic: metallic.clamp(0.0, 1.0),
             alpha: rough * rough,
             emissive: rgb(emissive),
+            transmission: glass.map_or(0.0, |g| g.transmission as f64),
+            eta: if entering || glass.is_none() || thin { ior } else { 1.0 / ior },
+            thin,
+            absorption: glass.map_or(DVec3::ZERO, |g| rgb(g.absorption)),
+            entering,
         }
     }
 
-    /// Luz directa del entorno y de los emisivos en `s` hacia `wo`.
+    /// Luz directa del entorno y de los emisivos en `s` hacia `wo`. En las
+    /// superficies rugosas los rayos de sombra cruzan el vidrio rectos (la
+    /// luz que el camino encontraría refractando se descarta en `path`).
     fn direct(&self, prep: &Prepared, s: &Surface, wo: DVec3, rng: &mut Rng) -> DVec3 {
         let mut out = DVec3::ZERO;
+        let volume = s.rough();
+        // Lo que llega cruzando vidrio solo lo encuentra la luz directa.
+        let weight = |crossed: bool, light: f64, bsdf: f64| if crossed { 1.0 } else { power_heuristic(light, bsdf) };
         let (wi, pdf) = self.env.sample(rng);
         if pdf > 0.0 && wi.dot(s.ng) > 0.0 {
             let (f, pdf_bsdf) = s.eval(wo, wi);
             if f != DVec3::ZERO {
-                let through = self.transmittance(prep, s.offset(wi, self.eps), wi, f64::INFINITY);
-                if through > 0.0 {
-                    out += f * self.sky(wi) * (through * power_heuristic(pdf, pdf_bsdf) / pdf);
+                let (through, crossed) = self.transmittance(prep, s.offset(wi, self.eps), wi, f64::INFINITY, volume);
+                if through != DVec3::ZERO {
+                    out += f * self.sky(wi) * through * (weight(crossed, pdf, pdf_bsdf) / pdf);
                 }
             }
         }
@@ -244,9 +312,9 @@ impl TraceScene {
                 let (f, pdf_bsdf) = s.eval(wo, e.wi);
                 if f != DVec3::ZERO {
                     let max = e.dist * (1.0 - 1e-6) - 2.0 * self.eps;
-                    let through = self.transmittance(prep, s.offset(e.wi, self.eps), e.wi, max);
-                    if through > 0.0 {
-                        out += f * e.radiance * (through * power_heuristic(e.pdf, pdf_bsdf) / e.pdf);
+                    let (through, crossed) = self.transmittance(prep, s.offset(e.wi, self.eps), e.wi, max, volume);
+                    if through != DVec3::ZERO {
+                        out += f * e.radiance * through * (weight(crossed, e.pdf, pdf_bsdf) / e.pdf);
                     }
                 }
             }
@@ -258,15 +326,26 @@ impl TraceScene {
     fn path(&self, prep: &Prepared, mut s: Surface, mut wo: DVec3, bounces: u32, rng: &mut Rng) -> DVec3 {
         let mut out = DVec3::ZERO;
         let mut beta = DVec3::ONE;
-        for depth in 0..bounces.max(1) {
+        // Hasta el primer rebote difuso o rugoso no se recorta la luz (el sol
+        // visto a través de un vidrio o en un espejo es así de brillante).
+        let mut sharp = true;
+        // Absorción del volumen por el que va el camino.
+        let mut medium = DVec3::ZERO;
+        // El último rebote fuera del vidrio fue rugoso (su luz a través del
+        // vidrio la dan los rayos de sombra) y el camino ha refractado desde él.
+        let (mut from_rough, mut caustic) = (false, false);
+        // Los cruces del vidrio no cuentan como rebotes (tienen su propio tope).
+        let mut depth = 0;
+        for step in 0..bounces.max(1) + GLASS_STEPS {
             let direct = beta * self.direct(prep, &s, wo, rng);
-            out += if depth == 0 { direct } else { clamp_firefly(direct) };
-            if depth + 1 >= bounces {
+            out += if sharp { direct } else { clamp_firefly(direct) };
+            if depth + 1 >= bounces || step + 1 >= bounces.max(1) + GLASS_STEPS {
                 break;
             }
-            let Some((wi, weight, pdf)) = s.sample(wo, rng) else { break };
-            beta *= weight;
-            if depth >= 2 {
+            let Some(next) = s.sample(wo, rng) else { break };
+            let wi = next.wi;
+            beta *= next.weight;
+            if step >= 2 {
                 // Ruleta rusa: los caminos que apenas aportan terminan.
                 let q = beta.max_element().min(0.95);
                 if rng.next() >= q {
@@ -274,22 +353,46 @@ impl TraceScene {
                 }
                 beta /= q;
             }
+            if s.volume_glass() {
+                caustic |= from_rough && next.lobe == Lobe::Refraction;
+            } else {
+                depth += 1;
+                from_rough = s.rough() && (next.lobe == Lobe::Diffuse || s.alpha >= ROUGH_ALPHA);
+                caustic = false;
+            }
+            if next.lobe == Lobe::Refraction {
+                medium = if s.entering { s.absorption } else { DVec3::ZERO };
+            }
+            // Lo que solo llega refractando no lo encuentra la luz directa, y
+            // lo que llega refractando desde un rebote rugoso ya lo contó ella.
+            let mis = |light_pdf: f64| match next.lobe {
+                _ if caustic => 0.0,
+                Lobe::Refraction => 1.0,
+                _ => power_heuristic(next.pdf, light_pdf),
+            };
             let o = s.offset(wi, self.eps);
-            match self.intersect(prep, o, wi, rng) {
+            let (hit, factor) = self.intersect(prep, o, wi, rng);
+            beta *= factor;
+            let clamp = |c: DVec3, sharp: bool| if sharp { c } else { clamp_firefly(c) };
+            match hit {
                 None => {
-                    let light = beta * self.sky(wi) * power_heuristic(pdf, self.env.pdf(wi));
-                    out += if depth == 0 { light } else { clamp_firefly(light) };
+                    let light = beta * self.sky(wi) * mis(self.env.pdf(wi));
+                    out += clamp(light, sharp);
                     break;
                 }
                 Some(hit) => {
-                    let next = self.surface(prep, &hit, wi);
-                    if next.emissive != DVec3::ZERO {
-                        let cos = next.ng.dot(-wi).abs();
-                        let light_pdf = self.emitters.pdf(hit.tri, hit.t, cos);
-                        let light = beta * next.emissive * power_heuristic(pdf, light_pdf);
-                        out += if depth == 0 { light } else { clamp_firefly(light) };
+                    if medium != DVec3::ZERO {
+                        beta *= (-medium * hit.t).exp();
                     }
-                    s = next;
+                    let surface = self.surface(prep, &hit, wi);
+                    if surface.emissive != DVec3::ZERO {
+                        let cos = surface.ng.dot(-wi).abs();
+                        let light_pdf = self.emitters.pdf(hit.tri, hit.t, cos);
+                        let light = beta * surface.emissive * mis(light_pdf);
+                        out += clamp(light, sharp);
+                    }
+                    sharp &= next.lobe == Lobe::Refraction || (next.lobe == Lobe::Specular && s.alpha < ROUGH_ALPHA);
+                    s = surface;
                     wo = -wi;
                 }
             }
@@ -312,21 +415,21 @@ impl TraceScene {
             if pdf > 0.0 && wi.y > 0.0 {
                 let c = self.sky(wi) * (wi.y * power_heuristic(pdf, wi.y / PI) / (pdf * k));
                 open += c;
-                shadowed += c * self.transmittance(prep, o, wi, f64::INFINITY);
+                shadowed += c * self.transmittance(prep, o, wi, f64::INFINITY, true).0;
             }
             let wi = cosine_sample(DVec3::Y, rng);
             let pdf = wi.y / PI;
             if pdf > 1e-12 {
                 let c = self.sky(wi) * (wi.y * power_heuristic(pdf, self.env.pdf(wi)) / (pdf * k));
                 open += c;
-                shadowed += c * self.transmittance(prep, o, wi, f64::INFINITY);
+                shadowed += c * self.transmittance(prep, o, wi, f64::INFINITY, true).0;
             }
         }
         // Los emisivos iluminan el suelo (más luz que sin ellos).
         if let Some(e) = self.emitters.sample(prep, p, rng) {
             if e.wi.y > 0.0 {
                 let max = e.dist * (1.0 - 1e-6) - 2.0 * self.eps;
-                shadowed += e.radiance * (e.wi.y / e.pdf * self.transmittance(prep, o, e.wi, max));
+                shadowed += e.radiance * self.transmittance(prep, o, e.wi, max, true).0 * (e.wi.y / e.pdf);
             }
         }
         (shadowed, open)
@@ -345,28 +448,119 @@ struct Surface {
     /// Rugosidad al cuadrado (α de GGX).
     alpha: f64,
     emissive: DVec3,
+    /// Parte del dieléctrico que transmite.
+    transmission: f64,
+    /// Índice del otro lado entre el de este (el del rayo que llegó).
+    eta: f64,
+    /// Pared fina: lo transmitido pasa recto (lo lleva `pass`, no la BSDF).
+    thin: bool,
+    /// Absorción por metro del volumen que hay detrás.
+    absorption: DVec3,
+    /// El rayo llegó por fuera.
+    entering: bool,
 }
 
+/// Parte de la BSDF de la que sale una dirección.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lobe {
+    Diffuse,
+    Specular,
+    Refraction,
+}
+
+/// Una dirección elegida por la BSDF.
+struct BsdfSample {
+    wi: DVec3,
+    /// f·cos/pdf.
+    weight: DVec3,
+    /// Densidad (la de las partes que también evalúa `eval`).
+    pdf: f64,
+    lobe: Lobe,
+}
+
+/// Reflectancia de Fresnel de un dieléctrico con `cos` el del ángulo de
+/// llegada y `eta` el índice del otro lado entre el de este (1 si no hay refracción).
+fn fresnel_exact(cos: f64, eta: f64) -> f64 {
+    let cos = cos.clamp(0.0, 1.0);
+    let sin2_t = (1.0 - cos * cos) / (eta * eta);
+    if sin2_t >= 1.0 {
+        return 1.0;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    let rs = (cos - eta * cos_t) / (cos + eta * cos_t);
+    let rp = (eta * cos - cos_t) / (eta * cos + cos_t);
+    0.5 * (rs * rs + rp * rp)
+}
+
+/// `wo` refractado por la microfaceta `h` (del lado de `wo`) hacia un medio
+/// de índice relativo `eta`; None si se refleja entero.
+fn refract(wo: DVec3, h: DVec3, eta: f64) -> Option<DVec3> {
+    let cos = wo.dot(h);
+    let sin2_t = (1.0 - cos * cos) / (eta * eta);
+    if sin2_t >= 1.0 {
+        return None;
+    }
+    let cos_t = (1.0 - sin2_t).sqrt();
+    Some((-wo / eta + h * (cos / eta - cos_t)).normalize())
+}
+
+/// Por debajo de esta α (rugosidad 0.1) un reflejo es nítido.
+const ROUGH_ALPHA: f64 = 0.01;
+
+/// Cruces de vidrio de más que puede dar un camino.
+const GLASS_STEPS: u32 = 24;
+
 impl Surface {
+    /// Vidrio que refracta (con volumen).
+    fn volume_glass(&self) -> bool {
+        self.transmission > 0.0 && !self.thin
+    }
+
+    /// Tiene una parte rugosa (difusa o reflejo borroso) y no es vidrio: su
+    /// luz directa cruza el vidrio en línea recta.
+    fn rough(&self) -> bool {
+        !self.volume_glass() && (self.alpha >= ROUGH_ALPHA || (1.0 - self.metallic) * (1.0 - self.transmission) > 0.0)
+    }
+
     fn offset(&self, dir: DVec3, eps: f64) -> DVec3 {
         let side = if dir.dot(self.ng) >= 0.0 { 1.0 } else { -1.0 };
         self.p + self.ng * (eps * side)
     }
 
-    fn f0(&self) -> DVec3 {
-        DVec3::splat(0.04).lerp(self.albedo, self.metallic)
+    /// Reflectancia del dieléctrico: Fresnel exacto si transmite (con la
+    /// reflexión total por dentro) y, si no, Schlick con el F0 del `ior`.
+    fn fresnel_dielectric(&self, cos: f64) -> f64 {
+        if self.transmission > 0.0 {
+            fresnel_exact(cos, self.eta)
+        } else {
+            let f0 = ((self.eta - 1.0) / (self.eta + 1.0)).powi(2);
+            f0 + (1.0 - f0) * (1.0 - cos).max(0.0).powi(5)
+        }
     }
 
-    /// Probabilidad de muestrear el reflejo (y no el difuso) mirando desde `wo`.
-    fn specular_chance(&self, nv: f64) -> f64 {
-        let f0 = self.f0();
-        let fs = luma(f0 + (DVec3::ONE - f0) * (1.0 - nv).powi(5));
-        let fd = luma(self.albedo) * (1.0 - self.metallic);
-        if fd <= 1e-6 {
-            1.0
-        } else {
-            (fs / (fs + fd)).clamp(0.1, 0.9)
+    /// Fresnel del material: el del dieléctrico mezclado con el del metal.
+    fn fresnel(&self, cos: f64) -> (DVec3, f64) {
+        let fd = self.fresnel_dielectric(cos);
+        let metal = self.albedo + (DVec3::ONE - self.albedo) * (1.0 - cos).max(0.0).powi(5);
+        (DVec3::splat(fd).lerp(metal, self.metallic), fd)
+    }
+
+    /// Probabilidad de muestrear el reflejo, el difuso y la refracción
+    /// mirando desde `wo`.
+    fn lobes(&self, nv: f64) -> (f64, f64, f64) {
+        let (f, fd) = self.fresnel(nv);
+        let base = luma(self.albedo) * (1.0 - self.metallic) * (1.0 - fd);
+        let ws = luma(f);
+        let wd = base * (1.0 - self.transmission);
+        let wt = if self.thin { 0.0 } else { base * self.transmission };
+        let total = ws + wd + wt;
+        if total <= 1e-9 {
+            return (1.0, 0.0, 0.0);
         }
+        // Algo para cada parte que aporta: ninguna se queda sin muestras.
+        let parts = [ws, wd, wt].iter().filter(|w| **w > 1e-6).count() as f64;
+        let p = |w: f64| if w > 1e-6 { 0.8 * w / total + 0.2 / parts } else { 0.0 };
+        (p(ws), p(wd), p(wt))
     }
 
     /// BSDF por el coseno y la densidad con la que `sample` elige `wi`.
@@ -381,38 +575,59 @@ impl Surface {
         let a2 = self.alpha * self.alpha;
         let d = a2 / (PI * (nh * nh * (a2 - 1.0) + 1.0).powi(2));
         let g1 = |x: f64| 2.0 * x / (x + (a2 + (1.0 - a2) * x * x).sqrt());
-        let schlick = (1.0 - vh).powi(5);
-        let f0 = self.f0();
-        let fresnel = f0 + (DVec3::ONE - f0) * schlick;
+        let (fresnel, fd) = self.fresnel(vh);
         let spec = fresnel * (d * g1(nv) * g1(nl) / (4.0 * nv * nl));
-        let kd = (1.0 - self.metallic) * (1.0 - (0.04 + 0.96 * schlick));
+        let kd = (1.0 - self.metallic) * (1.0 - self.transmission) * (1.0 - fd);
         let diff = self.albedo * (kd / PI);
-        let ps = self.specular_chance(nv);
-        let pdf = ps * d * g1(nv) / (4.0 * nv) + (1.0 - ps) * nl / PI;
+        let (ps, pd, _) = self.lobes(nv);
+        let pdf = ps * d * g1(nv) / (4.0 * nv) + pd * nl / PI;
         ((spec + diff) * nl, pdf)
     }
 
-    /// Una dirección de salida según el material: (wi, f·cos/pdf, pdf).
-    fn sample(&self, wo: DVec3, rng: &mut Rng) -> Option<(DVec3, DVec3, f64)> {
+    /// Una dirección de salida según el material.
+    fn sample(&self, wo: DVec3, rng: &mut Rng) -> Option<BsdfSample> {
         let n = self.ns;
         let nv = n.dot(wo);
         if nv <= 0.0 {
             return None;
         }
-        let wi = if rng.next() < self.specular_chance(nv) {
+        let (ps, _, pt) = self.lobes(nv);
+        let u = rng.next();
+        let microfacet = |rng: &mut Rng| {
             let (t, b) = basis(n);
             let local = DVec3::new(wo.dot(t), wo.dot(b), nv);
             let h = sample_vndf(local, self.alpha, rng.next(), rng.next());
-            let h = t * h.x + b * h.y + n * h.z;
-            2.0 * wo.dot(h) * h - wo
+            t * h.x + b * h.y + n * h.z
+        };
+        if u < pt {
+            // Refracción por una microfaceta visible: f·cos/pdf = (1 - F)·G1(wi).
+            let h = microfacet(rng);
+            let vh = wo.dot(h);
+            if vh <= 0.0 {
+                return None;
+            }
+            let wi = refract(wo, h, self.eta)?;
+            let nl = -wi.dot(n);
+            if nl <= 0.0 || wi.dot(self.ng) >= 0.0 {
+                return None;
+            }
+            let a2 = self.alpha * self.alpha;
+            let g1 = 2.0 * nl / (nl + (a2 + (1.0 - a2) * nl * nl).sqrt());
+            let t = (1.0 - self.metallic) * self.transmission * (1.0 - fresnel_exact(vh, self.eta));
+            let weight = self.albedo * (t * g1 / pt);
+            return (weight != DVec3::ZERO).then_some(BsdfSample { wi, weight, pdf: 0.0, lobe: Lobe::Refraction });
+        }
+        let (wi, lobe) = if u < pt + ps {
+            let h = microfacet(rng);
+            (2.0 * wo.dot(h) * h - wo, Lobe::Specular)
         } else {
-            cosine_sample(n, rng)
+            (cosine_sample(n, rng), Lobe::Diffuse)
         };
         let (f, pdf) = self.eval(wo, wi);
         if pdf <= 1e-12 || f == DVec3::ZERO {
             return None;
         }
-        Some((wi, f / pdf, pdf))
+        Some(BsdfSample { wi, weight: f / pdf, pdf, lobe })
     }
 }
 
@@ -913,9 +1128,9 @@ fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, 
     let bg = background(rays, scene, fy, d);
     let half = &mut px.half[(s % 2) as usize];
     half.n += 1;
-    // Las capas translúcidas que ve la cámara aportan según su opacidad (sin
-    // sorteo: el filtro necesita guías estables); el resto sigue detrás.
-    let mut weight = 1.0;
+    // Las capas translúcidas que ve la cámara aportan según su cobertura (sin
+    // sorteo: el filtro necesita guías estables) y lo que pasa recto sigue detrás.
+    let mut weight = DVec3::ONE;
     let mut travelled = 0.0;
     for _ in 0..16 {
         let start = o + d * travelled;
@@ -930,25 +1145,24 @@ fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, 
             half.shadowed += shadowed * weight;
             half.open += open * weight;
             half.albedo += bg * weight;
-            px.guide.add(weight, DVec3::Y, p, rays.footprint(t));
+            px.guide.add(luma(weight), DVec3::Y, p, rays.footprint(t));
             return;
         }
         let Some(hit) = hit else { break };
-        let opacity = scene.opacity(prep, &hit);
-        let w = weight * opacity;
-        if w > 0.0 {
+        let w = weight * scene.opacity(prep, &hit);
+        if w != DVec3::ZERO {
             let surface = scene.surface(prep, &hit, d);
             half.emission += surface.emissive * w;
             half.albedo += surface.albedo * w;
-            px.guide.add(w, surface.ns, surface.p, rays.footprint(hit.t));
+            px.guide.add(luma(w), surface.ns, surface.p, rays.footprint(hit.t));
             let light = scene.path(prep, surface, -d, bounces, &mut rng);
             // Una muestra rota (NaN) no estropea el píxel.
             if light.is_finite() {
                 half.radiance += light * w;
             }
         }
-        weight -= w;
-        if weight < 1e-3 {
+        weight *= scene.pass(prep, &hit, d, false);
+        if weight.max_element() < 1e-3 {
             return;
         }
         travelled = hit.t + scene.eps;
@@ -1126,7 +1340,8 @@ mod tests {
         scene.ground_y = -1e9;
         let half = (prep.hi - prep.lo).max_element() * 0.6;
         let vc = crate::preview::view_camera(View::Front, doc, &prep, (32, 32), half).cam;
-        let rays = Rays { inv: vc.view.inverse(), cam: vc, perspective: false, width: 32, height: 32, sky_background: false };
+        // De fondo, el cielo: lo que pasa recto ve la misma luz que lo que refracta.
+        let rays = Rays { inv: vc.view.inverse(), cam: vc, perspective: false, width: 32, height: 32, sky_background: true };
         let mut pixels = vec![Pixel::default(); 32 * 32];
         for (i, px) in pixels.iter_mut().enumerate() {
             for s in 0..samples {
@@ -1164,6 +1379,97 @@ mod tests {
             let c = mean_center(&pixels);
             assert!((lo..hi).contains(&luma(c)), "{material}: {c}");
         }
+    }
+
+    fn ball(material: &str) -> (Document, modeleasy_geom::EvaluatedScene) {
+        scene(&format!(
+            r#"{{"name": "t", "materials": [{material}],
+            "objects": [{{"name": "bola", "material": "m", "ops": [{{"op": "sphere", "radius": 1, "segments": 64, "rings": 32}}]}}]}}"#
+        ))
+    }
+
+    #[test]
+    fn glass_keeps_energy() {
+        // El vidrio no absorbe: en un cielo uniforme devuelve ~1, con volumen
+        // (refracta), con pared fina (pasa recto) y rugoso.
+        for (material, lo, hi) in [
+            (r##"{"name": "m", "color": "#ffffff", "roughness": 0, "transmission": 1}"##, 0.93, 1.03),
+            (r##"{"name": "m", "color": "#ffffff", "roughness": 0, "transmission": 1, "thickness": 0}"##, 0.95, 1.03),
+            (r##"{"name": "m", "color": "#ffffff", "roughness": 0.4, "transmission": 1, "ior": 1.33}"##, 0.88, 1.03),
+        ] {
+            let (doc, ev) = ball(material);
+            let (pixels, _) = radiance(&doc, &ev, Some(uniform_light()), 64);
+            let c = mean_center(&pixels);
+            assert!((lo..hi).contains(&luma(c)), "{material}: {c}");
+        }
+    }
+
+    #[test]
+    fn a_glass_ball_turns_the_view_upside_down() {
+        // Cielo blanco arriba y negro abajo: una bola de vidrio es una lente
+        // que invierte, así que por su mitad de arriba se ve el negro de abajo.
+        let light = SceneLight {
+            lighting: Arc::new(prepare_env(EnvMap::from_fn(64, 32, |d| if d.y > 0.0 { [1.0; 3] } else { [0.0; 3] }))),
+            rotation: 0.0,
+            intensity: 1.0,
+            background: false,
+        };
+        let (doc, ev) = ball(r##"{"name": "m", "color": "#ffffff", "roughness": 0, "transmission": 1}"##);
+        let (pixels, _) = radiance(&doc, &ev, Some(light), 32);
+        let rows = |ys: std::ops::Range<usize>| {
+            let mut sum = 0.0;
+            let mut n = 0.0;
+            for y in ys {
+                for x in 13..19 {
+                    let all = pixels[y * 32 + x].half[0].add(pixels[y * 32 + x].half[1]);
+                    sum += luma(all.color());
+                    n += 1.0;
+                }
+            }
+            sum / n
+        };
+        let (top, bottom) = (rows(9..14), rows(18..23));
+        assert!(top < 0.25 && bottom > 0.6, "arriba {top}, abajo {bottom}");
+    }
+
+    #[test]
+    fn colored_glass_absorbs_inside() {
+        let clear = r##"{"name": "m", "color": "#ffffff", "roughness": 0, "transmission": 1}"##;
+        let green = r##"{"name": "m", "color": "#ffffff", "roughness": 0, "transmission": 1,
+            "attenuation_color": "#40c040", "attenuation_distance": 0.5}"##;
+        let center = |material: &str| {
+            let (doc, ev) = ball(material);
+            mean_center(&radiance(&doc, &ev, Some(uniform_light()), 32).0)
+        };
+        let (c, g) = (center(clear), center(green));
+        assert!((c.x - c.y).abs() < 0.05, "{c}");
+        // Cruza ~2 m por el centro: 4 veces la distancia; el rojo que queda es el reflejo.
+        assert!(g.y > g.x * 2.0 && g.y < c.y * 0.6, "{g}");
+    }
+
+    #[test]
+    fn glass_lets_light_through_to_the_ground() {
+        let shade = |material: &str| {
+            let (doc, ev) = scene(&format!(
+                r#"{{"name": "t", "environment": {{"preset": "sky"}}, "materials": [{material}],
+                "objects": [{{"name": "caja", "material": "m", "ops": [{{"op": "cube", "size": [1, 1, 1], "center": [0, 0.5, 0]}}]}}]}}"#
+            ));
+            let prep = prepare(&doc, &ev, &PreviewOptions::default());
+            let scene = TraceScene::new(&doc, &prep, false);
+            let mut rng = Rng::new(3);
+            let (mut shadowed, mut open) = (DVec3::ZERO, DVec3::ZERO);
+            for _ in 0..4000 {
+                let (s, o) = scene.ground_light(&prep, DVec3::new(-0.7, 0.0, -0.85), &mut rng);
+                shadowed += s;
+                open += o;
+            }
+            shadowed / open
+        };
+        let opaque = shade(r##"{"name": "m", "color": "#ffffff"}"##);
+        let glass = shade(r##"{"name": "m", "color": "#ffffff", "transmission": 1}"##);
+        let blue = shade(r##"{"name": "m", "color": "#ffffff", "transmission": 1, "attenuation_color": "#3060ff", "attenuation_distance": 0.3}"##);
+        assert!(luma(glass) > luma(opaque) + 0.25, "{glass} {opaque}");
+        assert!(blue.z > blue.x * 1.5, "{blue}");
     }
 
     #[test]
