@@ -1,6 +1,7 @@
 //! Ida y vuelta: lo que exporta ModelEasy se vuelve a importar con la op import
 //! con la misma forma, las mismas piezas y los mismos materiales.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use modeleasy_core::{Document, Object, Op};
@@ -38,6 +39,48 @@ fn importing(dir: &Path, file: &str) -> Document {
     doc.objects.push(o);
     modeleasy_geom::import::adopt(&mut doc, None);
     doc
+}
+
+/// Las normales de cada esquina, juntas por posición (redondeadas).
+fn normals_by_position(meshes: &[(Mesh, Option<f64>)]) -> HashMap<[i64; 3], Vec<[f32; 3]>> {
+    let mut out: HashMap<[i64; 3], Vec<[f32; 3]>> = HashMap::new();
+    for (m, angle) in meshes {
+        let tm = modeleasy_geom::trimesh::build_trimesh(m, *angle);
+        for (p, n) in tm.positions.iter().zip(&tm.normals) {
+            out.entry(p.map(|x| (x as f64 * 1e4).round() as i64)).or_default().push(*n);
+        }
+    }
+    out
+}
+
+/// Las dos escenas se ven con las mismas normales en cada vértice.
+fn assert_same_normals(original: &Document, imported: &Document, what: &str) {
+    let meshes = |doc: &Document| -> Vec<(Mesh, Option<f64>)> {
+        let scene = evaluate(doc).unwrap();
+        scene
+            .objects
+            .iter()
+            .filter(|o| o.visible)
+            .map(|o| {
+                let mut m = (*o.mesh).clone();
+                m.transform(o.world);
+                (m, o.smooth_angle)
+            })
+            .collect()
+    };
+    let (a, b) = (normals_by_position(&meshes(original)), normals_by_position(&meshes(imported)));
+    // Al juntar los triángulos en polígonos cambia algo el peso de cada cara
+    // en la media; suave o viva, la diferencia es mucho mayor.
+    let close = |x: &[f32; 3], y: &[f32; 3]| (0..3).map(|k| x[k] * y[k]).sum::<f32>() > 2f32.to_radians().cos();
+    for (p, ns) in &a {
+        let other = b.get(p).unwrap_or_else(|| panic!("{what}: falta el vértice {p:?}"));
+        for n in ns {
+            assert!(other.iter().any(|m| close(n, m)), "{what}: en {p:?} la normal {n:?} pasa a {other:?}");
+        }
+        for m in other {
+            assert!(ns.iter().any(|n| close(n, m)), "{what}: en {p:?} sobra la normal {m:?} (eran {ns:?})");
+        }
+    }
 }
 
 fn assert_same_shape(original: &Mesh, imported: &Mesh, what: &str) {
@@ -85,8 +128,9 @@ fn glb_obj_and_stl_come_back() {
         }
         let Op::Import { materials, .. } = &back.objects[0].ops[0] else { panic!() };
         assert_eq!(materials.len(), doc.materials.len(), "{file}: {materials:?}");
-        // El cojín y el jarrón son suaves: el ángulo de suavizado vuelve.
-        assert!(back.objects[0].smooth_angle.is_some(), "{file}");
+        // Cada pieza vuelve con su sombreado: plana la silla, suaves el cojín
+        // (180°) y el jarrón (50°, con el borde vivo).
+        assert_same_normals(&doc, &back, file);
     }
 }
 

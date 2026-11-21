@@ -109,7 +109,8 @@ fn gltf_cube_comes_back_as_six_quads() {
         }
     }
     // Normales planas: aristas vivas, sin suavizado.
-    assert_eq!(data.smooth_angle, None);
+    let tm = build_trimesh(&data.mesh, Some(180.0));
+    assert_eq!(tm.positions.len(), 24, "las caras del cubo no se suavizan");
     let m = &data.materials[0];
     assert!((m.metallic - 0.5).abs() < 1e-6 && (m.roughness - 0.3).abs() < 1e-6);
 }
@@ -124,8 +125,13 @@ fn smooth_normals_give_a_smooth_angle() {
     let r = closed(&data.mesh);
     // Las bandas de la esfera UV son cuadriláteros planos; los polos, triángulos.
     assert_eq!(r.faces, sphere.faces.len(), "{}", r.full());
-    let a = data.smooth_angle.expect("suave");
-    assert!((20.0..=60.0).contains(&a), "{a}");
+    for f in &data.mesh.faces {
+        let a = f.shading.angle.expect("suave");
+        assert!((20.0..=60.0).contains(&a), "{a}");
+    }
+    // Y reproduce las normales del archivo.
+    let back = build_trimesh(&data.mesh, None);
+    assert_eq!(back.positions.len(), tm.positions.len());
     // Un material sin nombre recibe uno.
     assert_eq!(data.mesh.material_names, ["material_0"]);
 }
@@ -467,7 +473,7 @@ fn scene_object_comes_in_its_local_space_with_children() {
     assert_eq!(roble.roughness, 0.7);
     assert_eq!(doc.material("metal").unwrap().metallic, 1.0);
     assert!(crate::texture::bake(&doc, roble).unwrap().is_some());
-    assert_eq!(doc.objects[0].smooth_angle, Some(30.0));
+    assert_eq!(doc.objects[0].smooth_angle, None);
 
     // En el espacio de la mesa (sin su posición ni su giro), con la pata y sin lo oculto.
     let scene = crate::evaluate(&doc).unwrap();
@@ -477,6 +483,10 @@ fn scene_object_comes_in_its_local_space_with_children() {
     assert!((lo - DVec3::new(-0.5, 0.0, -0.25)).abs().max_element() < 1e-9, "{lo}");
     assert!((hi - DVec3::new(0.5, 0.75, 0.25)).abs().max_element() < 1e-9, "{hi}");
     assert_eq!(mesh.faces.len(), 6 + 18);
+    // Cada objeto trae su sombreado en las caras: la mesa, suave a 30°; la pata, plana.
+    let (mesa, pata) = (mesh.find_tag("mesa").unwrap(), mesh.find_tag("pata").unwrap());
+    assert!(mesh.faces.iter().filter(|f| f.has_tag(mesa)).all(|f| f.shading.angle == Some(30.0)));
+    assert!(mesh.faces.iter().filter(|f| f.has_tag(pata)).all(|f| f.shading.angle == Some(0.0)));
     for tag in ["mesa", "pata", "tablero", "side"] {
         assert!(mesh.find_tag(tag).is_some(), "falta la etiqueta {tag}");
     }

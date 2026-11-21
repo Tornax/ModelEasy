@@ -328,6 +328,6 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
             FileMaterial::plain(name.clone())
         }));
     }
-    let (mesh, smooth_angle) = assemble(vec![builder.finish(DMat4::IDENTITY)]);
-    Ok(Imported { mesh, materials, smooth_angle, notes, ..Imported::default() })
+    let mesh = assemble(vec![builder.finish(DMat4::IDENTITY)]);
+    Ok(Imported { mesh, materials, notes, ..Imported::default() })
 }

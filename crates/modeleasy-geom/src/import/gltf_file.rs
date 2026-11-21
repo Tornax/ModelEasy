@@ -520,17 +520,17 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
         let transform = if skinned { DMat4::IDENTITY } else { rigid_place };
         let built = builder.finish_all(transform);
         part_morphs.push((ids, built.morph));
-        parts.push((built.mesh, built.stats));
+        parts.push(built.mesh);
         part_weights.push(built.skin);
     }
 
     // Los desplazamientos de cada forma para los vértices de todas las piezas.
-    let total: usize = parts.iter().map(|p| p.0.positions.len()).sum();
+    let total: usize = parts.iter().map(|p| p.positions.len()).sum();
     for m in &mut morphs {
         m.deltas = vec![DVec3::ZERO; total];
     }
     let mut offset = 0;
-    for ((ids, per_vertex), (m, _)) in part_morphs.iter().zip(&parts) {
+    for ((ids, per_vertex), m) in part_morphs.iter().zip(&parts) {
         for (v, ds) in per_vertex.iter().enumerate() {
             for (&id, d) in ids.iter().zip(ds) {
                 morphs[id].deltas[offset + v] = *d;
@@ -538,7 +538,7 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
         }
         offset += m.positions.len();
     }
-    let (mesh, smooth_angle) = assemble(parts);
+    let mesh = assemble(parts);
     materials.retain(|m| used_materials.contains(&m.key));
     let weights: Vec<Vec<(u16, f32)>> = part_weights.concat();
 
@@ -716,7 +716,6 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
     Ok(Imported {
         mesh,
         materials,
-        smooth_angle,
         notes,
         rig,
         cameras,

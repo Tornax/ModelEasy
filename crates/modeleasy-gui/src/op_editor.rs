@@ -1034,6 +1034,14 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             });
             selection(ui, ed, id.with("select"), select, env);
         }
+        Op::Shade { angle, sharp, select } => {
+            row(ui, "Ángulo", "angle: suave entre caras que formen menos de estos grados (0 = plano, 180 = todo suave)", |ui| {
+                w::number_in(ui, ed, "angle", angle, 0.5, 0.0..=180.0);
+                ui.weak("°");
+            });
+            row(ui, "", "sharp: el borde de la selección queda vivo", |ui| w::flag(ui, ed, sharp, "Borde vivo"));
+            selection(ui, ed, id.with("select"), select, env);
+        }
         Op::Material { name, select } => {
             let mut value = Some(name.clone());
             row(ui, "Material", "name: un material de la escena", |ui| {

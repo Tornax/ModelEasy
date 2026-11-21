@@ -19,6 +19,26 @@ pub struct Face {
     pub uv: Vec<DVec2>,
     /// Color RGBA lineal de cada esquina, como `uv`.
     pub color: Vec<[f32; 4]>,
+    /// Sombreado (suave o plano) de la cara.
+    pub shading: Shading,
+}
+
+/// Sombreado de una cara: atributo de la malla que sigue a la cara por las
+/// operaciones (en vez de un único `smooth_angle` por objeto).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Shading {
+    /// Ángulo de suavizado en grados (0 = plana); None = el `smooth_angle`
+    /// del objeto.
+    pub angle: Option<f32>,
+    /// Grupo de suavizado: la arista entre caras de grupos distintos es viva.
+    pub group: u32,
+}
+
+impl Shading {
+    /// Ángulo efectivo con el del objeto como respaldo (0 = plana).
+    pub fn angle_or(&self, object: Option<f64>) -> f64 {
+        self.angle.map(f64::from).or(object).unwrap_or(0.0).clamp(0.0, 180.0)
+    }
 }
 
 impl Face {
@@ -54,9 +74,10 @@ impl Face {
         self.color = corners.iter().map(|c| c.color).collect::<Option<Vec<_>>>().unwrap_or_default();
     }
 
-    /// Una cara nueva con las etiquetas y el material de esta.
+    /// Una cara nueva con las etiquetas, el material y el sombreado de esta.
     pub fn derived(&self, verts: Vec<u32>, corners: &[Corner]) -> Face {
-        let mut face = Face { tags: self.tags.clone(), material: self.material, ..Face::default() };
+        let mut face =
+            Face { tags: self.tags.clone(), material: self.material, shading: self.shading, ..Face::default() };
         face.set_corners(verts, corners);
         face
     }
@@ -264,6 +285,22 @@ impl Mesh {
             }
         }
         map
+    }
+
+    /// Grupo de suavizado que no usa ninguna cara.
+    pub fn free_group(&self) -> u32 {
+        self.faces.iter().map(|f| f.shading.group).max().map_or(1, |g| g + 1)
+    }
+
+    /// Mueve los grupos de suavizado no nulos por encima de los de `other`
+    /// (antes de juntar piezas que no deben compartir grupos).
+    pub fn shift_groups(&mut self, other: &Mesh) {
+        let base = other.free_group();
+        for f in &mut self.faces {
+            if f.shading.group != 0 {
+                f.shading.group += base;
+            }
+        }
     }
 
     /// Añade otra malla, traduciendo sus etiquetas y materiales.

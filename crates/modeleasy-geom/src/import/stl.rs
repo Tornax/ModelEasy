@@ -61,6 +61,6 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
         let corners = tri.map(|p| Vertex { p: p * MM, ..Vertex::default() });
         builder.polygon(&corners, None, &part);
     }
-    let (mesh, _) = assemble(vec![builder.finish(DMat4::IDENTITY)]);
+    let mesh = assemble(vec![builder.finish(DMat4::IDENTITY)]);
     Ok(Imported { mesh, ..Imported::default() })
 }

@@ -40,34 +40,47 @@ pub(crate) fn corner_angle(pts: &[DVec3], i: usize) -> f64 {
     a.dot(b).clamp(-1.0, 1.0).acos()
 }
 
-/// Normal de cada esquina de cada cara: la de la cara o, con `smooth_angle`,
-/// la media (por ángulo de esquina) de las caras del vértice que no se
-/// doblan más que ese ángulo respecto a ella.
+/// Normal de cada esquina de cada cara: la media (por ángulo de esquina) de
+/// las caras del vértice de su mismo grupo de suavizado que no se doblan
+/// respecto a ella más que el ángulo de las dos (`Face::shading`; el de las
+/// que no tienen el suyo, `smooth_angle`). Con ángulo 0, la de la cara.
 pub fn corner_normals(mesh: &Mesh, smooth_angle: Option<f64>) -> Vec<Vec<DVec3>> {
     let face_normals: Vec<DVec3> = (0..mesh.faces.len()).map(|f| mesh.face_normal(f)).collect();
-    let Some(angle) = smooth_angle else {
+    let angles: Vec<f64> = mesh.faces.iter().map(|f| f.shading.angle_or(smooth_angle)).collect();
+    if angles.iter().all(|a| *a <= 0.0) {
         return mesh.faces.iter().zip(&face_normals).map(|(f, n)| vec![*n; f.verts.len()]).collect();
-    };
-    // Para cada vértice, las caras que lo usan con el ángulo de esa esquina.
+    }
+    // Para cada vértice, las caras suaves que lo usan con el ángulo de esa esquina.
     let mut incident: Vec<Vec<(usize, f64)>> = vec![Vec::new(); mesh.positions.len()];
     for (fi, f) in mesh.faces.iter().enumerate() {
+        if angles[fi] <= 0.0 {
+            continue;
+        }
         let pts = mesh.face_points(fi);
         for (i, &v) in f.verts.iter().enumerate() {
             incident[v as usize].push((fi, corner_angle(&pts, i)));
         }
     }
-    let limit = angle.clamp(0.0, 180.0).to_radians().cos() - 1e-9;
+    let limit = |a: f64| a.to_radians().cos() - 1e-9;
     mesh.faces
         .iter()
         .enumerate()
         .map(|(fi, f)| {
             let nf = face_normals[fi];
+            if angles[fi] <= 0.0 {
+                return vec![nf; f.verts.len()];
+            }
+            let group = f.shading.group;
             f.verts
                 .iter()
                 .map(|&v| {
                     let sum: DVec3 = incident[v as usize]
                         .iter()
-                        .filter(|(g, _)| face_normals[*g].dot(nf) >= limit)
+                        .filter(|(g, _)| {
+                            *g == fi
+                                || (mesh.faces[*g].shading.group == group
+                                    && face_normals[*g].dot(nf) >= limit(angles[fi].min(angles[*g])))
+                        })
                         .map(|(g, w)| face_normals[*g] * *w)
                         .sum();
                     let n = sum.normalize_or_zero();
@@ -82,9 +95,10 @@ pub fn corner_normals(mesh: &Mesh, smooth_angle: Option<f64>) -> Vec<Vec<DVec3>>
         .collect()
 }
 
-/// Triangula la malla. `smooth_angle`: None = sombreado plano; si no, cada
-/// esquina promedia las normales de las caras vecinas que formen menos de ese
-/// ángulo con la suya (180 = todo suave).
+/// Triangula la malla. `smooth_angle` es el ángulo de las caras sin
+/// sombreado propio: None = plano; si no, cada esquina promedia las normales
+/// de las caras vecinas que formen menos de ese ángulo con la suya (180 =
+/// todo suave). Ver `corner_normals`.
 pub fn build_trimesh(mesh: &Mesh, smooth_angle: Option<f64>) -> TriMesh {
     let normals = corner_normals(mesh, smooth_angle);
     let mut out = TriMesh::default();
@@ -213,6 +227,53 @@ mod tests {
         let s = sphere(1.0, 16, 8).unwrap();
         assert_eq!(distinct(&build_trimesh(&s, Some(60.0))), s.positions.len());
         assert!(flat.colors.is_empty() && flat.uvs.len() == flat.positions.len());
+    }
+
+    /// Posiciones distintas con su normal (redondeadas).
+    fn normal_count(t: &TriMesh) -> usize {
+        let mut set: Vec<[i32; 6]> = t
+            .positions
+            .iter()
+            .zip(&t.normals)
+            .map(|(p, n)| [p[0], p[1], p[2], n[0], n[1], n[2]].map(|x| (x * 1e3).round() as i32))
+            .collect();
+        set.sort_unstable();
+        set.dedup();
+        set.len()
+    }
+
+    #[test]
+    fn shade_sets_the_angle_per_face_and_sharp_borders() {
+        let mesh = |json: &str| crate::eval::evaluate_ops(&serde_json::from_str::<Vec<modeleasy_core::Op>>(json).unwrap()).unwrap();
+        // Lateral suave y tapas planas, sin smooth_angle del objeto (que no manda en estas caras).
+        let c = mesh(r#"[{"op": "cylinder", "segments": 8}, {"op": "shade", "angle": 180, "select": "side"},
+            {"op": "shade", "angle": 0, "select": {"tags": ["top", "bottom"]}}]"#);
+        let tm = build_trimesh(&c, Some(180.0));
+        for (n, &(f, _)) in tm.normals.iter().zip(&tm.corner) {
+            let face = &c.faces[f as usize];
+            if face.has_tag(c.find_tag("side").unwrap()) {
+                assert!(n[1].abs() < 1e-6, "lateral suave y horizontal: {n:?}");
+            } else {
+                assert!(n[1].abs() > 0.999, "tapa plana: {n:?}");
+            }
+        }
+        // 16 vértices × (lateral + tapa).
+        assert_eq!(normal_count(&tm), 32);
+
+        // Una esfera suave con la mitad de arriba aparte: el ecuador queda vivo.
+        let s = mesh(r#"[{"op": "sphere", "segments": 8, "rings": 4}, {"op": "shade", "angle": 180},
+            {"op": "shade", "angle": 180, "sharp": true, "select": {"min": [null, 0, null]}}]"#);
+        let smooth = mesh(r#"[{"op": "sphere", "segments": 8, "rings": 4}, {"op": "shade", "angle": 180}]"#);
+        assert_eq!(normal_count(&build_trimesh(&smooth, None)), smooth.positions.len());
+        assert_eq!(normal_count(&build_trimesh(&s, None)), smooth.positions.len() + 8);
+
+        // El sombreado sigue a las caras: las paredes de un extrude heredan el de su cara.
+        let e = mesh(r#"[{"op": "cube"}, {"op": "shade", "angle": 60, "select": "top"},
+            {"op": "extrude", "distance": 0.5, "select": "top", "side_tag": "pared"}]"#);
+        let pared = e.find_tag("pared").unwrap();
+        assert!(e.faces.iter().filter(|f| f.has_tag(pared)).all(|f| f.shading.angle == Some(60.0)));
+        assert!(crate::eval::evaluate_ops(&serde_json::from_str::<Vec<modeleasy_core::Op>>(
+            r#"[{"op": "cube"}, {"op": "shade", "angle": 200}]"#).unwrap()).unwrap_err().contains("angle"));
     }
 
     #[test]

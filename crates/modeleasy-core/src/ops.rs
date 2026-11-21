@@ -183,6 +183,14 @@ fn tube() -> f64 {
 fn tube_radius() -> f64 {
     0.05
 }
+fn shade_angle() -> f64 {
+    30.0
+}
+
+fn is_shade_angle(x: &f64) -> bool {
+    *x == 30.0
+}
+
 fn is_one(x: &f64) -> bool {
     *x == 1.0
 }
@@ -723,6 +731,18 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
+    /// Sombreado de las caras, que va con ellas por las ops siguientes (y al
+    /// importar el objeto en otra escena) en vez del `smooth_angle` del objeto:
+    /// suave entre las que formen menos de `angle` grados (0 = plano).
+    Shade {
+        #[serde(default = "shade_angle", skip_serializing_if = "is_shade_angle")]
+        angle: f64,
+        /// El borde de la selección queda vivo aunque se doble menos que angle.
+        #[serde(default, skip_serializing_if = "is_false")]
+        sharp: bool,
+        #[serde(default, skip_serializing_if = "Selection::is_all")]
+        select: Selection,
+    },
     /// Asigna un material de la escena a las caras.
     Material {
         name: String,
@@ -766,6 +786,7 @@ impl Op {
             Op::Uv { .. } => "uv",
             Op::Paint { .. } => "paint",
             Op::Ao { .. } => "ao",
+            Op::Shade { .. } => "shade",
             Op::Material { .. } => "material",
         }
     }
@@ -822,6 +843,7 @@ impl Op {
             | Op::Uv { select, .. }
             | Op::Paint { select, .. }
             | Op::Ao { select, .. }
+            | Op::Shade { select, .. }
             | Op::Material { select, .. } => vec![select],
             Op::Subdivide { crease, .. } => crease.iter().collect(),
             _ => vec![],
@@ -847,6 +869,7 @@ impl Op {
             | Op::Uv { select, .. }
             | Op::Paint { select, .. }
             | Op::Ao { select, .. }
+            | Op::Shade { select, .. }
             | Op::Material { select, .. } => vec![select],
             Op::Subdivide { crease, .. } => crease.iter_mut().collect(),
             _ => vec![],

@@ -334,6 +334,10 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             }
             ops::ambient_occlusion(mesh, &mask, *distance, *samples, *strength, &others)
         }
+        Op::Shade { angle, sharp, select } => {
+            let mask = select_required(mesh, select)?;
+            ops::shade(mesh, &mask, *angle, *sharp)
+        }
         Op::Material { name, select } => {
             let mask = select_required(mesh, select)?;
             ops::material(mesh, &mask, name);

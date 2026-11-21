@@ -1,14 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: Fase 10 a), caché de evaluación por prefijo de
-ops (`geom/src/cache.rs`, `eval::run`): la segunda evaluación de
-`examples/juego.json` en el mismo proceso baja de 1.3 s a 30 µs; las formas
-clave con `params` rehacen desde su primera op y el `import` de una escena
-evalúa solo el objeto, sus hijos y sus herramientas (`eval::evaluate_meshes`).
+**2026-11-21.** Última tarea: Fase 10 b), sombreado como atributo de la malla
+(`Face::shading`: ángulo propio y grupo de suavizado, cuyas fronteras son
+aristas vivas) con la op `shade`; el `import` de glTF/OBJ reproduce las
+normales del archivo con grupos y la biblioteca trae el sombreado de cada objeto.
 
-**Siguiente:** Fase 10 b), atributos genéricos en la malla. Siguen sin
-ejecutar los tests de motores (9.5).
+**Siguiente:** Fase 10 c), caras con agujeros. Siguen sin ejecutar los tests
+de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -46,6 +45,8 @@ diario completo que había aquí).
   del sol y entorno sin puntos sueltos.
 - **Fase 10 a):** caché de mallas por prefijo de ops (en memoria, para todo el
   proceso) e `import` de escenas que evalúa solo lo que necesita su objeto.
+- **Fase 10 b):** sombreado por cara (ángulo y grupos de suavizado) con la op
+  `shade`, en el `import` de archivos y en la biblioteca.
 
 ## Pendiente
 
@@ -60,9 +61,9 @@ diario completo que había aquí).
   `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`)
 
 **Fase 10, reestructuración contra las limitaciones** (orden recomendado)
-- [ ] b) Atributos genéricos en la malla (aristas afiladas, pesos, máscaras)
-  en vez de parámetros por objeto: quita el único `smooth_angle` por asset y
-  da sitio a `assign`. También para el grafo de nodos.
+- [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
+  por vértice (deformar con caída, grafo de nodos) y `assign` como op que
+  marca caras (con d), en vez de selecciones en el esqueleto).
 - [ ] c) Caras con agujeros (contornos interiores; se triangula solo al
   exportar o pintar): `boolean` deja de partir en convexos alargados, y sobran
   el refinado de `max_aspect`, los vértices alineados en las caras vecinas y su
@@ -242,16 +243,19 @@ diario completo que había aquí).
   con el suyo. Los pesos `imported` van por nombre de hueso (renombrar un
   hueso pasa sus vértices al calor) y con 4 huesos por vértice (JOINTS_0). La
   escala no uniforme animada es exacta en los ejes de la pose de enlace de cada
-  articulación. Los triángulos coplanarios (±0.5°) se juntan en polígonos (con
+  articulación. El sombreado llega en las caras: grupos de suavizado donde
+  el archivo parte las normales y un ángulo por pieza (el que separa, dentro
+  de un grupo, las caras de un vértice que comparten normal de las que no; si
+  se solapan, gana lo suave). Por eso el `smooth_angle` del objeto ya no
+  cambia esas caras (para eso, `shade`). Los triángulos coplanarios (±0.5°) se juntan en polígonos (con
   piel, solo donde los vértices pesan igual; si no, en cuadriláteros); los
   demás quedan en triángulos salvo con `quads` (y `merge: false` deja las caras
   del archivo tal cual).
 - `import` de una escena `.json` (biblioteca) trae la malla en reposo con sus
   formas clave (las del mismo nombre en varios objetos se juntan, con un solo
   peso y la pista del primero que la anime): sin esqueletos, animaciones de
-  objetos ni huesos, `bake`, `lod` ni `collision` del original, y con un solo
-  `smooth_angle` para todo el asset (el del pedido o, si no tiene, el del
-  primer hijo con uno). Evalúa solo el objeto, sus hijos visibles y sus
+  objetos ni huesos, `bake`, `lod` ni `collision` del original (el sombreado
+  de cada objeto sí, en sus caras). Evalúa solo el objeto, sus hijos visibles y sus
   herramientas. Las miniaturas y el catálogo de `library` evalúan cada objeto
   de la carpeta (la primera vez; después, de la caché).
 - Pesos `voxel`: vóxeles de 1/160 del lado mayor (fijo), así que dedos o

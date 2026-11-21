@@ -30,7 +30,7 @@ use modeleasy_core::{AlphaMode, Color, Document, Material, OnConflict, Op, Patte
 
 use crate::attrs::{AttrField, Corner};
 use crate::boolean::boundary_loop;
-use crate::mesh::{edge_key, Face, Mesh};
+use crate::mesh::{edge_key, Face, Mesh, Shading};
 
 /// Identifica una versión de un archivo en disco.
 pub type Stamp = (SystemTime, u64);
@@ -114,8 +114,6 @@ impl FileMaterial {
 pub struct Imported {
     pub mesh: Mesh,
     pub materials: Vec<FileMaterial>,
-    /// Ángulo de suavizado que reproduce las normales del archivo (None: plano).
-    pub smooth_angle: Option<f64>,
     /// Partes del archivo que no se importan (animaciones, mapas…).
     pub notes: Vec<String>,
     /// Nombres de las piezas (cada una es una etiqueta de sus caras; las de
@@ -467,7 +465,7 @@ fn slash(p: &Path) -> String {
 /// Completa las ops import que no estaban en ningún objeto de `before` (todas
 /// sin él): crea en la escena los materiales del archivo que falten (copiando
 /// las texturas que van dentro del archivo a `<archivo>_texturas/`, junto a
-/// él), los enlaza en `materials` y pone `smooth_angle` si el objeto no tiene.
+/// él) y los enlaza en `materials`.
 /// Un material que se llama como uno de la escena lo usa si es igual (o con
 /// `on_conflict: reuse`); si no, se crea con sufijo (`roble_2`). Devuelve una
 /// nota por op completada. Un archivo que no se puede leer se deja como está:
@@ -548,12 +546,6 @@ pub fn adopt(doc: &mut Document, before: Option<&Document>) -> Vec<String> {
             let o = &mut doc.objects[i];
             if let Op::Import { materials: m, .. } = &mut o.ops[k] {
                 *m = materials;
-            }
-            if o.smooth_angle.is_none() {
-                if let Some(a) = data.smooth_angle {
-                    o.smooth_angle = Some(a);
-                    text += &format!("; smooth_angle {a}");
-                }
             }
             let mut animations = Vec::new();
             if let Some(rig) = &data.rig {
@@ -993,7 +985,7 @@ pub(crate) struct Vertex {
     pub weights: [f32; 4],
 }
 
-/// Aristas que el archivo dibuja suaves o vivas (por sus normales).
+/// Parejas de caras que el archivo dibuja suaves o vivas (por sus normales).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AngleStats {
     has_normals: bool,
@@ -1010,15 +1002,7 @@ impl Default for AngleStats {
 }
 
 impl AngleStats {
-    pub fn add(&mut self, other: AngleStats) {
-        self.has_normals |= other.has_normals;
-        self.smooth_max = self.smooth_max.max(other.smooth_max);
-        self.hard_min = self.hard_min.min(other.hard_min);
-        self.smooth += other.smooth;
-        self.hard += other.hard;
-    }
-
-    /// Ángulo de suavizado que reproduce las normales: entre la arista suave
+    /// Ángulo de suavizado que reproduce las normales: entre la pareja suave
     /// más doblada y la viva menos doblada; si se solapan, gana lo suave.
     pub fn suggest(&self) -> Option<f64> {
         if !self.has_normals || self.smooth == 0 {
@@ -1050,7 +1034,6 @@ pub(crate) struct Builder {
 /// sus huesos y pesos y sus desplazamientos en las formas clave.
 pub(crate) struct Built {
     pub mesh: Mesh,
-    pub stats: AngleStats,
     pub skin: Vec<Vec<(u16, f32)>>,
     pub morph: Vec<Vec<DVec3>>,
 }
@@ -1130,9 +1113,8 @@ impl Builder {
     }
 
     /// La pieza terminada (con `transform` aplicada) y sus aristas.
-    pub fn finish(self, transform: DMat4) -> (Mesh, AngleStats) {
-        let b = self.finish_all(transform);
-        (b.mesh, b.stats)
+    pub fn finish(self, transform: DMat4) -> Mesh {
+        self.finish_all(transform).mesh
     }
 
     /// Como `finish`, con los huesos, pesos y desplazamientos de cada vértice
@@ -1144,7 +1126,7 @@ impl Builder {
         self.mesh.faces.retain(|_| *k.next().unwrap());
         let mut k = keep.iter();
         self.normals.retain(|_| *k.next().unwrap());
-        let stats = angle_stats(&self.mesh, &self.normals);
+        file_shading(&mut self.mesh, &self.normals);
         // Los pesos siguen a los vértices que quedan (en el mismo orden).
         let mut used = vec![false; self.mesh.positions.len()];
         for f in &self.mesh.faces {
@@ -1163,40 +1145,89 @@ impl Builder {
             .collect();
         self.mesh.remove_unused_vertices();
         self.mesh.transform(transform);
-        Built { mesh: self.mesh, stats, skin, morph }
+        Built { mesh: self.mesh, skin, morph }
     }
 }
 
-fn angle_stats(mesh: &Mesh, normals: &[Option<Vec<DVec3>>]) -> AngleStats {
-    let mut s = AngleStats { has_normals: normals.iter().any(Option::is_some), ..AngleStats::default() };
-    let face_n: Vec<DVec3> = (0..mesh.faces.len()).map(|f| mesh.face_normal(f)).collect();
+/// El sombreado que reproduce las normales del archivo: las caras unidas por
+/// aristas con la misma normal a los dos lados forman un grupo de suavizado
+/// (entre grupos, la arista es viva) y todas las de la pieza llevan el ángulo
+/// que separa, dentro de cada grupo, las parejas de caras de un mismo vértice
+/// que comparten normal allí de las que no (`trimesh::corner_normals`
+/// compara cada cara con todas las del vértice, no solo con las vecinas por
+/// una arista). Las caras sin normales se quedan con el `smooth_angle` del objeto.
+fn file_shading(mesh: &mut Mesh, normals: &[Option<Vec<DVec3>>]) {
+    if normals.iter().all(Option::is_none) {
+        return;
+    }
+    let n = mesh.faces.len();
     let corner_normal = |f: usize, v: u32| -> Option<DVec3> {
         let i = mesh.faces[f].verts.iter().position(|&x| x == v)?;
         Some(normals[f].as_ref()?[i].normalize_or_zero())
     };
+    let same = |f: usize, g: usize, v: u32| -> Option<bool> {
+        let (x, y) = (corner_normal(f, v)?, corner_normal(g, v)?);
+        Some(x.dot(y) > 0.9998)
+    };
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
     for ((a, b), faces) in mesh.edge_faces() {
         let [f, g] = faces[..] else { continue };
-        let angle = face_n[f].dot(face_n[g]).clamp(-1.0, 1.0).acos().to_degrees();
-        if angle < 1.0 {
-            continue;
-        }
-        let same = |v: u32| match (corner_normal(f, v), corner_normal(g, v)) {
-            (Some(x), Some(y)) => Some(x.dot(y) > 0.9998),
-            _ => None,
-        };
-        match (same(a), same(b)) {
-            (Some(true), Some(true)) => {
-                s.smooth += 1;
-                s.smooth_max = s.smooth_max.max(angle);
-            }
-            (Some(_), Some(_)) => {
-                s.hard += 1;
-                s.hard_min = s.hard_min.min(angle);
-            }
-            _ => {}
+        if same(f, g, a) == Some(true) && same(f, g, b) == Some(true) {
+            let (rf, rg) = (root(&mut parent, f), root(&mut parent, g));
+            parent[rf] = rg;
         }
     }
-    s
+    let roots: Vec<usize> = (0..n).map(|f| root(&mut parent, f)).collect();
+    // Parejas de caras del mismo grupo alrededor de cada vértice.
+    let face_n: Vec<DVec3> = (0..n).map(|f| mesh.face_normal(f)).collect();
+    let mut incident: Vec<Vec<usize>> = vec![Vec::new(); mesh.positions.len()];
+    for (f, face) in mesh.faces.iter().enumerate() {
+        for &v in &face.verts {
+            incident[v as usize].push(f);
+        }
+    }
+    let mut stats = AngleStats { has_normals: true, ..AngleStats::default() };
+    for (v, around) in incident.iter().enumerate() {
+        for (k, &f) in around.iter().enumerate() {
+            for &g in &around[k + 1..] {
+                if roots[f] != roots[g] {
+                    continue;
+                }
+                let angle = face_n[f].dot(face_n[g]).clamp(-1.0, 1.0).acos().to_degrees();
+                if angle < 1.0 {
+                    continue;
+                }
+                match same(f, g, v as u32) {
+                    Some(true) => {
+                        stats.smooth += 1;
+                        stats.smooth_max = stats.smooth_max.max(angle);
+                    }
+                    Some(false) => {
+                        stats.hard += 1;
+                        stats.hard_min = stats.hard_min.min(angle);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    let angle = stats.suggest().unwrap_or(0.0) as f32;
+    let mut group: HashMap<usize, u32> = HashMap::new();
+    for f in 0..n {
+        if normals[f].is_none() {
+            continue;
+        }
+        let next = group.len() as u32 + 1;
+        let g = *group.entry(roots[f]).or_insert(next);
+        mesh.faces[f].shading = Shading { angle: Some(angle), group: g };
+    }
 }
 
 fn same_corner(a: Corner, b: Corner) -> bool {
@@ -1288,6 +1319,7 @@ fn merge_coplanar(mesh: &mut Mesh, weights: Option<&[Vec<(u16, f32)>]>, morphs: 
                     || !is_tri[u]
                     || face.material != s.material
                     || face.tags != s.tags
+                    || face.shading != s.shading
                     || normal[u].dot(normal[seed]) < cos_tol
                     || !face.edges().any(|e| e == (b, a))
                     || !same_corner(corner_at(&mesh.faces[t], a), corner_at(face, a))
@@ -1444,14 +1476,14 @@ fn pair_quads(mesh: &Mesh, cluster: &[usize], max_angle: f64) -> Vec<Face> {
 }
 
 /// Junta las piezas de un archivo en una malla y su ángulo de suavizado.
-pub(crate) fn assemble(parts: Vec<(Mesh, AngleStats)>) -> (Mesh, Option<f64>) {
+/// Junta las piezas sin que compartan grupos de suavizado.
+pub(crate) fn assemble(parts: Vec<Mesh>) -> Mesh {
     let mut mesh = Mesh::new();
-    let mut stats = AngleStats::default();
-    for (m, s) in parts {
+    for mut m in parts {
+        m.shift_groups(&mesh);
         mesh.append(&m);
-        stats.add(s);
     }
-    (mesh, stats.suggest())
+    mesh
 }
 
 #[cfg(test)]

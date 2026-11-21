@@ -674,6 +674,9 @@ impl State {
     }
 }
 
+/// Región de una cara: material, etiquetas y sombreado (ángulo en bits y grupo).
+type RegionKey = (Option<u16>, Vec<u16>, (Option<u32>, u32));
+
 /// Clave de una cuña: vértice, región (material y etiquetas) y atributos.
 type WedgeKey = (u32, u32, Option<[i64; 2]>, Option<[i32; 4]>);
 
@@ -693,7 +696,7 @@ pub fn simplify_weighted(
     max_error: f64,
     attributes: f64,
 ) -> Simplified {
-    let mut regions: HashMap<(Option<u16>, Vec<u16>), u32> = HashMap::new();
+    let mut regions: HashMap<RegionKey, u32> = HashMap::new();
     let mut wedge_of: HashMap<WedgeKey, u32> = HashMap::new();
     let mut wedges: Vec<Corner> = Vec::new();
     let mut tris = Vec::new();
@@ -711,7 +714,8 @@ pub fn simplify_weighted(
             }
         }
         let next = regions.len() as u32;
-        let region = *regions.entry((f.material, f.tags.clone())).or_insert(next);
+        let shading = (f.shading.angle.map(f32::to_bits), f.shading.group);
+        let region = *regions.entry((f.material, f.tags.clone(), shading)).or_insert(next);
         let w: Vec<u32> = f
             .verts
             .iter()
@@ -914,7 +918,7 @@ fn rebuild(src: &Mesh, st: &State, tface: &[u32]) -> Mesh {
     };
     let region = |t: usize| {
         let f = &src.faces[tface[t] as usize];
-        (f.material, &f.tags)
+        (f.material, &f.tags, f.shading)
     };
     let mut done = vec![false; st.tris.len()];
     for &seed in &alive {

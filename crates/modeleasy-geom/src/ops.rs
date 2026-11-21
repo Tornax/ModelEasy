@@ -303,6 +303,7 @@ pub fn extrude(
                     let mut side = Face::new(Vec::new());
                     side.set_corners(vec![a, b, moved[&b], moved[&a]], &[ca, cb, cb, ca]);
                     side.material = mesh.faces[f].material;
+                    side.shading = mesh.faces[f].shading;
                     if let Some(t) = side_tag {
                         side.add_tag(t);
                     }
@@ -563,6 +564,7 @@ fn inset_region(
                     None => ring.verts = ring_verts,
                 }
                 ring.material = mesh.faces[f].material;
+                ring.shading = mesh.faces[f].shading;
                 if let Some(t) = side_tag {
                     ring.add_tag(t);
                 }
@@ -993,6 +995,7 @@ pub fn solidify(mesh: &mut Mesh, thickness: f64) -> Result<(), String> {
                 let mut rim = Face::new(Vec::new());
                 rim.set_corners(vec![b, a, a + off, b + off], &[cb, ca, ca, cb]);
                 rim.material = face.material;
+                rim.shading = face.shading;
                 rim.add_tag(rim_tag);
                 new_faces.push(rim);
             }
@@ -1215,6 +1218,31 @@ pub fn material(mesh: &mut Mesh, mask: &[bool], name: &str) {
             face.material = Some(id);
         }
     }
+}
+
+/// Pone el ángulo de suavizado de las caras (`Face::shading`). Con `sharp`,
+/// los grupos de suavizado de la selección pasan a ser nuevos (cada uno el
+/// suyo, para no perder las aristas vivas que ya hubiera dentro), así que su
+/// borde con el resto queda vivo.
+pub fn shade(mesh: &mut Mesh, mask: &[bool], angle: f64, sharp: bool) -> Result<(), String> {
+    if !(0.0..=180.0).contains(&angle) {
+        return Err(format!("angle va de 0 a 180 (pone {angle})"));
+    }
+    let mut fresh = mesh.free_group();
+    let mut renamed: HashMap<u32, u32> = HashMap::new();
+    for (f, face) in mesh.faces.iter_mut().enumerate() {
+        if !mask[f] {
+            continue;
+        }
+        face.shading.angle = Some(angle as f32);
+        if sharp {
+            face.shading.group = *renamed.entry(face.shading.group).or_insert_with(|| {
+                fresh += 1;
+                fresh - 1
+            });
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

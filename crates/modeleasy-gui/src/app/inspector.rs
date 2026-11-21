@@ -126,7 +126,7 @@ impl ModelEasyApp {
         row(
             ui,
             "Suavizado",
-            "smooth_angle: sombreado suave entre caras que formen menos de este ángulo; sin marcar, plano",
+            "smooth_angle: sombreado suave entre caras que formen menos de este ángulo; sin marcar, plano. Solo en las caras sin sombreado propio (op shade, import)",
             |ui| {
                 w::optional(ui, ed, &mut obj.smooth_angle, 30.0, |ui, ed, a| {
                     w::number_in(ui, ed, "smooth_angle", a, 0.5, 0.0..=180.0);

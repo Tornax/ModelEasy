@@ -76,7 +76,7 @@ object): malla editable, piezas etiquetadas con su nombre. EDICIONES (sobre sele
 | rotate degrees | scale factor | extrude distance, tag, side_tag | inset amount | bevel amount, segments | \
 subdivide levels | bisect origin, normal, keep, fill | mirror axis | boolean operation, select u object (herramienta) \
 | array count, offset, rotation | solidify thickness | smooth | merge | simplify ratio o triangles | delete | flip | \
-tag name | material name | uv mode | paint color | ao distance: oclusión en el color por vértice. select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
+tag name | shade angle, sharp: sombreado por caras | material name | uv mode | paint color | ao distance: oclusión en el color por vértice. select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
 max, material}.";
 
 /// Detalle de cada operación (y de select) para op_doc; campo=valor por
@@ -137,6 +137,8 @@ materiales ni etiquetas"),
     ("flip", "{op: flip} invierte normales"),
     ("tag", "{op: tag, name, remove=false}"),
     ("material", "{op: material, name} material de la escena para esas caras"),
+    ("shade", "{op: shade, angle=30 (grados; 0 = plano, 180 = todo suave), sharp=false (el borde de select queda \
+vivo)} sombreado de esas caras, que las sigue por las ops (y al importar el objeto) y manda sobre smooth_angle"),
     ("uv", "{op: uv, mode=box (box: desde el lado de la caja al que mira | plane: según axis | cylinder: \
 alrededor de axis | sphere | unwrap: islas sin solapes en [0,1], las rejillas de cuadriláteros en \
 rectángulos, para hornear), axis=y, size=1 \
@@ -457,7 +459,7 @@ pub struct AddObjectArgs {
     pub scale: Option<[f64; 3]>,
     /// Material de las caras sin material propio.
     pub material: Option<String>,
-    /// Sombreado suave entre caras a menos de estos grados (40; 180 = todo). Sin él, plano.
+    /// Sombreado suave entre caras a menos de estos grados (40; 180 = todo). Sin él, plano. Solo en caras sin el suyo (op shade, import).
     pub smooth_angle: Option<f64>,
     /// Reutiliza la malla de otro objeto (sin ops).
     pub instance_of: Option<String>,

@@ -178,6 +178,7 @@ fn append_result(
             if let Some(s) = source {
                 face.tags = s.tags.clone();
                 face.material = s.material;
+                face.shading = s.shading;
                 if is_tool_face[id as usize] {
                     if let Some(t) = tool_tag {
                         face.add_tag(t);
@@ -264,6 +265,7 @@ pub(crate) fn union_solids(src: &Mesh, hulls: &[(Vec<DVec3>, usize)]) -> Result<
                     let mut face = Face::new(verts);
                     face.tags = src.faces[*reference].tags.clone();
                     face.material = src.faces[*reference].material;
+                    face.shading = src.faces[*reference].shading;
                     faces.faces.push(face);
                     let id = (faces.faces.len() - 1) as u64;
                     planes.push((n, d, id));

@@ -389,6 +389,7 @@ fn bevel_once(
         for k in 0..segments as usize {
             let mut quad = Face::new(vec![arc_b[k], arc_a[k], arc_a[k + 1], arc_b[k + 1]]);
             quad.material = original[f].material;
+            quad.shading = original[f].shading;
             quad.tags = common_tags(&original[f], &original[g]);
             if let Some(t) = tag {
                 quad.add_tag(t);
@@ -460,6 +461,7 @@ fn bevel_once(
         let mut patch = |verts: Vec<u32>| {
             let mut face = Face::new(verts);
             face.material = source.material;
+            face.shading = source.shading;
             if let Some(t) = tag {
                 face.add_tag(t);
             }

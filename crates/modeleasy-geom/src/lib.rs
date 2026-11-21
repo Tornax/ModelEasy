@@ -44,5 +44,5 @@ pub mod uv;
 
 pub use analysis::{analyze, MeshReport};
 pub use eval::{evaluate, evaluate_object, evaluate_reusing, EvaluatedObject, EvaluatedScene};
-pub use mesh::{Face, Mesh};
+pub use mesh::{Face, Mesh, Shading};
 pub use trimesh::TriMesh;

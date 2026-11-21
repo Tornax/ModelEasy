@@ -217,10 +217,26 @@ del chaflán, `width`, o su profundidad desde la arista, `depth`), subdivisión 
 respeta los cantos, un tubo por una curva suave y una pieza que pasa de cuadrada
 a redonda.
 
+### Sombreado suave o plano
+
+`smooth_angle` en el objeto suaviza las caras que formen menos de ese ángulo;
+para que cada parte tenga el suyo, la op `shade` lo guarda en las propias
+caras (un atributo de la malla que las sigue por las ops siguientes y al
+importar el objeto en otra escena) y manda sobre el del objeto:
+
+```json
+{"op": "shade", "angle": 180, "select": "side"}
+{"op": "shade", "angle": 0, "select": {"tags": ["top", "bottom"]}}
+{"op": "shade", "angle": 180, "sharp": true, "select": "visera"}
+```
+Con `sharp`, las caras de la selección pasan a otro grupo de suavizado y su
+borde con el resto queda vivo aunque se doble poco (como una arista marcada
+*sharp* en Blender).
+
 ### Importar modelos
 
 ```json
-{"name": "coche", "smooth_angle": 36, "ops": [
+{"name": "coche", "ops": [
   {"op": "import", "path": "modelos/coche.glb", "materials": {"Pintura": "Pintura", "Cristal": "Cristal"}},
   {"op": "delete", "select": "antena"},
   {"op": "bevel", "amount": 0.01, "select": "paragolpes"}
@@ -251,8 +267,9 @@ ModelEasy; uno gris es de alturas y se salta), `map_Pr` y `map_Pm` (juntos en
 `metal_rough_map`) y `map_Ke`. Si la escena ya tiene un material con
 ese nombre, se usa ese cuando es igual; si no, se crea otro con sufijo
 (`roble_2`), salvo con `"on_conflict": "reuse"`, que usa siempre el de la
-escena. También se pone `smooth_angle` a partir de las normales
-del archivo. Si el archivo cambia en disco, la malla se rehace (la interfaz lo
+escena. Las caras traen el sombreado de las normales del archivo (grupos de
+suavizado donde las aristas son vivas y, por pieza, el ángulo que separa lo
+suave de lo vivo; ver `shade`). Si el archivo cambia en disco, la malla se rehace (la interfaz lo
 vigila como a la escena).
 
 Un `.glb`/`.gltf` con piel trae también su esqueleto: cada articulación es un
@@ -316,8 +333,8 @@ defecto del MCP es `MODELEASY_LIBRARY` o su raíz. En la interfaz, el menú
 **+ → Biblioteca** ofrece los de la carpeta de la escena y los de
 `MODELEASY_LIBRARY`, y el editor de la op tiene un desplegable con los objetos
 de la escena elegida. Esqueletos, animaciones de objetos y huesos, `bake`, `lod`
-y `collision` del original no se traen (van en el objeto que importa), y todo
-el asset usa un solo `smooth_angle`.
+y `collision` del original no se traen (van en el objeto que importa); cada
+objeto trae su sombreado (su `smooth_angle` pasa a sus caras).
 
 ### UVs, color por vértice y texturas
 

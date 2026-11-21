@@ -106,11 +106,14 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
             n => n,
         };
         let tag = m.tag_id(&piece);
+        // El sombreado de cada objeto va en sus caras (con su smooth_angle).
         for f in &mut m.faces {
             f.add_tag(tag);
+            f.shading.angle = Some(f.shading.angle_or(e.smooth_angle) as f32);
         }
         let to_import = base * e.world;
         m.transform(to_import);
+        m.shift_groups(&mesh);
         let offset = mesh.positions.len();
         mesh.append(&m);
         if let Some(shapes) = &e.shapes {
@@ -153,18 +156,12 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
         .iter()
         .map(|n| FileMaterial { scene: doc.material(n).cloned(), ..FileMaterial::plain(n.clone()) })
         .collect();
-    // Un solo ángulo para todo: el del primero que tenga (el objeto pedido va antes que sus hijos).
-    let smooth_angle = evaluated.iter().find_map(|e| e.smooth_angle);
-    if evaluated.iter().any(|e| e.smooth_angle.is_some_and(|a| Some(a) != smooth_angle))
-    {
-        notes.push("sus objetos tienen distinto smooth_angle: se usa uno".to_string());
-    }
     if mesh.is_empty() {
         return Err("no tiene caras visibles".into());
     }
     notes.sort();
     notes.dedup();
-    Ok(Imported { mesh, materials, smooth_angle, notes, pieces, morphs, morph_animations, ..Imported::default() })
+    Ok(Imported { mesh, materials, notes, pieces, morphs, morph_animations, ..Imported::default() })
 }
 
 /// Las pistas `shapes` de los objetos `names` en cada animación de la
