@@ -20,9 +20,11 @@
 //! teñidos y absorbidos, y los caminos que desde ellas llegan a la luz
 //! refractando se descartan. Los cruces del vidrio no cuentan como rebotes.
 //!
-//! El suelo (y = 0, o lo más bajo de la escena) solo recoge sombras: su
-//! color es el fondo multiplicado por la luz que le llega con los objetos
-//! entre la luz que le llegaría sin ellos.
+//! El suelo (y = 0, o lo más bajo de la escena) recoge sombras: su color es
+//! el fondo multiplicado por la luz que le llega con los objetos entre la que
+//! le llegaría sin ellos, más la que rebota en ellos. Para los rebotes es un
+//! plano difuso que tapa lo que hay por debajo del horizonte: su albedo hace
+//! que, lejos de los objetos, se vea como el cielo en esa dirección.
 //!
 //! Las muestras se reparten en dos mitades (pares e impares): su diferencia
 //! estima la varianza de cada píxel, que guía al eliminador de ruido (un
@@ -86,8 +88,10 @@ pub(crate) struct TraceScene {
     light: SceneLight,
     env: EnvSampler,
     emitters: Emitters,
-    /// Altura del suelo que recoge sombras.
+    /// Altura del suelo que recoge sombras (-∞ sin suelo).
     ground_y: f64,
+    /// Irradiancia del cielo en el suelo sin nada que la tape.
+    ground_open: DVec3,
     /// Separación de los rayos que salen de una superficie.
     eps: f64,
     checker: bool,
@@ -108,7 +112,44 @@ impl TraceScene {
         let emitters = Emitters::new(prep, checker);
         let size = if prep.tris.is_empty() { 1.0 } else { (prep.hi - prep.lo).length() + prep.hi.abs().max(prep.lo.abs()).max_element() };
         let ground_y = if prep.tris.is_empty() { 0.0 } else { prep.lo.y.min(0.0) };
-        TraceScene { bvh, light, env, emitters, ground_y, eps: (size * 1e-7).max(1e-9), checker }
+        let ground_open = open_irradiance(&light);
+        TraceScene { bvh, light, env, emitters, ground_y, ground_open, eps: (size * 1e-7).max(1e-9), checker }
+    }
+
+    /// Distancia al suelo del rayo que sale de `o` hacia `d`, si baja hacia él
+    /// (lo que sale justo por debajo, de una cara apoyada, lo toca en el acto).
+    fn ground_t(&self, o: DVec3, d: DVec3) -> Option<f64> {
+        (self.ground_y.is_finite() && d.y < -1e-12 && o.y > self.ground_y - 4.0 * self.eps)
+            .then(|| ((self.ground_y - o.y) / d.y).max(0.0))
+    }
+
+    /// Albedo del suelo que, sin nada encima, devuelve `color` (como mucho 1).
+    fn ground_albedo(&self, color: DVec3) -> DVec3 {
+        if luma(self.ground_open) <= 1e-12 {
+            return DVec3::splat(0.5);
+        }
+        let a = color * PI / self.ground_open.max(DVec3::splat(1e-12));
+        a.clamp(DVec3::ZERO, DVec3::ONE)
+    }
+
+    /// El suelo donde lo encuentra un rayo `d`: un plano difuso del color del
+    /// cielo que había en esa dirección.
+    fn ground_surface(&self, p: DVec3, d: DVec3) -> Surface {
+        Surface {
+            p: DVec3::new(p.x, self.ground_y, p.z),
+            ng: DVec3::Y,
+            ns: DVec3::Y,
+            albedo: self.ground_albedo(self.sky(d)),
+            metallic: 0.0,
+            alpha: 1.0,
+            emissive: DVec3::ZERO,
+            transmission: 0.0,
+            eta: 1.0,
+            thin: false,
+            absorption: DVec3::ZERO,
+            entering: true,
+            lambert: true,
+        }
     }
 
     fn sky(&self, d: DVec3) -> DVec3 {
@@ -152,19 +193,21 @@ impl TraceScene {
     }
 
     /// El primer impacto que el rayo no atraviesa (lo que pasa recto decide
-    /// al azar) y el factor por el que se multiplica la luz del camino.
-    fn intersect(&self, prep: &Prepared, o: DVec3, d: DVec3, rng: &mut Rng) -> (Option<Hit>, DVec3) {
+    /// al azar), o el suelo, y el factor por el que se multiplica la luz del camino.
+    fn intersect(&self, prep: &Prepared, o: DVec3, d: DVec3, rng: &mut Rng) -> (Option<Found>, DVec3) {
         let mut start = o;
         let mut travelled = 0.0;
         let mut weight = DVec3::ONE;
+        let ground = self.ground_t(o, d);
         for _ in 0..16 {
-            let Some(hit) = self.bvh.closest(start, d, f64::INFINITY) else { return (None, weight) };
+            let max = ground.map_or(f64::INFINITY, |t| t - travelled);
+            let Some(hit) = self.bvh.closest(start, d, max) else { return (ground.map(Found::Ground), weight) };
             let pass = self.pass(prep, &hit, d, false);
             let q = luma(pass).clamp(0.0, 1.0);
             if q <= 0.0 || rng.next() >= q {
                 // Lo que no pasa es la superficie según su cobertura.
                 let hit_weight = self.opacity(prep, &hit) / (1.0 - q);
-                return (Some(Hit { t: travelled + hit.t, ..hit }), weight * hit_weight);
+                return (Some(Found::Tri(Hit { t: travelled + hit.t, ..hit })), weight * hit_weight);
             }
             weight *= pass / q;
             travelled += hit.t + self.eps;
@@ -286,6 +329,7 @@ impl TraceScene {
             thin,
             absorption: glass.map_or(DVec3::ZERO, |g| rgb(g.absorption)),
             entering,
+            lambert: false,
         }
     }
 
@@ -298,7 +342,8 @@ impl TraceScene {
         // Lo que llega cruzando vidrio solo lo encuentra la luz directa.
         let weight = |crossed: bool, light: f64, bsdf: f64| if crossed { 1.0 } else { power_heuristic(light, bsdf) };
         let (wi, pdf) = self.env.sample(rng);
-        if pdf > 0.0 && wi.dot(s.ng) > 0.0 {
+        // El suelo tapa el cielo de debajo del horizonte.
+        if pdf > 0.0 && wi.dot(s.ng) > 0.0 && self.ground_t(s.offset(wi, self.eps), wi).is_none() {
             let (f, pdf_bsdf) = s.eval(wo, wi);
             if f != DVec3::ZERO {
                 let (through, crossed) = self.transmittance(prep, s.offset(wi, self.eps), wi, f64::INFINITY, volume);
@@ -322,8 +367,10 @@ impl TraceScene {
         out
     }
 
-    /// Luz que sale de `s` hacia `wo` (sin su emisión propia).
-    fn path(&self, prep: &Prepared, mut s: Surface, mut wo: DVec3, bounces: u32, rng: &mut Rng) -> DVec3 {
+    /// Luz que sale de `s` hacia `wo` (sin su emisión propia). `from_rough`:
+    /// el camino llega a `s` desde una superficie rugosa cuya luz directa ya
+    /// contó lo que cruza el vidrio.
+    fn path(&self, prep: &Prepared, mut s: Surface, mut wo: DVec3, bounces: u32, from_rough: bool, rng: &mut Rng) -> DVec3 {
         let mut out = DVec3::ZERO;
         let mut beta = DVec3::ONE;
         // Hasta el primer rebote difuso o rugoso no se recorta la luz (el sol
@@ -333,7 +380,7 @@ impl TraceScene {
         let mut medium = DVec3::ZERO;
         // El último rebote fuera del vidrio fue rugoso (su luz a través del
         // vidrio la dan los rayos de sombra) y el camino ha refractado desde él.
-        let (mut from_rough, mut caustic) = (false, false);
+        let (mut from_rough, mut caustic) = (from_rough, false);
         // Los cruces del vidrio no cuentan como rebotes (tienen su propio tope).
         let mut depth = 0;
         for step in 0..bounces.max(1) + GLASS_STEPS {
@@ -374,16 +421,21 @@ impl TraceScene {
             let (hit, factor) = self.intersect(prep, o, wi, rng);
             beta *= factor;
             let clamp = |c: DVec3, sharp: bool| if sharp { c } else { clamp_firefly(c) };
-            match hit {
-                None => {
-                    let light = beta * self.sky(wi) * mis(self.env.pdf(wi));
-                    out += clamp(light, sharp);
-                    break;
-                }
-                Some(hit) => {
-                    if medium != DVec3::ZERO {
-                        beta *= (-medium * hit.t).exp();
-                    }
+            let Some(hit) = hit else {
+                let light = beta * self.sky(wi) * mis(self.env.pdf(wi));
+                out += clamp(light, sharp);
+                break;
+            };
+            let t = match &hit {
+                Found::Tri(h) => h.t,
+                Found::Ground(t) => *t,
+            };
+            if medium != DVec3::ZERO {
+                beta *= (-medium * t).exp();
+            }
+            let surface = match hit {
+                Found::Ground(t) => self.ground_surface(o + wi * t, wi),
+                Found::Tri(hit) => {
                     let surface = self.surface(prep, &hit, wi);
                     if surface.emissive != DVec3::ZERO {
                         let cos = surface.ng.dot(-wi).abs();
@@ -391,11 +443,12 @@ impl TraceScene {
                         let light = beta * surface.emissive * mis(light_pdf);
                         out += clamp(light, sharp);
                     }
-                    sharp &= next.lobe == Lobe::Refraction || (next.lobe == Lobe::Specular && s.alpha < ROUGH_ALPHA);
-                    s = surface;
-                    wo = -wi;
+                    surface
                 }
-            }
+            };
+            sharp &= next.lobe == Lobe::Refraction || (next.lobe == Lobe::Specular && s.alpha < ROUGH_ALPHA);
+            s = surface;
+            wo = -wi;
             if beta == DVec3::ZERO {
                 break;
             }
@@ -434,6 +487,42 @@ impl TraceScene {
         }
         (shadowed, open)
     }
+
+    /// Irradiancia que llega al suelo en `p` rebotada en los objetos (con un
+    /// rayo; sin la emisión, que ya cuenta `ground_light`).
+    fn ground_bounce(&self, prep: &Prepared, p: DVec3, bounces: u32, rng: &mut Rng) -> DVec3 {
+        let wi = cosine_sample(DVec3::Y, rng);
+        let (hit, factor) = self.intersect(prep, p + DVec3::Y * self.eps, wi, rng);
+        let Some(Found::Tri(hit)) = hit else { return DVec3::ZERO };
+        let s = self.surface(prep, &hit, wi);
+        // Con muestreo por el coseno, E = L·cos/pdf = L·π.
+        clamp_firefly(self.path(prep, s, -wi, bounces, true, rng) * factor) * PI
+    }
+}
+
+/// Lo que encuentra un rayo.
+enum Found {
+    Tri(Hit),
+    /// El suelo a esa distancia.
+    Ground(f64),
+}
+
+/// Irradiancia del cielo en un plano horizontal que mira arriba, sumada por
+/// los píxeles del mapa (el giro alrededor de Y no la cambia).
+fn open_irradiance(light: &SceneLight) -> DVec3 {
+    let map = &light.lighting.background;
+    let (w, h) = (map.width, map.height);
+    let mut sum = DVec3::ZERO;
+    for y in 0..h {
+        let theta = PI * (y as f64 + 0.5) / h as f64;
+        let cos = theta.cos();
+        if cos <= 0.0 {
+            break;
+        }
+        let row = map.data[y * w..(y + 1) * w].iter().fold(DVec3::ZERO, |a, c| a + rgb(*c));
+        sum += row * (cos * theta.sin());
+    }
+    sum * (2.0 * PI * PI / (w * h).max(1) as f64) * light.intensity as f64
 }
 
 /// Punto de una superficie con su material.
@@ -458,6 +547,8 @@ struct Surface {
     absorption: DVec3,
     /// El rayo llegó por fuera.
     entering: bool,
+    /// Difuso sin reflejo (el suelo).
+    lambert: bool,
 }
 
 /// Parte de la BSDF de la que sale una dirección.
@@ -530,7 +621,9 @@ impl Surface {
     /// Reflectancia del dieléctrico: Fresnel exacto si transmite (con la
     /// reflexión total por dentro) y, si no, Schlick con el F0 del `ior`.
     fn fresnel_dielectric(&self, cos: f64) -> f64 {
-        if self.transmission > 0.0 {
+        if self.lambert {
+            0.0
+        } else if self.transmission > 0.0 {
             fresnel_exact(cos, self.eta)
         } else {
             let f0 = ((self.eta - 1.0) / (self.eta + 1.0)).powi(2);
@@ -926,6 +1019,8 @@ struct Half {
     ground: DVec3,
     shadowed: DVec3,
     open: DVec3,
+    /// Luz que el suelo devuelve de la que rebota en los objetos.
+    bounce: DVec3,
 }
 
 impl Half {
@@ -938,13 +1033,14 @@ impl Half {
             ground: self.ground + o.ground,
             shadowed: self.shadowed + o.shadowed,
             open: self.open + o.open,
+            bounce: self.bounce + o.bounce,
         }
     }
 
     /// Color medio sin la emisión.
     fn color(&self) -> DVec3 {
         let ratio = DVec3::select(self.open.cmpgt(DVec3::splat(1e-12)), self.shadowed / self.open, DVec3::ONE);
-        (self.radiance + self.ground * ratio.clamp(DVec3::ZERO, DVec3::splat(8.0))) / self.n.max(1) as f64
+        (self.radiance + self.ground * ratio.clamp(DVec3::ZERO, DVec3::splat(8.0)) + self.bounce) / self.n.max(1) as f64
     }
 
     fn albedo(&self) -> DVec3 {
@@ -1135,8 +1231,9 @@ fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, 
     for _ in 0..16 {
         let start = o + d * travelled;
         let hit = scene.bvh.closest(start, d, f64::INFINITY).map(|h| Hit { t: h.t + travelled, ..h });
-        let ground = (d.y < -1e-12 && o.y > scene.ground_y)
-            .then(|| (scene.ground_y - o.y) / d.y)
+        let ground = (o.y > scene.ground_y)
+            .then(|| scene.ground_t(o, d))
+            .flatten()
             .filter(|t| hit.is_none_or(|h| *t < h.t));
         if let Some(t) = ground {
             let p = o + d * t;
@@ -1144,6 +1241,12 @@ fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, 
             half.ground += bg * weight;
             half.shadowed += shadowed * weight;
             half.open += open * weight;
+            if bounces >= 2 {
+                let e = scene.ground_bounce(prep, p, bounces - 1, &mut rng);
+                if e.is_finite() {
+                    half.bounce += scene.ground_albedo(bg) * e * weight / PI;
+                }
+            }
             half.albedo += bg * weight;
             px.guide.add(luma(weight), DVec3::Y, p, rays.footprint(t));
             return;
@@ -1155,7 +1258,7 @@ fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, 
             half.emission += surface.emissive * w;
             half.albedo += surface.albedo * w;
             px.guide.add(luma(w), surface.ns, surface.p, rays.footprint(hit.t));
-            let light = scene.path(prep, surface, -d, bounces, &mut rng);
+            let light = scene.path(prep, surface, -d, bounces, false, &mut rng);
             // Una muestra rota (NaN) no estropea el píxel.
             if light.is_finite() {
                 half.radiance += light * w;
@@ -1331,13 +1434,25 @@ mod tests {
 
     /// Radiancia lineal de cada píxel de la vista frontal (sin suelo ni ruido quitado).
     fn radiance(doc: &Document, ev: &modeleasy_geom::EvaluatedScene, light: Option<SceneLight>, samples: u32) -> (Vec<Pixel>, Rays) {
+        radiance_with(doc, ev, light, samples, false)
+    }
+
+    fn radiance_with(
+        doc: &Document,
+        ev: &modeleasy_geom::EvaluatedScene,
+        light: Option<SceneLight>,
+        samples: u32,
+        ground: bool,
+    ) -> (Vec<Pixel>, Rays) {
         let opts = PreviewOptions { views: vec![View::Front], size: 32, ..PreviewOptions::default() };
         let mut prep = prepare(doc, ev, &opts);
         if let Some(l) = light {
             prep.light = Some(l);
         }
         let mut scene = TraceScene::new(doc, &prep, false);
-        scene.ground_y = -1e9;
+        if !ground {
+            scene.ground_y = f64::NEG_INFINITY;
+        }
         let half = (prep.hi - prep.lo).max_element() * 0.6;
         let vc = crate::preview::view_camera(View::Front, doc, &prep, (32, 32), half).cam;
         // De fondo, el cielo: lo que pasa recto ve la misma luz que lo que refracta.
@@ -1416,19 +1531,7 @@ mod tests {
         };
         let (doc, ev) = ball(r##"{"name": "m", "color": "#ffffff", "roughness": 0, "transmission": 1}"##);
         let (pixels, _) = radiance(&doc, &ev, Some(light), 32);
-        let rows = |ys: std::ops::Range<usize>| {
-            let mut sum = 0.0;
-            let mut n = 0.0;
-            for y in ys {
-                for x in 13..19 {
-                    let all = pixels[y * 32 + x].half[0].add(pixels[y * 32 + x].half[1]);
-                    sum += luma(all.color());
-                    n += 1.0;
-                }
-            }
-            sum / n
-        };
-        let (top, bottom) = (rows(9..14), rows(18..23));
+        let (top, bottom) = (rows_mean(&pixels, 9..14), rows_mean(&pixels, 18..23));
         assert!(top < 0.25 && bottom > 0.6, "arriba {top}, abajo {bottom}");
     }
 
@@ -1496,6 +1599,69 @@ mod tests {
         let (shade, far) = (ratio(DVec3::new(-0.7, 0.0, -0.85)), ratio(DVec3::new(3.0, 0.0, 3.0)));
         assert!(shade < 0.6, "{shade}");
         assert!(far > 0.95 && far <= 1.0 + 1e-9, "{far}");
+    }
+
+    /// Luminancia media de las filas `ys` del centro de la vista.
+    fn rows_mean(pixels: &[Pixel], ys: std::ops::Range<usize>) -> f64 {
+        let mut sum = 0.0;
+        let mut n = 0.0;
+        for y in ys {
+            for x in 13..19 {
+                let all = pixels[y * 32 + x].half[0].add(pixels[y * 32 + x].half[1]);
+                sum += luma(all.color());
+                n += 1.0;
+            }
+        }
+        sum / n
+    }
+
+    #[test]
+    fn the_ground_hides_the_sky_below_the_horizon() {
+        // Luz solo desde abajo: sin suelo la bola se ilumina por debajo; con
+        // él, esa luz no llega (ni al suelo, que no ve nada por encima).
+        let light = || SceneLight {
+            lighting: Arc::new(prepare_env(EnvMap::from_fn(64, 32, |d| if d.y < 0.0 { [1.0; 3] } else { [0.0; 3] }))),
+            rotation: 0.0,
+            intensity: 1.0,
+            background: false,
+        };
+        let (doc, ev) = scene(
+            r##"{"name": "t", "materials": [{"name": "m", "color": "#e7e7e7", "roughness": 1}],
+            "objects": [{"name": "bola", "material": "m", "ops": [{"op": "sphere", "radius": 1, "center": [0, 1.5, 0], "segments": 48, "rings": 24}]}]}"##,
+        );
+        let bottom = |ground| rows_mean(&radiance_with(&doc, &ev, Some(light()), 16, ground).0, 18..23);
+        let (open, covered) = (bottom(false), bottom(true));
+        assert!(open > 0.3 && covered < 0.02, "sin suelo {open}, con suelo {covered}");
+    }
+
+    #[test]
+    fn far_away_the_ground_looks_like_the_sky() {
+        // Un espejo pequeño y alto en un cielo uniforme: por debajo refleja
+        // el suelo, que lejos de todo devuelve lo mismo que el cielo.
+        let (doc, ev) = scene(
+            r##"{"name": "t", "materials": [{"name": "m", "color": "#ffffff", "metallic": 1, "roughness": 0}],
+            "objects": [{"name": "bola", "material": "m", "ops": [{"op": "sphere", "radius": 0.5, "center": [0, 20, 0], "segments": 48, "rings": 24}]}]}"##,
+        );
+        let (pixels, _) = radiance_with(&doc, &ev, Some(uniform_light()), 16, true);
+        let (top, bottom) = (rows_mean(&pixels, 9..14), rows_mean(&pixels, 18..23));
+        assert!((top - bottom).abs() < 0.05 * top, "arriba {top}, abajo {bottom}");
+    }
+
+    #[test]
+    fn the_ground_takes_the_color_of_lit_objects() {
+        let (doc, ev) = scene(
+            r##"{"name": "t", "environment": {"preset": "sky"},
+            "materials": [{"name": "rojo", "color": "#d02020", "roughness": 0.8}],
+            "objects": [{"name": "pared", "material": "rojo", "ops": [{"op": "cube", "size": [0.2, 1.5, 2], "center": [0, 0.75, 0]}]}]}"##,
+        );
+        let prep = prepare(&doc, &ev, &PreviewOptions::default());
+        let scene = TraceScene::new(&doc, &prep, false);
+        let mut rng = Rng::new(5);
+        let mut bounce = |p: DVec3| (0..4000).fold(DVec3::ZERO, |a, _| a + scene.ground_bounce(&prep, p, 4, &mut rng)) / 4000.0;
+        // Junto a la cara de la pared que da el sol (+X), luz roja; lejos, casi nada.
+        let (near, far) = (bounce(DVec3::new(0.25, 0.0, 0.0)), bounce(DVec3::new(6.0, 0.0, 6.0)));
+        assert!(near.x > near.z * 3.0 && luma(near) > 0.02 * luma(scene.ground_open), "{near} {}", scene.ground_open);
+        assert!(luma(far) < luma(near) * 0.05, "{far} {near}");
     }
 
     #[test]

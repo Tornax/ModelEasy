@@ -1,13 +1,12 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: sombras con entorno (9.5). `prepare` separa la
-luz dominante del cielo (`environment::Sun`) y el difuso sin ella (`sh_sky`);
-las vistas rápidas (`render/src/shadow.rs`) y el visor (pasadas en
-`viewport.rs`, `ssao.wgsl`) hacen mapa de sombras con PCSS, SSAO y un suelo que
-recoge sombras; el `.glb` lleva el sol como `KHR_lights_punctual`.
+**2026-11-21.** Última tarea: el suelo del trazado como plano difuso en los
+rebotes (9.5). Tapa el cielo de debajo del horizonte (`ground_t`), su albedo
+sale del cielo en esa dirección entre la irradiancia libre (`open_irradiance`)
+y recoge la luz que rebota en los objetos (`ground_bounce`, un rayo por muestra).
 
-**Siguiente:** suelo que recoge sombras como plano difuso real en los rebotes (9.5).
+**Siguiente:** filtro à-trous guiado por albedo, normal y profundidad (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -40,7 +39,8 @@ diario completo que había aquí).
   entre piezas que se tocan, pesos `voxel`, formas clave en el `import` de escenas.
 - **Fase 9.5 (parte):** vidrio (`transmission`, `ior`, volumen) en el trazado y
   en el `.glb`; sombras de la luz dominante del entorno, SSAO y suelo en vistas
-  rápidas y visor, y el sol en el `.glb`.
+  rápidas y visor, y el sol en el `.glb`; el suelo del trazado, difuso en los
+  rebotes y con la luz rebotada de los objetos.
 
 ## Pendiente
 
@@ -49,8 +49,6 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.5 Render y exportación**
-- [ ] Suelo que recoge sombras como plano difuso real en los rebotes, y los rayos
-  que bajan del horizonte lo intersecan
 - [ ] Filtro à-trous guiado por albedo, normal y profundidad (manchas con `draft`)
 - [ ] Tests opcionales (por variable de entorno) que importan de verdad: Godot sin
   interfaz, three.js `GLTFLoader` en Node y `gltf-validator` de Khronos
@@ -167,9 +165,10 @@ diario completo que había aquí).
   con su `ior` contra el aire) y el tinte del color se aplica en cada cruce. El
   visor y las vistas rápidas lo muestran como transparencia, sin refracción. En
   el `.obj` solo va `Ni`. La opacidad sigue siendo cobertura, como en los
-  motores. El suelo que recoge sombras no refleja ni se
-  colorea con la luz rebotada de los objetos (sí con la de los emisivos), y
-  los objetos ven por debajo del horizonte el suelo del cielo, no ese suelo.
+  motores. El suelo que recoge sombras es difuso (no
+  refleja) y su albedo es el que hace que lejos de todo se vea como el cielo
+  de debajo del horizonte, como mucho 1: si ese cielo brilla más que lo que
+  recibiría un suelo blanco, la luz rebotada en él se queda corta.
   Con `draft` (16 muestras) el filtro puede dejar manchas suaves en sombras
   complejas.
 - Esqueletos: skinning lineal (giros muy fuertes de un hueso sobre su eje
