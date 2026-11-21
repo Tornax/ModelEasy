@@ -1,13 +1,15 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: el filtro del trazado con `draft` (9.5). Guía
-nueva, la visibilidad de la luz dominante (un rayo de sombra por muestra),
-que guarda los bordes de sombra; luminancias suavizadas, varianza por
-momentos, albedo de lo que se ve a través del vidrio pulido y muestreo del
-entorno sin puntos sueltos junto al sol. Banco: `denoise_bench` (ignorado).
+**2026-11-21.** Última tarea: tests opcionales que importan el `.glb` de
+verdad (`crates/modeleasy-io/tests/motores.rs`: gltf-validator, three.js en
+Node y Godot sin interfaz; `motores/instalar.sh` los prepara). **Escritos pero
+sin ejecutar nunca**: falta instalar las herramientas, pasarlos con
+`MODELEASY_ENGINES` y arreglar lo que encuentren. Revisadas las limitaciones:
+plan de reestructuración en «Fase 10».
 
-**Siguiente:** tests opcionales que importan el `.glb` de verdad (9.5).
+**Siguiente:** Fase 10, empezando por a) caché por prefijo de ops y b)
+atributos genéricos, que son también la base del grafo de nodos.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -51,8 +53,43 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.5 Render y exportación**
-- [ ] Tests opcionales (por variable de entorno) que importan de verdad: Godot sin
-  interfaz, three.js `GLTFLoader` en Node y `gltf-validator` de Khronos
+- [ ] Tests opcionales que importan de verdad (Godot sin interfaz, three.js
+  `GLTFLoader` en Node, `gltf-validator`): escritos en `tests/motores.rs`,
+  falta ejecutarlos (`sh crates/modeleasy-io/tests/motores/instalar.sh` y
+  `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`)
+
+**Fase 10, reestructuración contra las limitaciones** (orden recomendado)
+- [ ] a) Evaluación incremental con caché por prefijo de ops (hash del
+  contenido): las formas clave con `params` dejan de reevaluar todo el objeto;
+  el `import` de una escena evalúa solo lo que necesita su objeto (un error en
+  otro ya no lo impide). Base del grafo de nodos.
+- [ ] b) Atributos genéricos en la malla (aristas afiladas, pesos, máscaras)
+  en vez de parámetros por objeto: quita el único `smooth_angle` por asset y
+  da sitio a `assign`. También para el grafo de nodos.
+- [ ] c) Caras con agujeros (contornos interiores; se triangula solo al
+  exportar o pintar): `boolean` deja de partir en convexos alargados, y sobran
+  el refinado de `max_aspect`, los vértices alineados en las caras vecinas y su
+  presupuesto.
+- [ ] d) `import` como sub-escena (el archivo se expande en objetos propios):
+  animaciones de piezas rígidas, luces, esqueletos y animaciones de la
+  biblioteca, y el esqueleto derivado siempre de la op (no fijado al añadirla).
+- [ ] e) Pila de restricciones en el rig: IK con peso y límites que se puede
+  apagar en una animación, copiar giro, mirar a un objeto; el gizmo en pose
+  mueve el objetivo de la IK.
+- [ ] f) Ediciones a mano que sobreviven a la lista de ops, guardadas
+  proyectadas sobre la superficie (punto más cercano), no por índice: formas
+  clave esculpidas, pesos pintados, jaula de `bake` editable. (Identidad
+  estable de vértices es el problema del nombrado topológico: evitarlo.)
+- [ ] Arreglos sueltos: tangentes en los morph targets del `.glb`,
+  `JOINTS_1`, `normalTexture.scale`/`occlusionTexture.strength` y un
+  `uv_transform` por mapa; `twist_segments` siguiendo el ángulo en el tiempo
+  (más de media vuelta); vidrio anidado con prioridades; sombras del visor en
+  cascadas ajustadas a la cámara; `.apng` también por MCP; mejor empaquetado
+  en `unwrap` y más búsqueda en `convex`.
+- Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
+  skinning lineal en glTF, gizmos bajo escala no uniforme (cizalla), `Ni` en
+  `.obj`. Caros aunque posibles: cáusticas (otro algoritmo de trazado) y un
+  filtro de ruido mucho mejor sin librerías en C.
 
 ## Decisiones que no conviene repetir
 - Filtro del trazado: inflar la varianza en cada pasada (por la correlación
