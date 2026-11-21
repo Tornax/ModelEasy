@@ -297,7 +297,11 @@ caras conservan las etiquetas de sus ops (`asiento`, `top`…), así que se pued
 seguir editando. Los materiales llegan completos (texturas procedurales o de
 imagen incluidas; las rutas de las imágenes se reescriben para la escena que
 importa) y, con el mismo nombre que uno de la escena, se usa el suyo si es igual
-o se crea otro con sufijo (`on_conflict`, como arriba). La copia
+o se crea otro con sufijo (`on_conflict`, como arriba). Las formas clave llegan
+como las de un glTF: la malla es la base, el objeto que importa recibe una
+forma clave por cada una (las del mismo nombre en el objeto y sus hijos son una
+sola) con su peso en reposo, y las pistas `shapes` de sus animaciones pasan a la
+escena (las suaves, muestreadas). La copia
 sigue al original: cambiar la biblioteca (o lo que ella importe) rehace la
 malla, y la interfaz vigila también esos archivos. Los ciclos (una escena que
 se importa a sí misma, directa o indirectamente) dan error.
@@ -309,9 +313,9 @@ triángulos, piezas, materiales y la ruta que hay que poner en `path`; con
 defecto del MCP es `MODELEASY_LIBRARY` o su raíz. En la interfaz, el menú
 **+ → Biblioteca** ofrece los de la carpeta de la escena y los de
 `MODELEASY_LIBRARY`, y el editor de la op tiene un desplegable con los objetos
-de la escena elegida. Esqueletos, animaciones, `bake`, `lod` y `collision` del
-original no se traen (van en el objeto que importa), y todo el asset usa un
-solo `smooth_angle`.
+de la escena elegida. Esqueletos, animaciones de objetos y huesos, `bake`, `lod`
+y `collision` del original no se traen (van en el objeto que importa), y todo
+el asset usa un solo `smooth_angle`.
 
 ### UVs, color por vértice y texturas
 
@@ -653,8 +657,9 @@ describe con ops, como el resto del modelo:
   sus nombres en `extras.targetNames` (los que leen Blender, Godot y three.js);
   las pistas van como canales `weights` (las suaves, muestreadas). Los LOD
   llevan las formas llevadas a su malla simplificada.
-- Las de un `.glb`/`.gltf` importado llegan solas (ver la op import): cambian
-  el campo `morphs` de la op y las ops que siguen se aplican también a ellas.
+- Las de un `.glb`/`.gltf` o de un asset de la biblioteca importado llegan
+  solas (ver la op import): cambian el campo `morphs` de la op y las ops que
+  siguen se aplican también a ellas.
 
 `analyze` dice cuánto se mueve como mucho un vértice en cada forma y avisa de
 las que no mueven nada. En la interfaz, la sección «Formas clave» del inspector

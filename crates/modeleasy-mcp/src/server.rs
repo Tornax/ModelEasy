@@ -103,7 +103,7 @@ del mismo nombre: rename lo usa si es igual y si no crea roble_2; reuse, siempre
 del archivo: peso})} \
 malla editable con UV, colores y materiales (los de una escena, completos); cada pieza (nodo, objeto), etiquetada con su \
 nombre; sigue los cambios del archivo. Un .glb/.gltf con piel da al objeto su skeleton (weights imported) y sus \
-animaciones; sus morph targets, shape_keys (params que cambian morphs) con sus animaciones; sus cámaras van a la escena. library lista los assets de una carpeta."),
+animaciones; sus morph targets (y las formas clave de una escena), shape_keys (params que cambian morphs) con sus animaciones; sus cámaras van a la escena. library lista los assets de una carpeta."),
     ("ediciones", "Actúan sobre select (por defecto todas las caras)."),
     ("translate", "{op: translate, offset, falloff (m: lo de alrededor se mueve en parte, con caída suave)}"),
     ("rotate", "{op: rotate, degrees: [x,y,z], pivot (centro de la selección), falloff}"),

@@ -5,17 +5,20 @@
 //! visibles, en el espacio local del objeto; sin objeto, todo lo visible en
 //! el espacio del mundo. Cada objeto es una pieza (etiqueta con su nombre),
 //! las caras sin material reciben el de su objeto y los materiales llegan
-//! completos (con sus texturas procedurales).
+//! completos (con sus texturas procedurales). Las formas clave llegan como
+//! las de un glTF: la malla base, sus desplazamientos y las pistas `shapes`
+//! de las animaciones.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use glam::DMat4;
-use modeleasy_core::Document;
+use glam::{DMat4, DVec3};
+use modeleasy_core::{Document, Interp};
 
 use super::{
-    cached, clean_name, file_stamp, is_scene, load, remember, scene_assets, FileMaterial, Imported, Stamp,
+    cached, clean_name, file_stamp, is_scene, load, remember, scene_assets, FileMaterial, FileMorph,
+    FileMorphAnimation, FileMorphChannel, Imported, Stamp,
 };
 use crate::eval::EvaluatedScene;
 use crate::mesh::Mesh;
@@ -73,9 +76,12 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
     let mut mesh = Mesh::new();
     let mut pieces = Vec::new();
     let mut notes = Vec::new();
+    // Formas clave: las del mismo nombre en varios objetos son una sola.
+    let mut morphs: Vec<FileMorph> = Vec::new();
     for &i in &included {
         let e = &scene.objects[i];
-        let mut m = (*e.mesh).clone();
+        // La malla sin formas: los pesos en reposo pasan a las formas clave del que importa.
+        let mut m = (**e.basis()).clone();
         if let Some(mat) = &e.material {
             let id = m.material_id(mat);
             for f in m.faces.iter_mut().filter(|f| f.material.is_none()) {
@@ -90,8 +96,24 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
         for f in &mut m.faces {
             f.add_tag(tag);
         }
-        m.transform(base * e.world);
+        let to_import = base * e.world;
+        m.transform(to_import);
+        let offset = mesh.positions.len();
         mesh.append(&m);
+        if let Some(shapes) = &e.shapes {
+            for (k, name) in shapes.names.iter().enumerate() {
+                let id = morphs.iter().position(|f| &f.name == name).unwrap_or_else(|| {
+                    morphs.push(FileMorph { name: name.clone(), weight: shapes.weights[k], deltas: Vec::new() });
+                    morphs.len() - 1
+                });
+                if morphs[id].weight != shapes.weights[k] {
+                    notes.push(format!("la forma '{name}' pesa distinto en sus objetos: se usa un peso"));
+                }
+                let deltas = &mut morphs[id].deltas;
+                deltas.resize(offset, DVec3::ZERO);
+                deltas.extend(shapes.deltas[k].iter().map(|d| to_import.transform_vector3(*d)));
+            }
+        }
         pieces.push(piece);
         let src = &doc.objects[e.mesh_source];
         if src.skeleton.is_some() {
@@ -101,8 +123,17 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
             notes.push("sin bake, lod ni collision (van en el objeto que importa)".to_string());
         }
     }
-    if !doc.animations.is_empty() {
-        notes.push("sin animaciones".to_string());
+    for m in &mut morphs {
+        m.deltas.resize(mesh.positions.len(), DVec3::ZERO);
+    }
+    let names: Vec<&str> = included.iter().map(|&i| scene.objects[i].name.as_str()).collect();
+    let morph_animations = shape_animations(doc, &names, &morphs, &mut notes);
+    let moves = doc.animations.iter().flat_map(|a| &a.tracks).any(|t| {
+        names.contains(&t.object.as_str())
+            && (t.bone.is_some() || !t.position.is_empty() || !t.rotation.is_empty() || !t.scale.is_empty())
+    });
+    if moves {
+        notes.push("sin animaciones de objetos ni huesos (solo los pesos de las formas clave)".to_string());
     }
     let materials = mesh
         .material_names
@@ -122,7 +153,59 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
     }
     notes.sort();
     notes.dedup();
-    Ok(Imported { mesh, materials, smooth_angle, notes, pieces, ..Imported::default() })
+    Ok(Imported { mesh, materials, smooth_angle, notes, pieces, morphs, morph_animations, ..Imported::default() })
+}
+
+/// Las pistas `shapes` de los objetos `names` en cada animación de la
+/// escena, como canales de las formas `morphs` (las suaves, muestreadas a 30
+/// fps). Si dos objetos animan una forma del mismo nombre, manda el primero.
+fn shape_animations(
+    doc: &Document,
+    names: &[&str],
+    morphs: &[FileMorph],
+    notes: &mut Vec<String>,
+) -> Vec<FileMorphAnimation> {
+    let mut out = Vec::new();
+    for a in &doc.animations {
+        let mut channels: Vec<FileMorphChannel> = Vec::new();
+        for name in names {
+            let Some(track) = a.track(name, None) else {
+                continue;
+            };
+            for (shape, keys) in track.shapes.iter().filter(|(_, k)| !k.is_empty()) {
+                let Some(morph) = morphs.iter().position(|m| &m.name == shape) else {
+                    continue;
+                };
+                if channels.iter().any(|c| c.morph == morph) {
+                    notes.push(format!("varios objetos animan la forma '{shape}' en '{}': se usa una", a.name));
+                    continue;
+                }
+                let (times, values) = match track.interpolation {
+                    Interp::Smooth => {
+                        let end = keys.last().map_or(0.0, |k| k.0);
+                        let n = (end * 30.0).ceil().max(1.0) as usize;
+                        let times: Vec<f64> = (0..=n).map(|s| end * s as f64 / n as f64).collect();
+                        let values = times
+                            .iter()
+                            .map(|&t| track.shape_weight(shape, t, a.looping).unwrap_or(0.0))
+                            .collect();
+                        (times, values)
+                    }
+                    _ => keys.iter().copied().unzip(),
+                };
+                channels.push(FileMorphChannel {
+                    morph,
+                    step: track.interpolation == Interp::Step,
+                    times,
+                    values,
+                });
+            }
+        }
+        if !channels.is_empty() {
+            out.push(FileMorphAnimation { name: a.name.clone(), looping: a.looping, channels });
+        }
+    }
+    out
 }
 
 /// Hijo (o nieto…) visible de `root`: él y los que hay entre los dos lo son.

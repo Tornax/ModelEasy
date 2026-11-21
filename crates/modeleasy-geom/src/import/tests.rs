@@ -917,3 +917,73 @@ fn builder_welds_only_vertices_that_move_together() {
     assert_eq!(built.morph[0], vec![DVec3::Y * 2.0], "girados y escalados con la pieza");
     assert!(built.morph[5].is_empty(), "sin formas en esa cara");
 }
+
+#[test]
+fn scene_shape_keys_come_with_the_asset() {
+    let dir = temp_dir("biblioteca-formas");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(
+        dir.join("lib/caras.json"),
+        r#"{"name": "caras",
+        "objects": [
+            {"name": "cabeza", "position": [2, 0, 0], "rotation": [0, 90, 0], "ops": [
+                {"op": "cube", "segments": [1, 4, 1]},
+                {"op": "extrude", "distance": 0.2, "select": "top", "tag": "tapa"}],
+             "shape_keys": [
+                {"name": "alta", "weight": 0.25, "params": [{"op": 1, "set": {"distance": 0.6}}]},
+                {"name": "bulto", "ops": [{"op": "translate", "offset": [0, 0, 0.3], "select": "front", "falloff": 0.4}]}]},
+            {"name": "ceja", "parent": "cabeza", "position": [0, 1, 0], "rotation": [0, 90, 0],
+             "ops": [{"op": "cube", "size": [0.3, 0.05, 0.05], "center": [0, 0.5, 0]}],
+             "shape_keys": [{"name": "alta", "weight": 0.25, "ops": [{"op": "translate", "offset": [0.1, 0, 0]}]}]}
+        ],
+        "animations": [{"name": "hablar", "loop": true, "tracks": [
+            {"object": "cabeza", "interpolation": "smooth", "shapes": {"alta": [[0, 0], [1, 1], [2, 0]]},
+             "position": [[0, [2, 0, 0]], [2, [2, 1, 0]]]},
+            {"object": "ceja", "shapes": {"alta": [[0, 1]]}}]}]}"#,
+    )
+    .unwrap();
+    let lib = Document::load(dir.join("lib/caras.json")).unwrap();
+    assert!(lib.validate().is_empty(), "{:?}", lib.validate());
+
+    let data = load_part(&dir.join("lib/caras.json"), Some("cabeza")).unwrap();
+    let names: Vec<&str> = data.morphs.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["alta", "bulto"], "las del mismo nombre son una");
+    assert!(data.morphs.iter().all(|m| m.deltas.len() == data.mesh.positions.len()));
+    // La ceja (girada 90° bajo la cabeza) se mueve en los ejes del asset.
+    let ceja: Vec<DVec3> = data.morphs[0].deltas[data.mesh.positions.len() - 8..].to_vec();
+    assert!(ceja.iter().all(|d| (*d - DVec3::new(0.0, 0.0, -0.1)).length() < 1e-9), "{ceja:?}");
+    assert!(data.morphs[1].deltas[data.mesh.positions.len() - 8..].iter().all(|d| *d == DVec3::ZERO));
+    // La malla es la base (pesos 0): el tapón sube 0.2.
+    let n = data.mesh.positions.len() - 8;
+    let top = data.mesh.positions[..n].iter().map(|p| p.y).fold(f64::MIN, f64::max);
+    assert!((top - 0.7).abs() < 1e-9, "{top}");
+
+    let mut doc = importer(&dir, r#"{"op":"import","path":"lib/caras.json","object":"cabeza"}"#);
+    let notes = adopt(&mut doc, None);
+    for want in ["2 formas clave", "animaciones de formas: hablar", "sin animaciones de objetos", "varios objetos animan"]
+    {
+        assert!(notes[0].contains(want), "falta «{want}»: {notes:?}");
+    }
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    let keys = &doc.objects[0].shape_keys;
+    assert_eq!((keys[0].name.as_str(), keys[0].weight), ("alta", 0.25));
+
+    // Se ve como en la biblioteca: el mismo peso en reposo y las mismas formas.
+    let ours = crate::evaluate(&doc).unwrap();
+    let theirs = crate::evaluate(&lib).unwrap();
+    let (o, l) = (&ours.objects[0], theirs.get("cabeza").unwrap());
+    let n = l.mesh.positions.len();
+    let gap = |a: &[DVec3], b: &[DVec3]| a.iter().zip(b).map(|(p, q)| (*p - *q).length()).fold(0.0, f64::max);
+    assert!(gap(&o.mesh.positions[..n], &l.mesh.positions) < 1e-9);
+    let (os, ls) = (o.shapes.as_ref().unwrap(), l.shapes.as_ref().unwrap());
+    for k in 0..2 {
+        assert!(gap(&os.deltas[k][..n], &ls.deltas[k]) < 1e-9, "forma {k}");
+    }
+    // La pista suave llega muestreada y en bucle.
+    let (a, b) = (doc.animation("hablar").unwrap(), lib.animation("hablar").unwrap());
+    assert!(a.looping);
+    for t in [0.0, 0.3, 0.5, 1.0, 1.7] {
+        let (x, y) = (a.shape_weight("cosa", "alta", t).unwrap(), b.shape_weight("cabeza", "alta", t).unwrap());
+        assert!((x - y).abs() < 5e-3, "t={t}: {x} frente a {y}");
+    }
+}

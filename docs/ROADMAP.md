@@ -1,13 +1,12 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: pesos `voxel` (9.4). El calor se difunde por un
-volumen de vóxeles desde el hueso más cercano por dentro (distancia
-geodésica), y los pesos dependen solo de la posición: una manga sobre el brazo
-pesa como el brazo de debajo (diferencia 0.004; con `heat`, 0.03), y las piezas
-metidas en otra ya no quedan tapadas.
+**2026-11-21.** Última tarea: formas clave en el `import` de escenas `.json`
+(9.4). Un asset de la biblioteca trae la malla base, una forma clave por cada
+una del objeto y sus hijos (las del mismo nombre, juntas) con su peso en reposo,
+y las pistas `shapes` de sus animaciones, como un glTF con morph targets.
 
-**Siguiente:** formas clave en el `import` de escenas `.json` (biblioteca).
+**Siguiente:** `transmission` + `ior` en el path tracer y en el `.glb` (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -37,16 +36,13 @@ diario completo que había aquí).
 - **Fase 9.4 (parte):** `unwrap` en rejilla, `simplify` con posición óptima y
   cuádricas de atributos, `bevel` exacto, `apply_scale`, `boolean` con
   `max_aspect`, `convex` con planos de aristas cóncavas y cortes por adelantado, `heat`
-  entre piezas que se tocan, pesos `voxel`.
+  entre piezas que se tocan, pesos `voxel`, formas clave en el `import` de escenas.
 
 ## Pendiente
 
 **Fase 8, ecosistema**
 - [ ] Grafo de nodos
 - [ ] Plugins
-
-**9.4 Calidad de los algoritmos**
-- [ ] Formas clave en el `import` de escenas `.json` (biblioteca)
 
 **9.5 Render y exportación**
 - [ ] `transmission` + `ior` en el path tracer (BSDF dieléctrica) y en el `.glb`
@@ -193,10 +189,11 @@ diario completo que había aquí).
   piel, solo donde los vértices pesan igual; si no, en cuadriláteros); los
   demás quedan en triángulos salvo con `quads` (y `merge: false` deja las caras
   del archivo tal cual).
-- `import` de una escena `.json` (biblioteca) trae la malla en reposo: sin
-  esqueletos, formas clave, animaciones, `bake`, `lod` ni `collision` del
-  original, y con un solo `smooth_angle` para todo el asset (el del primer
-  objeto que tenga). Evalúa la escena entera, así que un error en otro de sus
+- `import` de una escena `.json` (biblioteca) trae la malla en reposo con sus
+  formas clave (las del mismo nombre en varios objetos se juntan, con un solo
+  peso y la pista del primero que la anime): sin esqueletos, animaciones de
+  objetos ni huesos, `bake`, `lod` ni `collision` del original, y con un solo
+  `smooth_angle` para todo el asset (el del primer objeto que tenga). Evalúa la escena entera, así que un error en otro de sus
   objetos impide importar cualquiera. Las miniaturas y el catálogo de `library`
   evalúan cada escena de la carpeta (la primera vez; después, de la caché).
 - Pesos `voxel`: vóxeles de 1/160 del lado mayor (fijo), así que dedos o
