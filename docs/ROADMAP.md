@@ -1,14 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: descomposición `convex` tipo CoACD (9.4). Los
-cortes candidatos incluyen los planos de las aristas cóncavas, las posiciones
-se afinan por sección áurea y se puntúan sin cortar (quickhull propio,
-`geom/src/hull.rs`); en anillos mira hasta tres cortes adelante (toro: del 189 %
-al 108 % del volumen; taza: del 369 % al 125 %).
+**2026-11-21.** Última tarea: pesos `heat` entre piezas sueltas (9.4). Las
+que se tocan se unen con aristas virtuales donde los dos lados reciben calor
+del mismo hueso (`skin::bridges`): la costura de un brazo en dos piezas
+doblado 60° se abría 2.8 cm y ahora 1 mm; un brazo pegado al costado sigue
+sin llevarse el cuerpo.
 
-**Siguiente:** resto de la fase 9.4 (pesos `heat` entre piezas) o formas clave
-en el `import` de escenas `.json`.
+**Siguiente:** modo `voxel` para los pesos (piezas que se atraviesan) o formas
+clave en el `import` de escenas `.json`.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -37,7 +37,8 @@ diario completo que había aquí).
   con `cage`/`match` y caché en disco.
 - **Fase 9.4 (parte):** `unwrap` en rejilla, `simplify` con posición óptima y
   cuádricas de atributos, `bevel` exacto, `apply_scale`, `boolean` con
-  `max_aspect`, `convex` con planos de aristas cóncavas y cortes por adelantado.
+  `max_aspect`, `convex` con planos de aristas cóncavas y cortes por adelantado, `heat`
+  entre piezas que se tocan.
 
 ## Pendiente
 
@@ -46,8 +47,8 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.4 Calidad de los algoritmos**
-- [ ] Pesos `heat`: aristas virtuales entre piezas sueltas cercanas; después, modo
-  `voxel` (geodesic voxel binding) para piezas que se atraviesan y vértices tapados
+- [ ] Pesos en modo `voxel` (geodesic voxel binding) para piezas que se
+  atraviesan y vértices tapados
 - [ ] Formas clave en el `import` de escenas `.json` (biblioteca)
 
 **9.5 Render y exportación**
@@ -62,6 +63,10 @@ diario completo que había aquí).
   interfaz, three.js `GLTFLoader` en Node y `gltf-validator` de Khronos
 
 ## Decisiones que no conviene repetir
+- Puentes de `heat` entre piezas: unir donde los dos lados ven algún hueso en
+  común conecta demasiado (desde fuera se ven casi todos) y estiraba el
+  tobillo del pantalón hacia el zapato; hay que exigir el mismo hueso más
+  cercano.
 - Dependencias en Rust puro: no hay cmake en esta máquina (manifold-rust, LSCM
   propio en vez de xatlas, crate `exr`).
 - `boolean` con `max_aspect`: solo con vértices interiores se atasca (los
@@ -163,8 +168,9 @@ diario completo que había aquí).
   escala en los ejes del objeto: en el `.glb` su +Y va hacia la punta por el
   giro más corto, y si tiene escala no uniforme en alguna animación se queda
   sin giro (glTF escala en los ejes del nodo); con `roll` no hay esa diferencia.
-- Pesos `heat`: el calor no pasa entre piezas sueltas; una pieza que no ve
-  ningún hueso toma el más cercano, y los vértices tapados por otra pieza solo
+- Pesos `heat`: el calor pasa entre piezas sueltas solo donde se tocan (a
+  menos de media arista) y los dos lados reciben calor del mismo hueso; una
+  pieza que no ve ningún hueso ni toca otra con calor toma el más cercano, y los vértices tapados por otra pieza solo
   reciben lo que difunden sus vecinos (analyze los cuenta). Se recalculan al
   cambiar la malla o los huesos, no la IK (~0.4 s con 16 000 vértices y 20 huesos).
 - Por defecto las rotaciones se interpolan grado a grado (Euler X→Y→Z) y en el

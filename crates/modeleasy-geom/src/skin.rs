@@ -8,6 +8,9 @@
 //! (L + M·H) w = M·H·p con el laplaciano de cotangentes L, las áreas M de los
 //! vértices y H = 1 / distancia². Así un brazo pegado al cuerpo no se lleva
 //! los vértices del costado, y las articulaciones se doblan con suavidad.
+//! Las piezas sueltas que se tocan se unen con aristas virtuales (`bridges`)
+//! donde los dos lados reciben calor del mismo hueso, para que una costura
+//! entre piezas no se abra al doblarla.
 
 use std::collections::HashMap;
 
@@ -330,39 +333,40 @@ pub fn compute_with(
             // Fuente de calor de cada vértice: los huesos más cercanos que ve.
             let mut h = vec![0.0; n];
             let mut p: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-            let mut seen_any = vec![false; n];
-            let sources: Vec<(f64, Vec<usize>, bool)> = (0..n)
+            // Huesos que ve cada vértice.
+            let mut seen: Vec<Vec<usize>> = vec![Vec::new(); n];
+            let sources: Vec<(f64, Vec<usize>, Vec<usize>)> = (0..n)
                 .map(|v| {
                     if !used[v] {
-                        return (0.0, Vec::new(), false);
+                        return (0.0, Vec::new(), Vec::new());
                     }
                     let d = distances(v);
                     let min = d.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
                     let pos = mesh.positions[v];
                     let mut closest = Vec::new();
-                    let mut any = false;
+                    let mut sees = Vec::new();
                     for (b, (dist, q)) in d.iter().enumerate() {
                         let dir = *q - pos;
                         let len = dir.length();
-                        let visible =
-                            len < 1e-9 || !bvh.occluded(pos, dir / len, len * (1.0 - 1e-6), Some(v as u32));
-                        any |= visible;
-                        if visible && *dist <= min * (1.0 + 1e-4) + 1e-12 {
-                            closest.push(b);
+                        if len < 1e-9 || !bvh.occluded(pos, dir / len, len * (1.0 - 1e-6), Some(v as u32)) {
+                            sees.push(b);
+                            if *dist <= min * (1.0 + 1e-4) + 1e-12 {
+                                closest.push(b);
+                            }
                         }
                     }
-                    (min, closest, any)
+                    (min, closest, sees)
                 })
                 .collect();
-            for (v, (min, closest, any)) in sources.into_iter().enumerate() {
-                seen_any[v] = any;
+            for (v, (min, closest, sees)) in sources.into_iter().enumerate() {
+                seen[v] = sees;
                 if !closest.is_empty() {
                     h[v] = closest.len() as f64 / min.max(1e-4).powi(2);
                     let share = 1.0 / closest.len() as f64;
                     p[v] = closest.into_iter().map(|b| (b, share)).collect();
                 }
             }
-            hidden = (0..n).filter(|&v| used[v] && !seen_any[v]).count();
+            hidden = (0..n).filter(|&v| used[v] && seen[v].is_empty()).count();
 
             // Laplaciano de cotangentes y área de cada vértice.
             let mut tris: Vec<[u32; 3]> = Vec::new();
@@ -389,21 +393,25 @@ pub fn compute_with(
                     *edge.entry(crate::mesh::edge_key(i, j)).or_default() += cot * 0.5;
                 }
             }
+            // Las piezas sueltas que se tocan se unen con aristas virtuales.
+            let mut faces: Vec<Vec<u32>> = tris.iter().map(|t| t.to_vec()).collect();
+            let bridges = bridges(&mesh.positions, &used, &components(n, &faces), edge.keys(), &p, &seen);
+            faces.extend(bridges.iter().map(|&(i, j, _)| vec![i, j]));
             // Las cotangentes negativas (triángulos obtusos) se recortan: así
             // el calor nunca sale negativo.
             let mut rows: Vec<Vec<(u32, f64)>> = vec![Vec::new(); n];
             let mut diag = vec![0.0; n];
-            for ((i, j), w) in edge {
-                let w = w.max(1e-6);
+            let cotangents = edge.into_iter().map(|((i, j), w)| (i, j, w.max(1e-6)));
+            for (i, j, w) in cotangents.chain(bridges) {
                 rows[i as usize].push((j, -w));
                 rows[j as usize].push((i, -w));
                 diag[i as usize] += w;
                 diag[j as usize] += w;
             }
 
-            // Una pieza sin ningún vértice con fuente (todos tapados) toma la
-            // del hueso más cercano, aunque no lo vea.
-            let faces: Vec<Vec<u32>> = tris.iter().map(|t| t.to_vec()).collect();
+            // Una pieza sin ningún vértice con fuente (todos tapados) ni
+            // unida a otra que la tenga toma la del hueso más cercano, aunque
+            // no lo vea.
             let comp = components(n, &faces);
             let mut heated: HashMap<usize, bool> = HashMap::new();
             for v in (0..n).filter(|&v| used[v]) {
@@ -503,6 +511,88 @@ pub fn compute_with(
     skin.seconds = start.elapsed().as_secs_f64();
     Ok(skin)
 }
+
+/// Aristas virtuales (i, j, peso) entre piezas sueltas que se tocan: une cada
+/// vértice con los de otras piezas a menos de media arista (la media de las
+/// suyas, la menor de los dos), con más peso cuanto más cerca, si los dos
+/// reciben calor del mismo hueso (el más cercano que ven) o uno no ve ninguno.
+/// Así el calor pasa por una costura entre dos piezas, pero no entre un brazo
+/// pegado al costado y el cuerpo, ni entre el bajo de una pieza y la que
+/// empieza ahí con otro hueso (pantalón y zapato).
+fn bridges<'a>(
+    positions: &[DVec3],
+    used: &[bool],
+    comp: &[usize],
+    edges: impl Iterator<Item = &'a (u32, u32)>,
+    sources: &[Vec<(usize, f64)>],
+    seen: &[Vec<usize>],
+) -> Vec<(u32, u32, f64)> {
+    let ids: Vec<usize> = (0..positions.len()).filter(|&v| used[v]).collect();
+    if ids.iter().all(|&v| comp[v] == comp[ids[0]]) {
+        return Vec::new();
+    }
+    let mut length = vec![(0.0, 0usize); positions.len()];
+    for &(i, j) in edges {
+        let l = positions[i as usize].distance(positions[j as usize]);
+        for k in [i as usize, j as usize] {
+            length[k].0 += l;
+            length[k].1 += 1;
+        }
+    }
+    let reach: Vec<f64> =
+        length.iter().map(|&(l, c)| if c > 0 { 0.5 * l / c as f64 } else { 0.0 }).collect();
+    // Cada pareja se busca desde el vértice de menos alcance (el que manda),
+    // en una rejilla con celdas del alcance mediano.
+    let mut sorted: Vec<f64> = ids.iter().map(|&v| reach[v]).filter(|r| *r > 0.0).collect();
+    sorted.sort_by(f64::total_cmp);
+    let Some(&cell) = sorted.get(sorted.len() / 2) else { return Vec::new() };
+    let key = |p: DVec3| (p / cell).floor().as_i64vec3().to_array();
+    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
+    for &v in &ids {
+        grid.entry(key(positions[v])).or_default().push(v);
+    }
+    let mut out: Vec<(u32, u32, f64)> = Vec::new();
+    let mut near: Vec<usize> = Vec::new();
+    for &v in &ids {
+        let rv = reach[v];
+        if rv <= 0.0 {
+            continue;
+        }
+        near.clear();
+        let span = (rv / cell).ceil() as i64;
+        if (2 * span + 1).pow(3) as usize > ids.len() {
+            near.extend(&ids);
+        } else {
+            let c = key(positions[v]);
+            for x in -span..=span {
+                for y in -span..=span {
+                    for z in -span..=span {
+                        near.extend(grid.get(&[c[0] + x, c[1] + y, c[2] + z]).into_iter().flatten());
+                    }
+                }
+            }
+        }
+        for &u in &near {
+            if comp[u] == comp[v] || reach[u] < rv || (reach[u] == rv && u < v) {
+                continue;
+            }
+            let d = positions[v].distance(positions[u]);
+            let (sv, su) = (&sources[v], &sources[u]);
+            let hidden = seen[v].is_empty() || seen[u].is_empty();
+            if d < rv && (hidden || sv.iter().any(|x| su.iter().any(|y| x.0 == y.0))) {
+                let (i, j) = crate::mesh::edge_key(v as u32, u as u32);
+                out.push((i, j, BRIDGE * (1.0 - d / rv)));
+            }
+        }
+    }
+    out.sort_unstable_by_key(|e| (e.0, e.1));
+    out
+}
+
+/// Peso de una arista virtual entre dos vértices que coinciden. Mucho más que
+/// el de una arista de la superficie (~0.6 con triángulos equiláteros): con 1,
+/// la costura de un brazo en dos piezas doblado 60° se abría 1 cm; con 20, 1 mm.
+const BRIDGE: f64 = 20.0;
 
 /// Reparto del peso de los huesos con `twist_segments` entre sus segmentos
 /// (en `Skeleton::rig`): por la posición del vértice a lo largo del hueso,
@@ -904,6 +994,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn loose_pieces_that_touch_share_heat() {
+        // El brazo en dos piezas sueltas que se tocan en el codo, cada una con
+        // sus cortes: al doblarlo, la costura no se abre.
+        let mesh = ops(r#"[
+            {"op": "cylinder", "radius": 0.15, "height": 1, "segments": 12, "center": [-0.5, 0, 0], "rotation": [0, 0, 90]},
+            {"op": "bisect", "origin": [-0.2, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [-0.5, 0, 0], "normal": [1, 0, 0]},
+            {"op": "cylinder", "radius": 0.15, "height": 1, "segments": 12, "center": [0.5, 0, 0], "rotation": [0, 0, 90]},
+            {"op": "bisect", "origin": [0.2, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [0.5, 0, 0], "normal": [1, 0, 0]}]"#);
+        let (_, sk) = arm();
+        let skin = compute(&mesh, &sk).unwrap();
+        let bend = DMat4::from_rotation_z(60f64.to_radians());
+        let posed = deform(&mesh, &skin, &[DMat4::IDENTITY, bend]);
+        let mut gap: f64 = 0.0;
+        for (i, p) in mesh.positions.iter().enumerate() {
+            for (j, q) in mesh.positions.iter().enumerate().skip(i + 1) {
+                if (*p - *q).length() < 1e-9 {
+                    gap = gap.max((posed.positions[i] - posed.positions[j]).length());
+                }
+            }
+        }
+        // Sin las aristas virtuales se abría 2.8 cm.
+        assert!(gap < 0.002, "{gap}");
+        assert_eq!(skin.hidden, 0);
     }
 
     #[test]
