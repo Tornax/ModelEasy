@@ -1,14 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: pesos `heat` entre piezas sueltas (9.4). Las
-que se tocan se unen con aristas virtuales donde los dos lados reciben calor
-del mismo hueso (`skin::bridges`): la costura de un brazo en dos piezas
-doblado 60° se abría 2.8 cm y ahora 1 mm; un brazo pegado al costado sigue
-sin llevarse el cuerpo.
+**2026-11-21.** Última tarea: pesos `voxel` (9.4). El calor se difunde por un
+volumen de vóxeles desde el hueso más cercano por dentro (distancia
+geodésica), y los pesos dependen solo de la posición: una manga sobre el brazo
+pesa como el brazo de debajo (diferencia 0.004; con `heat`, 0.03), y las piezas
+metidas en otra ya no quedan tapadas.
 
-**Siguiente:** modo `voxel` para los pesos (piezas que se atraviesan) o formas
-clave en el `import` de escenas `.json`.
+**Siguiente:** formas clave en el `import` de escenas `.json` (biblioteca).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -38,7 +37,7 @@ diario completo que había aquí).
 - **Fase 9.4 (parte):** `unwrap` en rejilla, `simplify` con posición óptima y
   cuádricas de atributos, `bevel` exacto, `apply_scale`, `boolean` con
   `max_aspect`, `convex` con planos de aristas cóncavas y cortes por adelantado, `heat`
-  entre piezas que se tocan.
+  entre piezas que se tocan, pesos `voxel`.
 
 ## Pendiente
 
@@ -47,8 +46,6 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.4 Calidad de los algoritmos**
-- [ ] Pesos en modo `voxel` (geodesic voxel binding) para piezas que se
-  atraviesan y vértices tapados
 - [ ] Formas clave en el `import` de escenas `.json` (biblioteca)
 
 **9.5 Render y exportación**
@@ -63,6 +60,11 @@ diario completo que había aquí).
   interfaz, three.js `GLTFLoader` en Node y `gltf-validator` de Khronos
 
 ## Decisiones que no conviene repetir
+- Pesos `voxel`: sembrar cada hueso en todos los grupos del volumen (en los
+  más cercanos a él) da el costado del torso al brazo que tiene al lado. Y si
+  el volumen fuera solo celdas, se unirían las piezas que se acercan a menos de
+  un vóxel; por eso los vóxeles de superficie fuera de toda pieza cerrada se
+  parten en un nodo por pieza.
 - Puentes de `heat` entre piezas: unir donde los dos lados ven algún hueso en
   común conecta demasiado (desde fuera se ven casi todos) y estiraba el
   tobillo del pantalón hacia el zapato; hay que exigir el mismo hueso más
@@ -171,7 +173,7 @@ diario completo que había aquí).
 - Pesos `heat`: el calor pasa entre piezas sueltas solo donde se tocan (a
   menos de media arista) y los dos lados reciben calor del mismo hueso; una
   pieza que no ve ningún hueso ni toca otra con calor toma el más cercano, y los vértices tapados por otra pieza solo
-  reciben lo que difunden sus vecinos (analyze los cuenta). Se recalculan al
+  reciben lo que difunden sus vecinos (analyze los cuenta; para eso, `voxel`). Se recalculan al
   cambiar la malla o los huesos, no la IK (~0.4 s con 16 000 vértices y 20 huesos).
 - Por defecto las rotaciones se interpolan grado a grado (Euler X→Y→Z) y en el
   `.glb` se muestrean a 30 fps (con `rotation_mode: quat`, slerp y claves tal
@@ -197,6 +199,11 @@ diario completo que había aquí).
   objeto que tenga). Evalúa la escena entera, así que un error en otro de sus
   objetos impide importar cualquiera. Las miniaturas y el catálogo de `library`
   evalúan cada escena de la carpeta (la primera vez; después, de la caché).
+- Pesos `voxel`: vóxeles de 1/160 del lado mayor (fijo), así que dedos o
+  piezas más finas que eso y separadas por menos de medio vóxel se unen; las
+  caras de `assign` se fijan sin suavizar el resto alrededor. Un grupo de
+  vóxeles al que no llega ningún hueso toma cada vóxel del más cercano en
+  línea recta. Tarda más que `heat` (~0.3 s un brazo; crece con el volumen).
 - Formas clave: solo mueven vértices (misma topología); se describen con ops,
   así que no se pueden esculpir a mano. Cada forma con `params` vuelve a
   evaluar todas las ops del objeto (un modelo importado con muchas formas tarda

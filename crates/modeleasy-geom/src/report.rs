@@ -308,7 +308,16 @@ pub fn skin_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option
     } else {
         format!("{:.1} s", skin.seconds)
     };
-    let mut s = format!("esqueleto: {} huesos, pesos {} en {time}", sk.bones.len(), sk.weights.name());
+    let voxels = if skin.voxel > 0.0 {
+        format!(
+            " (vóxeles de {:.1} mm: se unen las piezas a menos de {:.1} mm)",
+            skin.voxel * 1000.0,
+            skin.voxel * 500.0
+        )
+    } else {
+        String::new()
+    };
+    let mut s = format!("esqueleto: {} huesos, pesos {}{voxels} en {time}", sk.bones.len(), sk.weights.name());
     let rig = sk.rig();
     let counts: Vec<String> = rig
         .bones
@@ -350,7 +359,8 @@ pub fn skin_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option
     }
     if skin.hidden > 0 && sk.weights == modeleasy_core::WeightMode::Heat {
         s.push_str(&format!(
-            "\n  {} vértices no ven ningún hueso (tapados por otra pieza): toman el peso de sus vecinos",
+            "\n  {} vértices no ven ningún hueso (tapados por otra pieza): toman el peso de sus vecinos \
+             (weights voxel los reparte por el volumen)",
             skin.hidden
         ));
     }

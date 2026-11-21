@@ -558,6 +558,13 @@ se calculan solos:
   huesos que ve cada vértice, como los «pesos automáticos» de Blender: las
   articulaciones se doblan con suavidad y un brazo pegado al cuerpo no se lleva el
   costado. `rigid` da cada pieza suelta entera a un hueso (máquinas, robots).
+  `voxel` difunde el calor por el volumen (vóxeles de 1/160 del lado mayor)
+  desde el hueso más cercano por dentro: para piezas que se atraviesan (ropa
+  sobre el cuerpo, una pieza metida en otra), cuyos vértices tapados `heat`
+  solo rellena con los vecinos. Los pesos dependen solo de la posición, así
+  que dos piezas superpuestas se mueven igual; las que solo se acercan a menos
+  de medio vóxel se unen (`analyze` da el tamaño) y `assign` fija sus caras
+  sin suavizar alrededor.
   `imported` usa los del archivo de la op `import` (ver «Importar modelos»).
   `assign: [{"bone": ..., "select": ...}]` fija a un hueso las caras de una selección.
 - Cada vértice lleva hasta 4 huesos. `analyze` cuenta los vértices de cada hueso y

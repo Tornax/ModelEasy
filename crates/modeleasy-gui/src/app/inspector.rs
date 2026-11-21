@@ -634,7 +634,8 @@ impl ModelEasyApp {
                     row(
                         ui,
                         "Pesos",
-                        "weights: heat (suaves, para personajes), rigid (cada pieza suelta con un hueso: máquinas) \
+                        "weights: heat (suaves, para personajes), rigid (cada pieza suelta con un hueso: máquinas), \
+                         voxel (por el volumen: piezas que se atraviesan, como ropa sobre el cuerpo) \
                          o imported (los del archivo de la op import; lo que no esté en él, por calor)",
                         |ui| {
                             w::choose_enum(
@@ -645,6 +646,7 @@ impl ModelEasyApp {
                                 &[
                                     (WeightMode::Heat, "suaves (heat)"),
                                     (WeightMode::Rigid, "rígidos por pieza"),
+                                    (WeightMode::Voxel, "por volumen (voxel)"),
                                     (WeightMode::Imported, "del archivo (imported)"),
                                 ],
                             )

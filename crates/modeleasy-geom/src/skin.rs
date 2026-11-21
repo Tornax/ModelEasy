@@ -10,7 +10,10 @@
 //! los vértices del costado, y las articulaciones se doblan con suavidad.
 //! Las piezas sueltas que se tocan se unen con aristas virtuales (`bridges`)
 //! donde los dos lados reciben calor del mismo hueso, para que una costura
-//! entre piezas no se abra al doblarla.
+//! entre piezas no se abra al doblarla. Los pesos `voxel` (en `voxel`)
+//! difunden el calor por el volumen en vez de por la superficie.
+
+mod voxel;
 
 use std::collections::HashMap;
 
@@ -39,6 +42,8 @@ pub struct Skin {
     pub bone_vertices: Vec<usize>,
     /// Vértices que ningún hueso veía (sus pesos salen solo de la difusión).
     pub hidden: usize,
+    /// Lado de los vóxeles con `weights: voxel` (0 en los demás modos).
+    pub voxel: f64,
     pub seconds: f64,
 }
 
@@ -110,7 +115,8 @@ impl Sparse {
 
 /// Gradiente conjugado con precondicionador de Jacobi sobre los vértices
 /// libres; `x` entra con la estimación inicial (y los valores fijos).
-fn solve(a: &Sparse, b: &[f64], x: &mut [f64], fixed: &[bool]) {
+/// Para cuando el residuo baja a `tol` veces el lado derecho.
+fn solve(a: &Sparse, b: &[f64], x: &mut [f64], fixed: &[bool], tol: f64) {
     let n = b.len();
     // Lado derecho de los libres: b − A_libres,fijos · x_fijos.
     let mut rhs = b.to_vec();
@@ -137,7 +143,7 @@ fn solve(a: &Sparse, b: &[f64], x: &mut [f64], fixed: &[bool]) {
     let mut ap = vec![0.0; n];
     for _ in 0..(4 * n).clamp(200, 20_000) {
         let norm_r = r.iter().map(|v| v * v).sum::<f64>().sqrt();
-        if norm_r <= 1e-7 * norm_b {
+        if norm_r <= tol * norm_b {
             break;
         }
         a.mul(&p, &mut ap, fixed);
@@ -294,6 +300,7 @@ pub fn compute_with(
 
     let mut weights: Vec<Vec<f64>> = vec![vec![0.0; n]; bones.len()];
     let mut hidden = 0;
+    let mut voxel_size = 0.0;
     // Importados sin vértices por rellenar: no hace falta difundir nada.
     let mode = match skeleton.weights {
         WeightMode::Imported if (0..n).all(|v| !used[v] || fixed_w[v].is_some()) => {
@@ -326,6 +333,30 @@ pub fn compute_with(
                     (None, None) => nearest(&distances(v)),
                 };
                 weights[b][v] = 1.0;
+            }
+        }
+        Some(WeightMode::Voxel) => {
+            // Los vértices sin caras (o una malla sin ninguna) toman después
+            // el hueso más cercano.
+            if let Some(vox) = voxel::Voxels::new(&mesh.positions, &triangles(mesh)) {
+                let field = vox.weights(&seg);
+                for v in (0..n).filter(|&v| used[v]) {
+                    match &fixed_w[v] {
+                        Some(w) => {
+                            for &(b, x) in w {
+                                weights[b][v] = x;
+                            }
+                        }
+                        None => {
+                            for (c, s) in vox.sample(v, mesh.positions[v]) {
+                                for (b, w) in weights.iter_mut().enumerate() {
+                                    w[v] += s * field[b][c];
+                                }
+                            }
+                        }
+                    }
+                }
+                voxel_size = vox.size;
             }
         }
         Some(WeightMode::Heat) => {
@@ -369,13 +400,7 @@ pub fn compute_with(
             hidden = (0..n).filter(|&v| used[v] && seen[v].is_empty()).count();
 
             // Laplaciano de cotangentes y área de cada vértice.
-            let mut tris: Vec<[u32; 3]> = Vec::new();
-            for (fi, f) in mesh.faces.iter().enumerate() {
-                let pts = mesh.face_points(fi);
-                for t in triangulate(&pts, mesh.face_normal(fi)) {
-                    tris.push(t.map(|i| f.verts[i]));
-                }
-            }
+            let tris = triangles(mesh);
             let mut area = vec![0.0; n];
             let mut edge: HashMap<(u32, u32), f64> = HashMap::new();
             for t in &tris {
@@ -462,7 +487,7 @@ pub fn compute_with(
                                     None => pv,
                                 };
                             }
-                            solve(a, &rhs, x, fixed);
+                            solve(a, &rhs, x, fixed, 1e-7);
                         }
                     });
                 }
@@ -478,6 +503,7 @@ pub fn compute_with(
         weights: vec![[0.0; INFLUENCES]; n],
         bone_vertices: vec![0; split.len],
         hidden,
+        voxel: voxel_size,
         seconds: 0.0,
     };
     for v in 0..n {
@@ -510,6 +536,17 @@ pub fn compute_with(
     }
     skin.seconds = start.elapsed().as_secs_f64();
     Ok(skin)
+}
+
+/// Triángulos de las caras de la malla (índices de vértice).
+fn triangles(mesh: &Mesh) -> Vec<[u32; 3]> {
+    let mut tris = Vec::new();
+    for (fi, f) in mesh.faces.iter().enumerate() {
+        for t in triangulate(&mesh.face_points(fi), mesh.face_normal(fi)) {
+            tris.push(t.map(|i| f.verts[i]));
+        }
+    }
+    tris
 }
 
 /// Aristas virtuales (i, j, peso) entre piezas sueltas que se tocan: une cada
@@ -810,6 +847,7 @@ pub fn transfer(from: &Mesh, skin: &Skin, to: &Mesh) -> Skin {
         weights: Vec::with_capacity(to.positions.len()),
         bone_vertices: skin.bone_vertices.clone(),
         hidden: 0,
+        voxel: skin.voxel,
         seconds: 0.0,
     };
     for src in vertex_sources(from, to) {
@@ -1024,6 +1062,137 @@ mod tests {
         assert_eq!(skin.hidden, 0);
     }
 
+    /// Peso del hueso `b` en el vértice `v`.
+    fn weight(skin: &Skin, v: usize, b: usize) -> f32 {
+        skin.influences(v).find(|e| e.0 == b).map_or(0.0, |e| e.1)
+    }
+
+    #[test]
+    fn voxel_weights_blend_at_the_joint() {
+        let (mesh, mut sk) = arm();
+        sk.weights = WeightMode::Voxel;
+        let skin = compute(&mesh, &sk).unwrap();
+        assert!(skin.voxel > 0.0 && skin.voxel < 0.02, "{}", skin.voxel);
+        for (v, p) in mesh.positions.iter().enumerate() {
+            let total: f32 = skin.influences(v).map(|e| e.1).sum();
+            assert!((total - 1.0).abs() < 1e-5, "{total}");
+            if p.x < -0.45 {
+                assert!(weight(&skin, v, 0) > 0.95, "{p} {:?}", skin.weights[v]);
+            }
+            if p.x > 0.45 {
+                assert!(weight(&skin, v, 1) > 0.95, "{p} {:?}", skin.weights[v]);
+            }
+            if p.x.abs() < 1e-9 && p.y.abs() > 0.1 {
+                assert!((0.3..0.7).contains(&weight(&skin, v, 0)), "{p} {:?}", skin.weights[v]);
+            }
+        }
+        let mut by_x: Vec<(f64, f32)> =
+            mesh.positions.iter().enumerate().map(|(v, p)| (p.x, weight(&skin, v, 1))).collect();
+        by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for pair in by_x.windows(2) {
+            if pair[1].0 - pair[0].0 > 1e-6 {
+                assert!(pair[1].1 >= pair[0].1 - 0.02, "{pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn voxel_weights_follow_position_through_overlapping_pieces() {
+        // Una manga (cilindro cerrado más ancho) alrededor del codo: sus
+        // vértices no ven los huesos (los tapa el brazo). Con `voxel`, cada
+        // vértice de la manga pesa como el del brazo que tiene debajo.
+        let mesh = ops(r#"[
+            {"op": "cylinder", "radius": 0.15, "height": 2, "segments": 12, "rotation": [0, 0, 90], "tag": "brazo"},
+            {"op": "cylinder", "radius": 0.18, "height": 1.2, "segments": 12, "rotation": [0, 0, 90], "tag": "manga"},
+            {"op": "bisect", "origin": [-0.5, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [-0.2, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [0, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [0.2, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [0.5, 0, 0], "normal": [1, 0, 0]}]"#);
+        let (_, mut sk) = arm();
+        let pairs: Vec<(usize, usize)> = mesh
+            .positions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.x.abs() < 0.55 && (p.y * p.y + p.z * p.z).sqrt() > 0.17)
+            .filter_map(|(s, p)| {
+                let q = DVec3::new(p.x, p.y * 0.15 / 0.18, p.z * 0.15 / 0.18);
+                mesh.positions.iter().position(|r| (*r - q).length() < 1e-6).map(|a| (s, a))
+            })
+            .collect();
+        assert!(pairs.len() >= 60, "{}", pairs.len());
+        let worst = |skin: &Skin| {
+            pairs.iter().map(|&(s, a)| (weight(skin, s, 1) - weight(skin, a, 1)).abs()).fold(0.0, f32::max)
+        };
+        let heat = compute(&mesh, &sk).unwrap();
+        sk.weights = WeightMode::Voxel;
+        let skin = compute(&mesh, &sk).unwrap();
+        assert!(worst(&skin) < 0.08, "voxel {} heat {}", worst(&skin), worst(&heat));
+        assert!(worst(&skin) < worst(&heat), "voxel {} heat {}", worst(&skin), worst(&heat));
+        assert_eq!(skin.hidden, 0);
+        assert!(heat.hidden > 0);
+    }
+
+    #[test]
+    fn voxel_weights_keep_close_pieces_apart() {
+        // El brazo a 4 mm del costado (menos que un vóxel, 6 mm): los vóxeles
+        // de las dos superficies se tocan, pero el torso no se lleva el brazo.
+        let mesh = ops(
+            r#"[{"op": "cube", "size": [0.4, 1, 0.3], "center": [0, 1, 0], "segments": [2, 6, 2], "tag": "torso"},
+            {"op": "cube", "size": [0.12, 0.8, 0.12], "center": [0.264, 1, 0], "segments": [1, 4, 1], "tag": "brazo"}]"#,
+        );
+        let sk = skeleton(
+            r#"{"weights": "voxel", "bones": [{"name": "torso", "head": [0, 0.5, 0], "tail": [0, 1.5, 0]},
+                {"name": "brazo", "head": [0.264, 1.35, 0], "tail": [0.264, 0.65, 0]}]}"#,
+        );
+        let skin = compute(&mesh, &sk).unwrap();
+        assert!(skin.voxel > 0.004, "{}", skin.voxel);
+        let (torso, brazo) = (mesh.find_tag("torso").unwrap(), mesh.find_tag("brazo").unwrap());
+        for f in &mesh.faces {
+            let b = if f.has_tag(torso) { 0 } else if f.has_tag(brazo) { 1 } else { continue };
+            for &v in &f.verts {
+                let p = mesh.positions[v as usize];
+                assert!(weight(&skin, v as usize, b) > 0.99, "{p} {:?}", skin.weights[v as usize]);
+            }
+        }
+    }
+
+    #[test]
+    fn voxel_weights_reach_pieces_inside_others() {
+        // El brazo entra en el torso: sus vértices de dentro no ven ningún
+        // hueso, pero por el volumen siguen siendo del brazo, y el torso no
+        // se lleva nada del brazo.
+        let mesh = ops(
+            r#"[{"op": "cube", "size": [0.4, 1, 0.3], "center": [0, 1, 0], "segments": [2, 6, 2], "tag": "torso"},
+            {"op": "cube", "size": [0.5, 0.12, 0.12], "center": [0.35, 1.3, 0], "segments": [5, 1, 1], "tag": "brazo"}]"#,
+        );
+        let mut sk = skeleton(
+            r#"{"weights": "voxel", "bones": [{"name": "torso", "head": [0, 0.5, 0], "tail": [0, 1.5, 0]},
+                {"name": "brazo", "head": [0.2, 1.3, 0], "tail": [0.6, 1.3, 0]}]}"#,
+        );
+        let skin = compute(&mesh, &sk).unwrap();
+        let (torso, brazo) = (mesh.find_tag("torso").unwrap(), mesh.find_tag("brazo").unwrap());
+        for f in &mesh.faces {
+            for &v in &f.verts {
+                let (v, p) = (v as usize, mesh.positions[v as usize]);
+                if f.has_tag(brazo) && p.x > 0.3 {
+                    assert!(weight(&skin, v, 1) > 0.9, "{p} {:?}", skin.weights[v]);
+                }
+                if f.has_tag(torso) && p.y < 1.1 {
+                    assert!(weight(&skin, v, 0) > 0.9, "{p} {:?}", skin.weights[v]);
+                }
+            }
+        }
+        // `assign` sigue mandando.
+        sk.assign = vec![serde_json::from_str(r#"{"bone": "torso", "select": "brazo"}"#).unwrap()];
+        let skin = compute(&mesh, &sk).unwrap();
+        for f in mesh.faces.iter().filter(|f| f.has_tag(brazo)) {
+            for &v in &f.verts {
+                assert_eq!(weight(&skin, v as usize, 0), 1.0);
+            }
+        }
+    }
+
     #[test]
     fn simplified_mesh_follows_the_pose() {
         let (mesh, sk) = arm();
@@ -1074,3 +1243,4 @@ mod tests {
         assert!((at(DVec3::new(1.0, 1.0, 0.0)) - DVec3::new(0.5, 0.5, 0.0)).length() < 1e-12);
     }
 }
+

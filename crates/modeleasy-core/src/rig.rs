@@ -128,6 +128,10 @@ pub enum WeightMode {
     /// Cada pieza suelta de la malla va entera con un hueso (el que más
     /// cerca tiene la mayoría de sus vértices). Para máquinas y robots.
     Rigid,
+    /// Calor difundido por el volumen de la malla (vóxeles) desde el hueso
+    /// más cercano por dentro: para piezas que se atraviesan (ropa sobre el
+    /// cuerpo) o vértices tapados; los pesos dependen solo de la posición.
+    Voxel,
     /// Los del archivo de las ops import (glTF con piel), por nombre de
     /// hueso; los vértices que ya no están sobre la superficie importada (o
     /// sin pesos de huesos que existan) se reparten por calor desde los demás.
@@ -139,6 +143,7 @@ impl WeightMode {
         match self {
             WeightMode::Heat => "heat",
             WeightMode::Rigid => "rigid",
+            WeightMode::Voxel => "voxel",
             WeightMode::Imported => "imported",
         }
     }

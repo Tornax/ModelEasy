@@ -467,7 +467,7 @@ pub struct AddObjectArgs {
     pub pivot: Option<Value>,
     /// Esqueleto: {bones: [{name, parent, head: [x,y,z] (articulación), tail, deform=true, roll (grados: ejes
     /// propios como Blender, +Y a la punta; sus claves giran y escalan en ellos), twist_segments (2-8: reparte el giro
-    /// sobre su eje y el del hijo de la punta: antebrazo)}] en la malla; weights=heat (suave: personajes) | rigid (cada pieza suelta con un hueso: máquinas) | imported (los del .glb de import); assign:
+    /// sobre su eje y el del hijo de la punta: antebrazo)}] en la malla; weights=heat (suave: personajes) | rigid (cada pieza suelta con un hueso: máquinas) | voxel (por volumen: piezas que se atraviesan, ropa) | imported (los del .glb de import); assign:
     /// [{bone, select}] fija caras; ik: cadenas que siguen a un hueso de control (op_doc ik)}.
     #[serde(default)]
     #[schemars(schema_with = "object_schema")]
