@@ -502,6 +502,33 @@ fn scene_object_comes_in_its_local_space_with_children() {
 }
 
 #[test]
+fn scene_object_imports_although_another_fails() {
+    let dir = temp_dir("rota");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    std::fs::write(
+        dir.join("lib/mixta.json"),
+        r#"{"name": "mixta", "objects": [
+            {"name": "bien", "ops": [{"op": "cube"}, {"op": "boolean", "operation": "difference", "object": "molde"}]},
+            {"name": "molde", "visible": false, "ops": [{"op": "cube", "size": [0.5, 2, 0.5]}]},
+            {"name": "mal", "ops": [{"op": "cube"}, {"op": "extrude", "distance": 0.1, "select": "no_existe"}]}]}"#,
+    )
+    .unwrap();
+    // La escena entera no evalúa, pero «bien» (con su herramienta oculta) sí se importa.
+    assert!(crate::evaluate(&Document::load(dir.join("lib/mixta.json")).unwrap()).is_err());
+    let scene = crate::evaluate(&importer(&dir, r#"{"op":"import","path":"lib/mixta.json","object":"bien"}"#))
+        .unwrap();
+    let v = analyze(&scene.objects[0].mesh).volume.unwrap();
+    assert!((v - 0.75).abs() < 1e-9, "{v}");
+    let e = crate::evaluate(&importer(&dir, r#"{"op":"import","path":"lib/mixta.json","object":"mal"}"#))
+        .unwrap_err();
+    assert!(e.contains("no_existe"), "{e}");
+    assert!(crate::evaluate(&importer(&dir, r#"{"op":"import","path":"lib/mixta.json"}"#)).is_err());
+    let assets = catalog(&dir).unwrap();
+    let ok: Vec<(&str, bool)> = assets.iter().map(|a| (a.object.as_deref().unwrap(), a.data.is_ok())).collect();
+    assert_eq!(ok, [("bien", true), ("mal", false)]);
+}
+
+#[test]
 fn scene_imports_follow_nested_files_and_stop_cycles() {
     let dir = temp_dir("anidada");
     std::fs::create_dir_all(dir.join("lib")).unwrap();

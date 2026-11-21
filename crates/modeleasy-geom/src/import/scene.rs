@@ -1,9 +1,9 @@
 //! Objetos de otra escena .json: la biblioteca de assets.
 //!
-//! La escena se evalúa entera (con sus propios imports, relativos a su
-//! carpeta) y del objeto pedido se toman su malla y las de sus hijos
-//! visibles, en el espacio local del objeto; sin objeto, todo lo visible en
-//! el espacio del mundo. Cada objeto es una pieza (etiqueta con su nombre),
+//! Del objeto pedido se toman su malla y las de sus hijos visibles, en el
+//! espacio local del objeto; sin objeto, todo lo visible en el espacio del
+//! mundo. Solo se evalúan esas mallas y las que usan (con sus propios
+//! imports, relativos a su carpeta): un error en otro objeto no las impide. Cada objeto es una pieza (etiqueta con su nombre),
 //! las caras sin material reciben el de su objeto y los materiales llegan
 //! completos (con sus texturas procedurales). Las formas clave llegan como
 //! las de un glTF: la malla base, sus desplazamientos y las pistas `shapes`
@@ -37,8 +37,10 @@ impl Drop for Opened {
     }
 }
 
-/// Carga y evalúa una escena para importarla (cortando los ciclos de import).
-fn evaluated(path: &Path) -> Result<(Document, EvaluatedScene), String> {
+/// Evalúa para importarlo el objeto `object` de la escena `doc`, leída de
+/// `path` (con sus hijos visibles; None = todo lo visible), cortando los
+/// ciclos de import.
+fn evaluated(path: &Path, doc: &Document, object: Option<&str>) -> Result<EvaluatedScene, String> {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if OPEN.with(|o| o.borrow().contains(&key)) {
         return Err("se importa a sí misma (ciclo de ops import entre escenas)".into());
@@ -48,38 +50,49 @@ fn evaluated(path: &Path) -> Result<(Document, EvaluatedScene), String> {
     }
     OPEN.with(|o| o.borrow_mut().push(key));
     let _open = Opened;
-    let doc = Document::load(path)?;
-    let scene = crate::eval::evaluate(&doc)?;
-    Ok((doc, scene))
+    crate::eval::evaluate_meshes(doc, &included(doc, object)?)
 }
 
 pub(crate) fn read(path: &Path, object: Option<&str>) -> Result<Imported, String> {
-    let (doc, scene) = evaluated(path)?;
+    let doc = Document::load(path)?;
+    let scene = evaluated(path, &doc, object)?;
     part(&doc, &scene, object)
 }
 
+/// Los objetos que trae importar `object` (él, el primero, y sus hijos
+/// visibles; None = todo lo visible).
+fn included(doc: &Document, object: Option<&str>) -> Result<Vec<usize>, String> {
+    let all = 0..doc.objects.len();
+    let Some(name) = object else {
+        return Ok(all.filter(|&i| doc.world_matrix(i).1).collect());
+    };
+    let r = doc.object_index(name).ok_or_else(|| {
+        let roots: Vec<&str> = assets_of(doc).into_iter().map(|i| doc.objects[i].name.as_str()).collect();
+        format!("no existe el objeto '{name}'; objetos: {}", roots.join(", "))
+    })?;
+    // El pedido, el primero.
+    Ok(std::iter::once(r).chain(all.filter(|&i| visible_under(doc, i, r))).collect())
+}
+
 /// El objeto `object` de la escena (con sus hijos visibles) en su espacio
-/// local, o toda la escena visible si es None.
+/// local, o toda la escena visible si es None. `scene` tiene que llevar esos
+/// objetos (`evaluate_meshes` con `included`).
 pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Result<Imported, String> {
-    let (base, included): (DMat4, Vec<usize>) = match object {
-        Some(name) => {
-            let r = doc.object_index(name).ok_or_else(|| {
-                let roots: Vec<&str> =
-                    assets_of(doc).into_iter().map(|i| doc.objects[i].name.as_str()).collect();
-                format!("no existe el objeto '{name}'; objetos: {}", roots.join(", "))
-            })?;
-            let inc = (0..doc.objects.len()).filter(|&i| i == r || visible_under(doc, i, r)).collect();
-            (scene.objects[r].world.inverse(), inc)
-        }
-        None => (DMat4::IDENTITY, scene.objects.iter().filter(|o| o.visible).map(|o| o.index).collect()),
+    let included = included(doc, object)?;
+    let evaluated: Vec<&crate::eval::EvaluatedObject> = included
+        .iter()
+        .map(|&i| scene.at(i).ok_or_else(|| format!("el objeto '{}' no está evaluado", doc.objects[i].name)))
+        .collect::<Result<_, _>>()?;
+    let base = match object {
+        Some(_) => evaluated[0].world.inverse(),
+        None => DMat4::IDENTITY,
     };
     let mut mesh = Mesh::new();
     let mut pieces = Vec::new();
     let mut notes = Vec::new();
     // Formas clave: las del mismo nombre en varios objetos son una sola.
     let mut morphs: Vec<FileMorph> = Vec::new();
-    for &i in &included {
-        let e = &scene.objects[i];
+    for e in &evaluated {
         // La malla sin formas: los pesos en reposo pasan a las formas clave del que importa.
         let mut m = (**e.basis()).clone();
         if let Some(mat) = &e.material {
@@ -126,7 +139,7 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
     for m in &mut morphs {
         m.deltas.resize(mesh.positions.len(), DVec3::ZERO);
     }
-    let names: Vec<&str> = included.iter().map(|&i| scene.objects[i].name.as_str()).collect();
+    let names: Vec<&str> = evaluated.iter().map(|e| e.name.as_str()).collect();
     let morph_animations = shape_animations(doc, &names, &morphs, &mut notes);
     let moves = doc.animations.iter().flat_map(|a| &a.tracks).any(|t| {
         names.contains(&t.object.as_str())
@@ -141,10 +154,8 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
         .map(|n| FileMaterial { scene: doc.material(n).cloned(), ..FileMaterial::plain(n.clone()) })
         .collect();
     // Un solo ángulo para todo: el del primero que tenga (el objeto pedido va antes que sus hijos).
-    let smooth_angle = included.iter().find_map(|&i| scene.objects[i].smooth_angle);
-    if included
-        .iter()
-        .any(|&i| scene.objects[i].smooth_angle.is_some_and(|a| Some(a) != smooth_angle))
+    let smooth_angle = evaluated.iter().find_map(|e| e.smooth_angle);
+    if evaluated.iter().any(|e| e.smooth_angle.is_some_and(|a| Some(a) != smooth_angle))
     {
         notes.push("sus objetos tienen distinto smooth_angle: se usa uno".to_string());
     }
@@ -284,11 +295,12 @@ pub fn entries(dir: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     Ok(out)
 }
 
-/// Una escena leída de disco, con su versión y su evaluación (o el error).
-type LoadedScene = (PathBuf, Option<Stamp>, Result<(Document, EvaluatedScene), String>);
+/// Una escena leída de disco, con su versión (o el error al leerla).
+type LoadedScene = (PathBuf, Option<Stamp>, Result<Document, String>);
 
 /// Los assets de una carpeta (`entries`) leídos: medidas, piezas, materiales.
-/// Cada escena se evalúa una vez para todos sus objetos.
+/// Cada escena se lee una vez para todos sus objetos y de cada uno se evalúa
+/// solo lo que necesita (con la caché, lo que comparten se hace una vez).
 pub fn catalog(dir: &Path) -> Result<Vec<Asset>, String> {
     let mut out: Vec<Asset> = Vec::new();
     let mut scene: Option<LoadedScene> = None;
@@ -305,15 +317,15 @@ pub fn catalog(dir: &Path) -> Result<Vec<Asset>, String> {
             continue;
         }
         if scene.as_ref().is_none_or(|(f, _, _)| *f != file) {
-            scene = Some((file.clone(), st, evaluated(&file)));
+            scene = Some((file.clone(), st, Document::load(&file)));
         }
-        let (_, st, evaluated) = scene.as_ref().expect("escena evaluada");
-        let data = match evaluated {
-            Ok((d, s)) => {
-                part(d, s, Some(&name)).map(Arc::new).map_err(|e| format!("{}: {e}", file.display()))
-            }
-            Err(e) => Err(format!("{}: {e}", file.display())),
-        };
+        let (_, st, doc) = scene.as_ref().expect("escena leída");
+        let data = doc
+            .as_ref()
+            .map_err(String::clone)
+            .and_then(|d| part(d, &evaluated(&file, d, Some(&name))?, Some(&name)))
+            .map(Arc::new)
+            .map_err(|e| format!("{}: {e}", file.display()));
         if let (Ok(data), Some(st)) = (&data, st) {
             remember(key, *st, data.clone());
         }

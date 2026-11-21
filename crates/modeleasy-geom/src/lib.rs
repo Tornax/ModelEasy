@@ -16,6 +16,7 @@ pub mod bake;
 pub mod bevel;
 pub mod boolean;
 pub mod bvh;
+pub mod cache;
 pub mod collision;
 pub mod curves;
 pub mod engine;

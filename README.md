@@ -303,7 +303,9 @@ forma clave por cada una (las del mismo nombre en el objeto y sus hijos son una
 sola) con su peso en reposo, y las pistas `shapes` de sus animaciones pasan a la
 escena (las suaves, muestreadas). La copia
 sigue al original: cambiar la biblioteca (o lo que ella importe) rehace la
-malla, y la interfaz vigila también esos archivos. Los ciclos (una escena que
+malla, y la interfaz vigila también esos archivos. Solo se evalúa lo que
+necesita el objeto (él, sus hijos y sus herramientas), así que un error en otro
+objeto de la biblioteca no lo impide. Los ciclos (una escena que
 se importa a sí misma, directa o indirectamente) dan error.
 
 `library` (MCP y CLI) lista los assets de una carpeta y sus subcarpetas: los
@@ -674,7 +676,9 @@ describe con ops, como el resto del modelo:
 - `params` cambia campos de las ops del objeto (`op` es su índice; `edit_ops`
   y la interfaz lo mantienen al insertar, borrar o mover ops) y `ops` añade
   ediciones al final. La forma tiene que conservar los vértices y las caras:
-  solo los mueve (una que cambia la topología se rechaza con un error).
+  solo los mueve (una que cambia la topología se rechaza con un error). Una
+  forma con `params` se rehace desde la primera op que cambia (las anteriores
+  salen de la caché de evaluación).
 - `falloff` (metros) en `translate`, `rotate` y `scale` hace una edición
   proporcional: lo que está a esa distancia de la selección se mueve en parte,
   con una caída suave. Sirve también fuera de las formas clave.
@@ -761,6 +765,13 @@ Herramientas: `create_scene`, `get_scene`, `set_material`, `set_camera`, `set_en
 `library`, `analyze`, `render_views` y `export`.
 Cada edición evalúa la escena entera y **solo se guarda si es válida**. Los
 errores indican la operación que falla y qué etiquetas existen.
+
+**Caché de evaluación.** Servidor, interfaz y CLI guardan en memoria las mallas
+intermedias de cada objeto con una clave por prefijo de ops (las ops, las
+herramientas de `boolean`/`ao` con su posición y la versión de los archivos
+importados): cambiar la op k de un objeto rehace solo desde ella, y lo que no
+cambia entre dos herramientas MCP no se vuelve a calcular. Ocupa como mucho
+`MODELEASY_CACHE_MB` (256 por defecto; 0 la apaga).
 
 ## Hoja de ruta
 

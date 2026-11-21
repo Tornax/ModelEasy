@@ -148,6 +148,10 @@ mod tests {
         )
         .unwrap();
         let scene = crate::evaluate(&doc).unwrap();
+        // La forma con params rehace desde la op 1: la malla antes de ella queda en la caché.
+        let ctx = crate::eval::Context::alone();
+        let before = crate::eval::ops_key(&doc.objects[0].ops[..1], ctx).unwrap();
+        assert!(crate::cache::get(before).is_some());
         let o = scene.get("caja").unwrap();
         let shapes = o.shapes.as_ref().unwrap();
         assert!(Arc::ptr_eq(&o.mesh, &shapes.basis), "con pesos 0 se ve la base");

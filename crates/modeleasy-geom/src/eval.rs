@@ -7,6 +7,7 @@ use std::sync::Arc;
 use glam::DMat4;
 use modeleasy_core::{Document, Object, Op};
 
+use crate::cache::{self, Key};
 use crate::mesh::Mesh;
 use crate::ops;
 use crate::primitives;
@@ -42,8 +43,16 @@ fn place(
 /// en el espacio local del objeto que se evalúa.
 pub type Tools<'a> = &'a dyn Fn(&str) -> Result<Mesh, String>;
 
+/// Clave en la caché (`crate::cache`) de la malla de otro objeto colocada
+/// como la da `Tools`; None si no se sabe (la op no se guarda).
+pub type ToolKeys<'a> = &'a dyn Fn(&str) -> Option<Key>;
+
 fn no_tools(name: &str) -> Result<Mesh, String> {
     Err(format!("boolean con object '{name}' necesita la escena entera"))
+}
+
+fn no_keys(_: &str) -> Option<Key> {
+    None
 }
 
 /// Lo que una op puede necesitar de fuera de su objeto.
@@ -51,6 +60,8 @@ fn no_tools(name: &str) -> Result<Mesh, String> {
 pub struct Context<'a> {
     /// Mallas de otros objetos (boolean con object, ao con objects).
     pub tools: Tools<'a>,
+    /// Claves de esas mallas en la caché.
+    pub tool_keys: ToolKeys<'a>,
     /// Carpeta de la escena, para las rutas relativas de import.
     pub base_dir: Option<&'a Path>,
 }
@@ -58,7 +69,7 @@ pub struct Context<'a> {
 impl Context<'static> {
     /// Sin escena: sin otros objetos y con rutas relativas a la carpeta actual.
     pub fn alone() -> Context<'static> {
-        Context { tools: &no_tools, base_dir: None }
+        Context { tools: &no_tools, tool_keys: &no_keys, base_dir: None }
     }
 }
 
@@ -357,17 +368,73 @@ pub fn evaluate_in(doc: &Document, index: usize, upto: Option<usize>) -> Result<
     if doc.evaluation_order().is_none() {
         return Err("las referencias entre objetos forman un ciclo".into());
     }
+    let index = mesh_source(doc, index);
     let o = &doc.objects[index];
-    if let Some(source) = o.instance_of.as_deref().and_then(|s| doc.object_index(s)) {
-        return evaluate_in(doc, source, upto);
-    }
-    let resolve = |name: &str| -> Result<Mesh, String> {
-        let j = doc.object_index(name).ok_or_else(|| format!("no existe el objeto '{name}'"))?;
-        let mesh = evaluate_in(doc, j, None).map_err(|e| format!("herramienta '{name}': {e}"))?;
-        Ok(tool_in_local(doc, index, j, &mesh))
-    };
     let ops = &o.ops[..upto.unwrap_or(o.ops.len()).min(o.ops.len())];
-    evaluate_ops_with(ops, Context { tools: &resolve, base_dir: doc.base_dir.as_deref() })
+    with_scene_context(doc, index, |ctx| evaluate_ops_with(ops, ctx))
+}
+
+/// El objeto cuyas ops hacen la malla de `i` (el de instance_of o él mismo).
+fn mesh_source(doc: &Document, i: usize) -> usize {
+    doc.objects[i].instance_of.as_deref().and_then(|s| doc.object_index(s)).unwrap_or(i)
+}
+
+/// Llama a `f` con el contexto de las ops del objeto `host`, que evalúa cada
+/// herramienta entera (con la caché, las que no han cambiado salen de ella).
+fn with_scene_context<T>(doc: &Document, host: usize, f: impl FnOnce(Context) -> T) -> T {
+    let tools = |name: &str| -> Result<Mesh, String> {
+        let j = doc.object_index(name).ok_or_else(|| format!("no existe el objeto '{name}'"))?;
+        let mesh = object_mesh(doc, j).map_err(|e| format!("herramienta '{name}': {e}"))?;
+        Ok(tool_in_local(doc, host, j, &mesh))
+    };
+    let keys = |name: &str| -> Option<Key> {
+        let j = doc.object_index(name)?;
+        Some(placed_key(doc, host, j, object_key(doc, j, 0)?))
+    };
+    f(Context { tools: &tools, tool_keys: &keys, base_dir: doc.base_dir.as_deref() })
+}
+
+/// La malla de un objeto como la ven las booleanas de otro: sus ops y, si
+/// tiene formas clave, mezcladas con los pesos en reposo.
+fn object_mesh(doc: &Document, i: usize) -> Result<Arc<Mesh>, String> {
+    let i = mesh_source(doc, i);
+    let o = &doc.objects[i];
+    with_scene_context(doc, i, |ctx| {
+        let mesh = run(&o.ops, ctx, &[])?.0;
+        if o.shape_keys.is_empty() {
+            return Ok(mesh);
+        }
+        Ok(crate::shape::compute(&o.shape_keys, &o.ops, mesh, ctx)?.rest())
+    })
+}
+
+/// Clave de la malla de `object_mesh` (None si alguna op no la tiene).
+fn object_key(doc: &Document, i: usize, depth: usize) -> Option<Key> {
+    if depth > doc.objects.len() {
+        return None;
+    }
+    let i = mesh_source(doc, i);
+    let o = &doc.objects[i];
+    let keys = |name: &str| -> Option<Key> {
+        let j = doc.object_index(name)?;
+        Some(placed_key(doc, i, j, object_key(doc, j, depth + 1)?))
+    };
+    let ctx = Context { tools: &no_tools, tool_keys: &keys, base_dir: doc.base_dir.as_deref() };
+    with_shapes(ops_key(&o.ops, ctx)?, &o.shape_keys)
+}
+
+/// La clave de la malla de un objeto con sus formas clave en reposo.
+fn with_shapes(key: Key, shapes: &[modeleasy_core::ShapeKey]) -> Option<Key> {
+    if shapes.is_empty() {
+        return Some(key);
+    }
+    Some(cache::key_of((key, serde_json::to_string(shapes).ok()?)))
+}
+
+/// La clave de la herramienta `tool` (con clave `key`) llevada al espacio de `host`.
+fn placed_key(doc: &Document, host: usize, tool: usize, key: Key) -> Key {
+    let m = doc.world_matrix(host).0.inverse() * doc.world_matrix(tool).0;
+    cache::key_of((key, m.to_cols_array().map(f64::to_bits)))
 }
 
 /// La malla del objeto `tool` llevada al espacio local del objeto `host`.
@@ -379,15 +446,71 @@ fn tool_in_local(doc: &Document, host: usize, tool: usize, mesh: &Mesh) -> Mesh 
     out
 }
 
-pub fn evaluate_ops_with(list: &[Op], ctx: Context) -> Result<Mesh, String> {
-    let mut mesh = Mesh::new();
-    for (i, op) in list.iter().enumerate() {
+/// Clave del estado que deja `op` aplicada al estado `prev`: la op y lo que
+/// lee de fuera. None si eso no tiene clave (no se guarda en la caché).
+pub fn op_key(prev: Key, op: &Op, ctx: Context) -> Option<Key> {
+    let mut parts = vec![serde_json::to_string(op).ok()?];
+    for name in op.object_refs() {
+        parts.push(format!("{name}={}", (ctx.tool_keys)(name)?));
+    }
+    if let Op::Import { path, .. } = op {
+        let p = crate::import::resolve(ctx.base_dir, path);
+        let stamp = crate::import::file_stamp(&p)?;
+        parts.push(format!("{}@{}", p.display(), cache::key_of(stamp)));
+    }
+    Some(cache::key_of((prev, parts)))
+}
+
+/// Clave de la malla que dan todas las ops de `list`.
+pub fn ops_key(list: &[Op], ctx: Context) -> Option<Key> {
+    list.iter().try_fold(cache::EMPTY, |k, op| op_key(k, op, ctx))
+}
+
+/// Trabajo tras el que se guarda un estado intermedio en la caché.
+const SNAPSHOT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Evalúa `list` desde el estado más avanzado que haya en la caché y guarda
+/// en ella el resultado, los estados de `keep` (la malla antes de esas ops) y
+/// uno cada `SNAPSHOT` de trabajo. Devuelve también la clave del resultado.
+fn run(list: &[Op], ctx: Context, keep: &[usize]) -> Result<(Arc<Mesh>, Option<Key>), String> {
+    let mut keys: Vec<Option<Key>> = vec![Some(cache::EMPTY)];
+    if cache::enabled() {
+        for op in list {
+            let k = keys.last().copied().flatten().and_then(|p| op_key(p, op, ctx));
+            keys.push(k);
+        }
+    } else {
+        keys.resize(list.len() + 1, None);
+    }
+    let found = (0..=list.len()).rev().find_map(|k| Some((k, cache::get(keys[k]?)?)));
+    let (start, mesh) = found.unwrap_or_else(|| (0, Arc::new(Mesh::new())));
+    if start == list.len() {
+        return Ok((mesh, keys[start]));
+    }
+    let mut mesh = Arc::unwrap_or_clone(mesh);
+    let mut since = std::time::Instant::now();
+    for (i, op) in list.iter().enumerate().skip(start) {
         apply_op_with(&mut mesh, op, ctx).map_err(|e| format!("op {i} ({}): {e}", op.name()))?;
         if mesh.faces.len() > MAX_FACES {
             return Err(format!("op {i} ({}): la malla supera {MAX_FACES} caras", op.name()));
         }
+        let state = i + 1;
+        if let Some(k) = keys[state].filter(|_| state < list.len()) {
+            if keep.contains(&state) || since.elapsed() >= SNAPSHOT {
+                cache::put(k, Arc::new(mesh.clone()));
+                since = std::time::Instant::now();
+            }
+        }
     }
-    Ok(mesh)
+    let mesh = Arc::new(mesh);
+    if let Some(k) = keys[list.len()] {
+        cache::put(k, mesh.clone());
+    }
+    Ok((mesh, keys[list.len()]))
+}
+
+pub fn evaluate_ops_with(list: &[Op], ctx: Context) -> Result<Mesh, String> {
+    run(list, ctx, &[]).map(|(m, _)| Arc::unwrap_or_clone(m))
 }
 
 /// Resultado de evaluar las operaciones de un objeto suelto hasta la
@@ -464,6 +587,14 @@ impl EvaluatedScene {
         self.objects.iter().find(|o| o.name == name)
     }
 
+    /// El objeto `Document::objects[index]` (en `evaluate_meshes` puede faltar).
+    pub fn at(&self, index: usize) -> Option<&EvaluatedObject> {
+        match self.objects.get(index) {
+            Some(o) if o.index == index => Some(o),
+            _ => self.objects.iter().find(|o| o.index == index),
+        }
+    }
+
     /// Caja de la escena visible en coordenadas del mundo.
     pub fn world_bbox(&self) -> Option<(glam::DVec3, glam::DVec3)> {
         let mut out: Option<(glam::DVec3, glam::DVec3)> = None;
@@ -494,6 +625,29 @@ pub fn evaluate_reusing(
     doc: &Document,
     previous: Option<(&Document, &EvaluatedScene)>,
 ) -> Result<EvaluatedScene, String> {
+    evaluate_with(doc, previous, None)
+}
+
+/// Solo las mallas de los objetos `wanted` y de los que usan (herramientas,
+/// instance_of), sin pesos de esqueletos ni comprobar los horneados: un error
+/// en otro objeto no impide nada. `EvaluatedScene::objects` lleva solo esos.
+pub fn evaluate_meshes(doc: &Document, wanted: &[usize]) -> Result<EvaluatedScene, String> {
+    let mut needed = vec![false; doc.objects.len()];
+    let mut stack = wanted.to_vec();
+    while let Some(i) = stack.pop() {
+        if !std::mem::replace(&mut needed[i], true) {
+            stack.extend(doc.mesh_dependencies(i));
+        }
+    }
+    evaluate_with(doc, None, Some(&needed))
+}
+
+fn evaluate_with(
+    doc: &Document,
+    previous: Option<(&Document, &EvaluatedScene)>,
+    needed: Option<&[bool]>,
+) -> Result<EvaluatedScene, String> {
+    let wanted = |i: usize| needed.is_none_or(|n| n[i]);
     let problems = doc.validate();
     if !problems.is_empty() {
         return Err(problems.join("\n"));
@@ -549,44 +703,56 @@ pub fn evaluate_reusing(
     let mut errors = Vec::new();
     let mut meshes: Vec<Option<Arc<Mesh>>> = vec![None; doc.objects.len()];
     let mut shapes: Vec<Option<Arc<crate::shape::Shapes>>> = vec![None; doc.objects.len()];
+    // Clave en la caché de la malla de cada objeto (para las que lo usan de herramienta).
+    let mut keys: Vec<Option<Key>> = vec![None; doc.objects.len()];
     // Cada objeto después de los que usa como herramienta.
     let order = doc.evaluation_order().ok_or("las referencias entre objetos forman un ciclo")?;
-    for i in order {
+    for i in order.into_iter().filter(|&i| wanted(i)) {
         let o = &doc.objects[i];
-        if o.instance_of.is_none() {
-            if let Some((mesh, s)) = reusable(i, o) {
-                meshes[i] = Some(mesh);
+        if o.instance_of.is_some() {
+            continue;
+        }
+        let resolve = |name: &str| -> Result<Mesh, String> {
+            let j = doc.object_index(name).ok_or_else(|| format!("no existe el objeto '{name}'"))?;
+            let mesh = meshes[mesh_source(doc, j)]
+                .as_ref()
+                .ok_or_else(|| format!("la herramienta '{name}' tiene errores"))?;
+            Ok(tool_in_local(doc, i, j, mesh))
+        };
+        let tool_keys = |name: &str| -> Option<Key> {
+            let j = doc.object_index(name)?;
+            Some(placed_key(doc, i, j, keys[mesh_source(doc, j)]?))
+        };
+        let ctx = Context { tools: &resolve, tool_keys: &tool_keys, base_dir: doc.base_dir.as_deref() };
+        if let Some((mesh, s)) = reusable(i, o) {
+            let key = ops_key(&o.ops, ctx).and_then(|k| with_shapes(k, &o.shape_keys));
+            meshes[i] = Some(mesh);
+            shapes[i] = s;
+            keys[i] = key;
+            continue;
+        }
+        // Las formas clave con params rehacen desde la primera op que cambian.
+        let keep: Vec<usize> =
+            o.shape_keys.iter().filter_map(|k| k.params.iter().map(|c| c.op).min()).collect();
+        let result = run(&o.ops, ctx, &keep).and_then(|(m, key)| {
+            let key = key.and_then(|k| with_shapes(k, &o.shape_keys));
+            if o.shape_keys.is_empty() {
+                return Ok((m, None, key));
+            }
+            let s = crate::shape::compute(&o.shape_keys, &o.ops, m, ctx)?;
+            Ok((s.rest(), Some(Arc::new(s)), key))
+        });
+        match result {
+            Ok((m, s, key)) => {
+                meshes[i] = Some(m);
                 shapes[i] = s;
-                continue;
+                keys[i] = key;
             }
-            let resolve = |name: &str| -> Result<Mesh, String> {
-                let j = doc.object_index(name).ok_or_else(|| format!("no existe el objeto '{name}'"))?;
-                let src =
-                    doc.objects[j].instance_of.as_deref().and_then(|s| doc.object_index(s)).unwrap_or(j);
-                let mesh =
-                    meshes[src].as_ref().ok_or_else(|| format!("la herramienta '{name}' tiene errores"))?;
-                Ok(tool_in_local(doc, i, j, mesh))
-            };
-            let ctx = Context { tools: &resolve, base_dir: doc.base_dir.as_deref() };
-            let result = evaluate_ops_with(&o.ops, ctx).and_then(|m| {
-                let m = Arc::new(m);
-                if o.shape_keys.is_empty() {
-                    return Ok((m, None));
-                }
-                let s = crate::shape::compute(&o.shape_keys, &o.ops, m, ctx)?;
-                Ok((s.rest(), Some(Arc::new(s))))
-            });
-            match result {
-                Ok((m, s)) => {
-                    meshes[i] = Some(m);
-                    shapes[i] = s;
-                }
-                Err(e) => errors.push(format!("objeto '{}': {e}", o.name)),
-            }
+            Err(e) => errors.push(format!("objeto '{}': {e}", o.name)),
         }
     }
     // Los horneados no se calculan aquí (son caros), pero se comprueba que se puedan hacer.
-    if errors.is_empty() {
+    if errors.is_empty() && needed.is_none() {
         for (i, o) in doc.objects.iter().enumerate() {
             if o.baking().is_some() {
                 if let Err(e) = crate::bake::check(doc, &|j| meshes[j].clone(), i) {
@@ -597,7 +763,7 @@ pub fn evaluate_reusing(
     }
     // Pesos de los esqueletos (se reutilizan si no cambian la malla ni los huesos).
     let mut skins: Vec<Option<Arc<crate::skin::Skin>>> = vec![None; doc.objects.len()];
-    if errors.is_empty() {
+    if errors.is_empty() && needed.is_none() {
         for (i, o) in doc.objects.iter().enumerate() {
             let (Some(sk), Some(mesh)) = (&o.skeleton, &meshes[i]) else {
                 continue;
@@ -629,7 +795,7 @@ pub fn evaluate_reusing(
     }
 
     let mut out = EvaluatedScene { imports, ..EvaluatedScene::default() };
-    for (i, o) in doc.objects.iter().enumerate() {
+    for (i, o) in doc.objects.iter().enumerate().filter(|&(i, _)| wanted(i)) {
         let source = match &o.instance_of {
             Some(s) => doc.object_index(s).expect("validado"),
             None => i,
@@ -754,6 +920,51 @@ mod tests {
             evaluate_in(&doc, 0, None).unwrap().faces.len(),
             moved.get("muro").unwrap().mesh.faces.len()
         );
+        // La caché sigue a la herramienta: sin evaluación anterior, la misma
+        // malla que con ella, y otra si cambian las ops de la herramienta.
+        let fresh = evaluate(&doc).unwrap();
+        assert_eq!(*fresh.get("muro").unwrap().mesh, *moved.get("muro").unwrap().mesh);
+        assert_eq!(evaluate_in(&doc, 0, None).unwrap(), *moved.get("muro").unwrap().mesh);
+        doc.objects[1].ops[0] = serde_json::from_str(r#"{"op": "cube", "size": [0.6, 1.2, 0.4]}"#).unwrap();
+        let v = analyze(&evaluate(&doc).unwrap().get("muro").unwrap().mesh).volume.unwrap();
+        assert!((v - (0.8 - 0.6 * 1.2 * 0.2)).abs() < 1e-9, "{v}");
+        let v = analyze(&evaluate_in(&doc, 0, None).unwrap()).volume.unwrap();
+        assert!((v - (0.8 - 0.6 * 1.2 * 0.2)).abs() < 1e-9, "{v}");
+    }
+
+    #[test]
+    fn prefix_cache_resumes_from_unchanged_ops() {
+        let mut ops: Vec<Op> = serde_json::from_str(
+            r#"[{"op": "cube", "size": [1.25, 1, 1], "segments": [3, 3, 3]},
+                {"op": "extrude", "distance": 0.3, "select": "top", "tag": "tapa"},
+                {"op": "extrude", "distance": 0.2, "select": "tapa", "tag": "remate"},
+                {"op": "translate", "offset": [0, 0, 0.1], "select": "remate", "falloff": 0.5}]"#,
+        )
+        .unwrap();
+        let by_hand = |ops: &[Op]| {
+            let mut m = Mesh::new();
+            for op in ops {
+                apply_op(&mut m, op).unwrap();
+            }
+            m
+        };
+        let ctx = Context::alone();
+        // Se guarda el estado pedido en keep y el resultado; los dos, los de siempre.
+        let (mesh, key) = run(&ops, ctx, &[2]).unwrap();
+        assert_eq!(*mesh, by_hand(&ops));
+        assert_eq!(key, ops_key(&ops, ctx));
+        assert_eq!(*cache::get(key.unwrap()).unwrap(), by_hand(&ops));
+        assert_eq!(*cache::get(ops_key(&ops[..2], ctx).unwrap()).unwrap(), by_hand(&ops[..2]));
+        // Cambiar la op 2 sigue desde el estado guardado, con el mismo resultado.
+        ops[2] = serde_json::from_str(r#"{"op": "extrude", "distance": 0.5, "select": "tapa", "tag": "remate"}"#)
+            .unwrap();
+        assert_ne!(ops_key(&ops, ctx), key);
+        assert_eq!(evaluate_ops(&ops).unwrap(), by_hand(&ops));
+        assert_eq!(evaluate_prefix(&Object { ops: ops.clone(), ..Object::new("x") }, 3).unwrap(), by_hand(&ops[..3]));
+        // Lo que lee otro objeto sin clave no se guarda (ni lo que va detrás).
+        let boolean: Op =
+            serde_json::from_str(r#"{"op": "boolean", "operation": "union", "object": "otro"}"#).unwrap();
+        assert!(op_key(cache::EMPTY, &boolean, ctx).is_none());
     }
 
     #[test]

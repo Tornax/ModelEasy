@@ -1,15 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: tests opcionales que importan el `.glb` de
-verdad (`crates/modeleasy-io/tests/motores.rs`: gltf-validator, three.js en
-Node y Godot sin interfaz; `motores/instalar.sh` los prepara). **Escritos pero
-sin ejecutar nunca**: falta instalar las herramientas, pasarlos con
-`MODELEASY_ENGINES` y arreglar lo que encuentren. Revisadas las limitaciones:
-plan de reestructuración en «Fase 10».
+**2026-11-21.** Última tarea: Fase 10 a), caché de evaluación por prefijo de
+ops (`geom/src/cache.rs`, `eval::run`): la segunda evaluación de
+`examples/juego.json` en el mismo proceso baja de 1.3 s a 30 µs; las formas
+clave con `params` rehacen desde su primera op y el `import` de una escena
+evalúa solo el objeto, sus hijos y sus herramientas (`eval::evaluate_meshes`).
 
-**Siguiente:** Fase 10, empezando por a) caché por prefijo de ops y b)
-atributos genéricos, que son también la base del grafo de nodos.
+**Siguiente:** Fase 10 b), atributos genéricos en la malla. Siguen sin
+ejecutar los tests de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -45,6 +44,8 @@ diario completo que había aquí).
   rápidas y visor, y el sol en el `.glb`; el suelo del trazado, difuso en los
   rebotes y con la luz rebotada de los objetos; filtro guiado por la sombra
   del sol y entorno sin puntos sueltos.
+- **Fase 10 a):** caché de mallas por prefijo de ops (en memoria, para todo el
+  proceso) e `import` de escenas que evalúa solo lo que necesita su objeto.
 
 ## Pendiente
 
@@ -59,10 +60,6 @@ diario completo que había aquí).
   `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`)
 
 **Fase 10, reestructuración contra las limitaciones** (orden recomendado)
-- [ ] a) Evaluación incremental con caché por prefijo de ops (hash del
-  contenido): las formas clave con `params` dejan de reevaluar todo el objeto;
-  el `import` de una escena evalúa solo lo que necesita su objeto (un error en
-  otro ya no lo impide). Base del grafo de nodos.
 - [ ] b) Atributos genéricos en la malla (aristas afiladas, pesos, máscaras)
   en vez de parámetros por objeto: quita el único `smooth_angle` por asset y
   da sitio a `assign`. También para el grafo de nodos.
@@ -131,6 +128,9 @@ diario completo que había aquí).
   `examples/horneado.json` va sin jaula a propósito.
 
 ## Limitaciones conocidas
+- La caché de evaluación vive en memoria (por proceso, hasta
+  `MODELEASY_CACHE_MB`); los pesos de los esqueletos y las formas clave hechas
+  solo con `ops` no pasan por ella (se reutilizan con la evaluación anterior).
 - `boolean` opera piezas cerradas; una abierta de fuera de la selección se tapa
   por sus bordes y se opera como el sólido que encierra (bien para un modelo
   con un agujero; en una lámina sin grosor, como una caja sin tapa, el corte
@@ -250,18 +250,19 @@ diario completo que había aquí).
   formas clave (las del mismo nombre en varios objetos se juntan, con un solo
   peso y la pista del primero que la anime): sin esqueletos, animaciones de
   objetos ni huesos, `bake`, `lod` ni `collision` del original, y con un solo
-  `smooth_angle` para todo el asset (el del primer objeto que tenga). Evalúa la escena entera, así que un error en otro de sus
-  objetos impide importar cualquiera. Las miniaturas y el catálogo de `library`
-  evalúan cada escena de la carpeta (la primera vez; después, de la caché).
+  `smooth_angle` para todo el asset (el del pedido o, si no tiene, el del
+  primer hijo con uno). Evalúa solo el objeto, sus hijos visibles y sus
+  herramientas. Las miniaturas y el catálogo de `library` evalúan cada objeto
+  de la carpeta (la primera vez; después, de la caché).
 - Pesos `voxel`: vóxeles de 1/160 del lado mayor (fijo), así que dedos o
   piezas más finas que eso y separadas por menos de medio vóxel se unen; las
   caras de `assign` se fijan sin suavizar el resto alrededor. Un grupo de
   vóxeles al que no llega ningún hueso toma cada vóxel del más cercano en
   línea recta. Tarda más que `heat` (~0.3 s un brazo; crece con el volumen).
 - Formas clave: solo mueven vértices (misma topología); se describen con ops,
-  así que no se pueden esculpir a mano. Cada forma con `params` vuelve a
-  evaluar todas las ops del objeto (un modelo importado con muchas formas tarda
-  en proporción). Una forma con `ops` impide `apply_scale` (sus ops irían en
+  así que no se pueden esculpir a mano. Cada forma con `params` rehace las ops
+  desde la primera que cambia: las de un modelo importado cambian la op 0 y lo
+  rehacen todo (el archivo leído sí sale de la caché del import). Una forma con `ops` impide `apply_scale` (sus ops irían en
   otras medidas). El `.glb` no lleva tangentes en los morph targets (los mapas
   de normales usan las de la base). En la interfaz, el LOD de un objeto en pose
   no lleva las formas animadas (sí las de reposo).
