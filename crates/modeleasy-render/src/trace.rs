@@ -1032,7 +1032,7 @@ impl Traced {
 }
 
 /// Reparte las filas de `out` entre los hilos.
-fn par_rows<T: Send>(out: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+pub(crate) fn par_rows<T: Send>(out: &mut [T], width: usize, f: impl Fn(usize, &mut [T]) + Sync) {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(32);
     let rows = Mutex::new(out.chunks_mut(width).enumerate());
     std::thread::scope(|s| {

@@ -6,6 +6,7 @@ use modeleasy_geom::trimesh::build_trimesh;
 use modeleasy_geom::{EvaluatedScene, Mesh};
 
 use crate::canvas::Canvas;
+use crate::shadow::{ground_hit, ssao, ShadowMap};
 use crate::text::draw_label;
 use crate::trace::{TraceOptions, TraceScene};
 
@@ -704,7 +705,7 @@ impl Camera {
 }
 
 /// Matriz de vista de mano derecha: la cámara en `eye` mira hacia `dir`.
-fn look_to(eye: DVec3, dir: DVec3, up: DVec3) -> DMat4 {
+pub(crate) fn look_to(eye: DVec3, dir: DVec3, up: DVec3) -> DMat4 {
     let f = dir.normalize();
     let s = f.cross(up).normalize();
     let u = s.cross(f);
@@ -755,6 +756,79 @@ pub(crate) fn checker(uv: [f32; 2], has_uv: bool) -> [f32; 3] {
 /// Fragmento transparente: píxel, profundidad (clave z), color y opacidad.
 type Fragment = (u32, f32, [f32; 3], f32);
 
+/// La luz de una vista: el entorno, si lo hay, con la sombra de su luz
+/// dominante y la oclusión ambiente de cada píxel del lienzo.
+#[derive(Clone, Copy)]
+struct Lights<'a> {
+    env: Option<&'a modeleasy_geom::environment::SceneLight>,
+    shadow: Option<&'a ShadowMap>,
+    ao: Option<&'a [f32]>,
+    /// Profundidad de lo opaco que se ve (de `rasterize_depth`): lo opaco
+    /// que queda detrás ni se sombrea.
+    visible: Option<&'a [f32]>,
+}
+
+/// Pesos baricéntricos del píxel (x+½, y+½) en el triángulo de pantalla
+/// `a b c` (con su área), corregidos en perspectiva; None si queda fuera.
+fn coverage(cam: &Camera, [a, b, c]: [[f64; 3]; 3], area: f64, x: i32, y: i32) -> Option<([f64; 3], [f64; 3])> {
+    let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+    let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) / area;
+    let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) / area;
+    let w2 = 1.0 - w0 - w1;
+    if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+        return None;
+    }
+    // En perspectiva los pesos de pantalla no son los del triángulo: se
+    // corrigen con 1/profundidad (que es lo que guarda la clave z).
+    let p = if cam.ortho {
+        [w0, w1, w2]
+    } else {
+        let (q0, q1, q2) = (-w0 * a[2], -w1 * b[2], -w2 * c[2]);
+        let sum = q0 + q1 + q2;
+        if sum > 0.0 {
+            [q0 / sum, q1 / sum, q2 / sum]
+        } else {
+            [w0, w1, w2]
+        }
+    };
+    Some(([w0, w1, w2], p))
+}
+
+/// Solo la profundidad de lo opaco (lo recortado, según su alfa): la base de
+/// la oclusión ambiente.
+fn rasterize_depth(canvas: &mut Canvas, cam: &Camera, tri: &Tri, textures: &[modeleasy_geom::texture::TextureImage]) {
+    let Some(a) = cam.project(tri.p[0]) else { return };
+    let Some(b) = cam.project(tri.p[1]) else { return };
+    let Some(c) = cam.project(tri.p[2]) else { return };
+    let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+    if area.abs() < 1e-12 {
+        return;
+    }
+    let mask = (tri.alpha.0 == AlphaMode::Mask).then(|| tri.texture.map(|k| &textures[k])).flatten();
+    let min_x = a[0].min(b[0]).min(c[0]).floor().max(0.0) as i32;
+    let max_x = a[0].max(b[0]).max(c[0]).ceil().min(canvas.width as f64 - 1.0) as i32;
+    let min_y = a[1].min(b[1]).min(c[1]).floor().max(0.0) as i32;
+    let max_y = a[1].max(b[1]).max(c[1]).ceil().min(canvas.height as f64 - 1.0) as i32;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let Some((w, p)) = coverage(cam, [a, b, c], area, x, y) else { continue };
+            let z = (w[0] * a[2] + w[1] * b[2] + w[2] * c[2]) as f32;
+            let i = (y as u32 * canvas.width + x as u32) as usize;
+            if z >= canvas.depth[i] {
+                continue;
+            }
+            if let Some(tex) = mask {
+                let p = p.map(|v| v as f32);
+                let uv = [0, 1].map(|k| tri.uv[0][k] * p[0] + tri.uv[1][k] * p[1] + tri.uv[2][k] * p[2]);
+                if tri.opacity * tex.sample_alpha(tri.tex_uv(uv)).unwrap_or(1.0) < tri.alpha.1 {
+                    continue;
+                }
+            }
+            canvas.depth[i] = z;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rasterize(
     canvas: &mut Canvas,
@@ -764,7 +838,7 @@ fn rasterize(
     eye_dir: impl Fn(DVec3) -> DVec3,
     checker_mode: bool,
     textures: &[modeleasy_geom::texture::TextureImage],
-    light: Option<&modeleasy_geom::environment::SceneLight>,
+    lights: Lights,
 ) {
     let Some(a) = cam.project(tri.p[0]) else { return };
     let Some(b) = cam.project(tri.p[1]) else { return };
@@ -786,7 +860,9 @@ fn rasterize(
     });
     let texture = tri.texture.filter(|_| !checker_mode).map(|k| &textures[k]);
     let frame = tri.tangent.filter(|_| texture.is_some()).map(|t| t.map(|(v, w)| (cam.view_dir(v), w)));
-    let env = light;
+    let env = lights.env;
+    // La normal de la cara hacia el lado que se ve, para apartarse de ella al buscar la sombra.
+    let shadow_n = if front { tri.face_n } else { -tri.face_n };
     let view_to_world = DMat3::from_mat4(cam.view).transpose();
     let key = DVec3::new(-0.35, 0.55, 0.75).normalize();
     let fill = DVec3::new(0.6, -0.1, 0.45).normalize();
@@ -797,13 +873,7 @@ fn rasterize(
     let max_y = a[1].max(b[1]).max(c[1]).ceil().min(canvas.height as f64 - 1.0) as i32;
     for y in min_y..=max_y {
         for x in min_x..=max_x {
-            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-            let w0 = ((b[0] - px) * (c[1] - py) - (b[1] - py) * (c[0] - px)) / area;
-            let w1 = ((c[0] - px) * (a[1] - py) - (c[1] - py) * (a[0] - px)) / area;
-            let w2 = 1.0 - w0 - w1;
-            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
-                continue;
-            }
+            let Some(([w0, w1, w2], [p0, p1, p2])) = coverage(cam, [a, b, c], area, x, y) else { continue };
             let mut z = (w0 * a[2] + w1 * b[2] + w2 * c[2]) as f32;
             if !front {
                 // Ante caras coplanarias opuestas gana la que mira a la cámara: el
@@ -814,19 +884,13 @@ fn rasterize(
             if z >= canvas.depth[i] {
                 continue;
             }
-            // En perspectiva los pesos de pantalla no son los del triángulo: se
-            // corrigen con 1/profundidad (que es lo que guarda la clave z).
-            let (p0, p1, p2) = if cam.ortho {
-                (w0, w1, w2)
-            } else {
-                let (q0, q1, q2) = (-w0 * a[2], -w1 * b[2], -w2 * c[2]);
-                let sum = q0 + q1 + q2;
-                if sum > 0.0 {
-                    (q0 / sum, q1 / sum, q2 / sum)
-                } else {
-                    (w0, w1, w2)
+            // Lo que queda detrás de lo que se ve no se sombrea (con margen
+            // para el empujón de las caras traseras).
+            if let Some(v) = lights.visible.filter(|_| !transparent) {
+                if z > v[i] + v[i].abs() * 3e-4 + 3e-7 {
+                    continue;
                 }
-            };
+            }
             let mut n = (normals[0] * p0 + normals[1] * p1 + normals[2] * p2).normalize_or_zero();
             let (p0, p1, p2) = (p0 as f32, p1 as f32, p2 as f32);
             let uv = [0, 1].map(|k| tri.uv[0][k] * p0 + tri.uv[1][k] * p1 + tri.uv[2][k] * p2);
@@ -897,8 +961,20 @@ fn rasterize(
                         Some(o) => (o[2], o[1].max(0.04)),
                         None => (tri.pbr[0], tri.pbr[1].max(0.04)),
                     };
-                    let lit = env.shade(world_n, v, base, metallic, rough);
-                    color = tonemap([0, 1, 2].map(|k| lit[k] * occlusion + emissive[k]));
+                    let parts = env.shade_split(world_n, v, base, metallic, rough);
+                    let shadow = match lights.shadow {
+                        Some(map) if parts.sun != [0.0; 3] || parts.sun_specular > 0.0 => {
+                            map.visibility(at, shadow_n, (x as u32, y as u32))
+                        }
+                        _ => 1.0,
+                    };
+                    // Lo transparente no tapa nada en la profundidad: no lleva oclusión.
+                    let ao = match lights.ao {
+                        Some(ao) if !transparent => ao[i],
+                        _ => 1.0,
+                    };
+                    let lit = parts.combine(ao, shadow, occlusion);
+                    color = tonemap([0, 1, 2].map(|k| lit[k] + emissive[k]));
                 }
                 _ => {
                     // La oclusión oscurece la parte de luz ambiente.
@@ -1128,6 +1204,7 @@ fn render_view(
     opts: &PreviewOptions,
     ortho_half_extent: f64,
     traced: Option<&TraceScene>,
+    shadow: Option<&ShadowMap>,
 ) -> (Canvas, String) {
     if view == View::Uv {
         return render_uv(prep, opts);
@@ -1227,15 +1304,42 @@ fn render_view(
             (eye_pos - p).normalize_or_zero()
         }
     };
+    let transparent = |t: &Tri| t.blends() && !opts.checker;
+    // Con entorno, oclusión ambiente a partir de la profundidad de lo opaco
+    // y del suelo que recoge sombras.
+    let ground_y = prep.lo.y.min(0.0);
+    let mut visible = None;
+    let ao = prep.light.as_ref().map(|_| {
+        for tri in prep.tris.iter().filter(|t| !transparent(t)) {
+            rasterize_depth(&mut canvas, &cam, tri, &prep.textures);
+        }
+        visible = Some(canvas.depth.clone());
+        for y in 0..hs {
+            for x in 0..ws {
+                let i = (y * ws + x) as usize;
+                if canvas.depth[i].is_infinite() {
+                    if let Some((_, depth)) = ground_hit(&cam, ground_y, x as f64 + 0.5, y as f64 + 0.5) {
+                        canvas.depth[i] = cam.depth_key(depth);
+                    }
+                }
+            }
+        }
+        let ao = ssao(&canvas.depth, ws, hs, &cam, (prep.hi - prep.lo).length().max(1e-3) * 0.05);
+        canvas.depth.fill(f32::INFINITY);
+        ao
+    });
+    let lights = Lights { env: prep.light.as_ref(), shadow, ao: ao.as_deref(), visible: visible.as_deref() };
     // Primero lo opaco; después lo transparente, cuyos fragmentos se
     // ordenan en cada píxel de atrás adelante (exacto aunque se crucen).
-    let transparent = |t: &Tri| t.blends() && !opts.checker;
     let mut glass: Vec<Fragment> = Vec::new();
     for tri in prep.tris.iter().filter(|t| !transparent(t)) {
-        rasterize(&mut canvas, &mut glass, &cam, tri, eye_fn, opts.checker, &prep.textures, prep.light.as_ref());
+        rasterize(&mut canvas, &mut glass, &cam, tri, eye_fn, opts.checker, &prep.textures, lights);
+    }
+    if let (Some(env), Some(ao)) = (&prep.light, &ao) {
+        catch_shadows(&mut canvas, &cam, env, shadow, ao, ground_y);
     }
     for tri in prep.tris.iter().filter(|t| transparent(t)) {
-        rasterize(&mut canvas, &mut glass, &cam, tri, eye_fn, opts.checker, &prep.textures, prep.light.as_ref());
+        rasterize(&mut canvas, &mut glass, &cam, tri, eye_fn, opts.checker, &prep.textures, lights);
     }
     // La clave z crece hacia el fondo: dentro de cada píxel, de mayor a menor.
     glass.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
@@ -1307,6 +1411,42 @@ fn render_view(
         _ => legend,
     };
     (out, format!("{}{}: {legend}", view.title(doc), time_suffix(opts)))
+}
+
+/// El suelo que recoge sombras: oscurece el fondo donde el rayo de cada
+/// píxel vacío llega al suelo según la luz que le quitan los objetos (la
+/// sombra de la luz dominante y la oclusión del cielo), como en el trazado.
+fn catch_shadows(
+    canvas: &mut Canvas,
+    cam: &Camera,
+    env: &modeleasy_geom::environment::SceneLight,
+    shadow: Option<&ShadowMap>,
+    ao: &[f32],
+    ground_y: f64,
+) {
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let sky = luma(env.diffuse_sky(glam::Vec3::Y));
+    let sun = env.sun().map_or(0.0, |s| luma(s.color) * s.dir.y.max(0.0));
+    if sky + sun <= 1e-6 {
+        return;
+    }
+    let width = canvas.width as usize;
+    let depth = &canvas.depth;
+    crate::trace::par_rows(&mut canvas.pixels, width, |y, row| {
+        for (x, pixel) in row.iter_mut().enumerate() {
+            let i = y * width + x;
+            if depth[i].is_finite() {
+                continue;
+            }
+            let Some((p, _)) = ground_hit(cam, ground_y, x as f64 + 0.5, y as f64 + 0.5) else { continue };
+            let lit = match shadow {
+                Some(map) if sun > 0.0 => map.visibility(p, DVec3::Y, (x as u32, y as u32)),
+                _ => 1.0,
+            };
+            let ratio = (sky * ao[i] + sun * lit) / (sky + sun);
+            *pixel = pixel.map(|c| c * ratio);
+        }
+    });
 }
 
 /// Segundos con hasta 3 decimales, sin ceros de más.
@@ -1605,5 +1745,15 @@ pub fn render_each(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOptions
     }
 
     let traced = opts.trace.as_ref().map(|_| TraceScene::new(doc, &prep, opts.checker));
-    views.iter().map(|v| render_view(*v, doc, &prep, &opts, ortho_half, traced.as_ref())).collect()
+    // La sombra de la luz dominante del entorno, la misma en todas las vistas.
+    let shadow = match (&prep.light, &opts.trace) {
+        (Some(env), None) => env
+            .sun()
+            .and_then(|s| ShadowMap::build(&prep.tris, &prep.textures, s.dir.as_dvec3(), s.radius as f64)),
+        _ => None,
+    };
+    views
+        .iter()
+        .map(|v| render_view(*v, doc, &prep, &opts, ortho_half, traced.as_ref(), shadow.as_ref()))
+        .collect()
 }

@@ -392,6 +392,8 @@ pub struct GlbOptions {
     pub obj_centimeters: bool,
     /// Sin las cámaras guardadas (en los motores de juego estorban).
     pub skip_cameras: bool,
+    /// Sin la luz dominante del entorno (KHR_lights_punctual), por lo mismo.
+    pub skip_lights: bool,
     /// Las animaciones con loop se llaman `<nombre>-loop` (Godot las importa
     /// así en bucle).
     pub loop_suffix: bool,
@@ -417,6 +419,7 @@ impl GlbOptions {
             collision,
             obj_centimeters: target == Some(Target::Unreal),
             skip_cameras: matches!(target, Some(Target::Godot | Target::Unity | Target::Unreal)),
+            skip_lights: matches!(target, Some(Target::Godot | Target::Unity | Target::Unreal)),
             loop_suffix: target == Some(Target::Godot),
         }
     }
@@ -1127,6 +1130,22 @@ pub fn write_glb_with(
         }
     }
 
+    // La luz dominante del entorno como luz direccional (alumbra por su -Z)
+    // con su irradiancia en las unidades del cielo normalizado, como la toma
+    // three.js. Un entorno que no se puede leer se queda sin luz (evaluate ya lo avisa).
+    let mut lights = Vec::new();
+    if !options.skip_lights {
+        if let Some(sun) = modeleasy_geom::environment::scene_light(doc).ok().flatten().and_then(|l| l.sun()) {
+            let peak = sun.color.iter().copied().fold(1e-6f32, f32::max);
+            let q = glam::DQuat::from_rotation_arc(-glam::DVec3::Z, -sun.dir.as_dvec3().normalize());
+            lights.push(json!({"name": "sol", "type": "directional",
+                "color": sun.color.map(|c| c / peak), "intensity": std::f32::consts::PI * peak}));
+            nodes.push(json!({"name": "sol", "rotation": [q.x, q.y, q.z, q.w],
+                "extensions": {"KHR_lights_punctual": {"light": 0}}}));
+            roots.push(nodes.len() - 1);
+        }
+    }
+
     while !b.bin.len().is_multiple_of(4) {
         b.bin.push(0);
     }
@@ -1151,6 +1170,10 @@ pub fn write_glb_with(
         if text.contains(ext) {
             used.push(ext);
         }
+    }
+    if !lights.is_empty() {
+        used.push("KHR_lights_punctual");
+        gltf["extensions"] = json!({"KHR_lights_punctual": {"lights": lights}});
     }
     if !used.is_empty() {
         gltf["extensionsUsed"] = json!(used);
@@ -1213,6 +1236,9 @@ pub fn write_glb_with(
     }
     if !cameras.is_empty() {
         summary += &format!(", {} cámara(s)", cameras.len());
+    }
+    if !lights.is_empty() {
+        summary += ", el sol del entorno (KHR_lights_punctual)";
     }
     if !skins.is_empty() {
         summary += &format!(", {} esqueleto(s) con {bone_count} huesos", skins.len());
@@ -1720,6 +1746,39 @@ mod tests {
     fn json_chunk(bytes: &[u8]) -> Value {
         let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         serde_json::from_slice(&bytes[20..20 + len]).unwrap()
+    }
+
+    #[test]
+    fn the_sun_of_the_environment_goes_as_a_directional_light() {
+        let json = r##"{"name": "t", "environment": {"preset": "sky", "rotation": 40, "intensity": 2},
+            "objects": [{"name": "caja", "ops": [{"op": "cube"}]}]}"##;
+        let doc = Document::from_json(json).unwrap();
+        let scene = evaluate(&doc).unwrap();
+        let (bytes, summary) = write_glb_with(&doc, &scene, GlbOptions::default()).unwrap();
+        assert!(summary.contains("KHR_lights_punctual"), "{summary}");
+        let g = json_chunk(&bytes);
+        assert!(g["extensionsUsed"].as_array().unwrap().contains(&json!("KHR_lights_punctual")));
+        let light = &g["extensions"]["KHR_lights_punctual"]["lights"][0];
+        assert_eq!(light["type"], "directional");
+        let sun = modeleasy_geom::environment::scene_light(&doc).unwrap().unwrap().sun().unwrap();
+        let intensity = light["intensity"].as_f64().unwrap();
+        let color: Vec<f64> = light["color"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect();
+        for k in 0..3 {
+            assert!((color[k] * intensity / std::f64::consts::PI - sun.color[k] as f64).abs() < 1e-4, "{light}");
+        }
+        // El nodo alumbra por su -Z hacia donde va la luz (desde el sol).
+        let node = g["nodes"].as_array().unwrap().iter().find(|n| n.get("extensions").is_some()).unwrap();
+        let r: Vec<f64> = node["rotation"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect();
+        let q = glam::DQuat::from_xyzw(r[0], r[1], r[2], r[3]);
+        assert!((q * -glam::DVec3::Z).abs_diff_eq(-sun.dir.as_dvec3(), 1e-5));
+        assert!(g["scenes"][0]["nodes"].as_array().unwrap().contains(&json!(g["nodes"].as_array().unwrap().iter().position(|n| n == node).unwrap())));
+        // Los motores de juego y un objeto suelto van sin ella; sin sol (nublado), tampoco.
+        let godot = GlbOptions::for_target(Some(Target::Godot), &scene);
+        assert!(json_chunk(&write_glb_with(&doc, &scene, godot).unwrap().0).get("extensions").is_none());
+        let (one, isolated) = crate::isolate(&doc, &scene, "caja").unwrap();
+        assert!(json_chunk(&write_glb_with(&one, &isolated, GlbOptions::default()).unwrap().0).get("extensions").is_none());
+        let doc = Document::from_json(&json.replace("sky", "overcast")).unwrap();
+        assert!(json_chunk(&write_glb_with(&doc, &scene, GlbOptions::default()).unwrap().0).get("extensions").is_none());
     }
 
     #[test]

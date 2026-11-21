@@ -16,6 +16,11 @@ const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 /// La misma textura vista sin conversión sRGB, como la lee egui.
 const EGUI_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// Normal y profundidad de la vista, del prepase de la oclusión ambiente.
+const GBUF_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
+const AO_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+/// Lado del mapa de sombras (el mismo que `SHADOW_SIZE` en el shader).
+const SHADOW_SIZE: u32 = 2048;
 /// Fondo en espacio lineal.
 pub const BACKGROUND: [f64; 3] = [0.028, 0.031, 0.038];
 
@@ -35,11 +40,30 @@ struct Globals {
     view_proj: [[f32; 4]; 4],
     view: [[f32; 4]; 4],
     proj: [[f32; 4]; 4],
+    light_view_proj: [[f32; 4]; 4],
     eye: [f32; 4],
     grid: [f32; 4],
     sun: [f32; 4],
     /// x = 1: textura de cuadros según las UV.
     mode: [f32; 4],
+    /// Color de la luz dominante del entorno; w = 1 si la hay.
+    sun_color: [f32; 4],
+    /// x = 1 si hay sombras, metros por píxel del mapa, tangente del radio
+    /// de la luz y metros de profundidad del mapa.
+    shadow: [f32; 4],
+    /// Suelo que recoge sombras: centro (x, z), radio y altura.
+    ground: [f32; 4],
+    /// x = 1 si hay oclusión ambiente.
+    effects: [f32; 4],
+}
+
+/// Parámetros de la oclusión ambiente (ssao.wgsl).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct SsaoParams {
+    proj: [[f32; 4]; 4],
+    /// Radio en metros, 1 si es ortográfica y tamaño en píxeles.
+    params: [f32; 4],
 }
 
 /// Parámetros del entorno (group 1, binding 0).
@@ -64,6 +88,8 @@ struct EnvGpu {
     rotation: f32,
     intensity: f32,
     background: bool,
+    /// La luz dominante en el mundo (con el giro y la intensidad).
+    sun: Option<modeleasy_geom::environment::Sun>,
 }
 
 /// f32 → f16 (redondeo al más cercano; satura en 65504).
@@ -143,7 +169,7 @@ impl EnvGpu {
             ..Default::default()
         });
         let group = Self::make_group(rs, &layout, &params, &sampler, None);
-        EnvGpu { layout, params, sampler, group, lighting: None, rotation: 0.0, intensity: 1.0, background: false }
+        EnvGpu { layout, params, sampler, group, lighting: None, rotation: 0.0, intensity: 1.0, background: false, sun: None }
     }
 
     fn make_group(
@@ -219,6 +245,65 @@ struct Target {
     resolved: wgpu::TextureView,
     depth: wgpu::TextureView,
     texture_id: egui::TextureId,
+    /// Prepase de la oclusión ambiente (sin MSAA): normal y profundidad.
+    gbuf: wgpu::TextureView,
+    gbuf_depth: wgpu::TextureView,
+    /// Oclusión ambiente sin desenfocar y desenfocada.
+    ao_raw: wgpu::TextureView,
+    ao: wgpu::TextureView,
+    ssao_group: wgpu::BindGroup,
+    blur_group: wgpu::BindGroup,
+    /// Mapa de sombras y oclusión para la pasada principal (group 2).
+    frame_group: wgpu::BindGroup,
+}
+
+/// Sombras de la luz dominante del entorno y oclusión ambiente.
+struct Effects {
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_pipeline: wgpu::RenderPipeline,
+    /// El mapa de sombras está al día con la malla y la luz.
+    shadow_fresh: bool,
+    /// Cámara de la luz: del mundo al mapa, metros por píxel y metros de profundidad.
+    light: Option<(glam::Mat4, f32, f32)>,
+    frame_layout: wgpu::BindGroupLayout,
+    prepass_pipeline: wgpu::RenderPipeline,
+    prepass_ground_pipeline: wgpu::RenderPipeline,
+    /// El suelo en la pasada principal (oscurece lo de detrás).
+    ground_pipeline: wgpu::RenderPipeline,
+    ssao_layout: wgpu::BindGroupLayout,
+    ssao_params: wgpu::Buffer,
+    ssao_pipeline: wgpu::RenderPipeline,
+    blur_pipeline: wgpu::RenderPipeline,
+    /// Caja de lo opaco (lo que hace sombra).
+    bounds: Option<(Vec3, Vec3)>,
+}
+
+/// La cámara ortográfica de la luz que abarca la caja: matriz del mundo al
+/// mapa (profundidad 0 en lo más cercano a la luz), metros por píxel y
+/// metros de profundidad.
+fn light_camera(to_light: Vec3, (lo, hi): (Vec3, Vec3)) -> (glam::Mat4, f32, f32) {
+    use glam::camera::rh::{proj::directx, view::look_to_mat4};
+    let forward = -to_light.normalize();
+    let up = if forward.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let view = look_to_mat4(Vec3::ZERO, forward, up);
+    let (mut a, mut b) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for k in 0..8 {
+        let corner = Vec3::new(
+            if k & 1 == 0 { lo.x } else { hi.x },
+            if k & 2 == 0 { lo.y } else { hi.y },
+            if k & 4 == 0 { lo.z } else { hi.z },
+        );
+        let q = view.transform_point3(corner);
+        a = a.min(q);
+        b = b.max(q);
+    }
+    let extent = (b.x - a.x).max(b.y - a.y).max(1e-4) * 1.02;
+    let (cx, cy) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let margin = extent * 0.01;
+    let (near, far) = (-b.z - margin, -a.z + margin);
+    let proj = directx::orthographic(cx - extent * 0.5, cx + extent * 0.5, cy - extent * 0.5, cy + extent * 0.5, near, far);
+    (proj * view, extent / SHADOW_SIZE as f32, far - near)
 }
 
 struct GpuBuffer {
@@ -257,6 +342,7 @@ pub struct Viewport {
     env: EnvGpu,
     /// Fondo con el cielo del entorno (triángulo a pantalla completa).
     sky_pipeline: wgpu::RenderPipeline,
+    effects: Effects,
 }
 
 impl Viewport {
@@ -332,9 +418,40 @@ impl Viewport {
         });
         let bind_group = Self::make_bind_group(rs, &layout, &globals, &sampler, &[]);
         let env = EnvGpu::new(device, rs);
+        let frame_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("visor sombras"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("visor"),
-            bind_group_layouts: &[Some(&layout), Some(&env.layout)],
+            bind_group_layouts: &[Some(&layout), Some(&env.layout), Some(&frame_layout)],
             immediate_size: 0,
         });
 
@@ -497,6 +614,8 @@ impl Viewport {
             cache: None,
         });
 
+        let effects = Self::make_effects(device, &shader, &layout, &pipeline_layout, frame_layout, multisample);
+
         Viewport {
             front_pipeline,
             back_pipeline,
@@ -521,6 +640,230 @@ impl Viewport {
             target: None,
             env,
             sky_pipeline,
+            effects,
+        }
+    }
+
+    /// Pipelines y texturas de las sombras y la oclusión ambiente.
+    fn make_effects(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::BindGroupLayout,
+        main_layout: &wgpu::PipelineLayout,
+        frame_layout: wgpu::BindGroupLayout,
+        multisample: wgpu::MultisampleState,
+    ) -> Effects {
+        let ssao_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("visor ssao"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("ssao.wgsl").into()),
+        });
+        // Las pasadas que escriben el mapa y el prepase solo usan el group 0.
+        let globals_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("visor prepase"),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        let mesh_attrs = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x4, 3 => Float32x3, 4 => Float32x2,
+            5 => Float32x3, 6 => Float32, 7 => Float32x4, 8 => Float32x2, 9 => Float32x2
+        ];
+        let mesh_buffers = [Some(wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &mesh_attrs,
+        })];
+        let depth = |write: bool, bias: wgpu::DepthBiasState| wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: Default::default(),
+            bias,
+        };
+        let pipeline = |label: &str,
+                        layout: &wgpu::PipelineLayout,
+                        module: &wgpu::ShaderModule,
+                        (vs, fs): (&str, &str),
+                        buffers: &[Option<wgpu::VertexBufferLayout>],
+                        cull: Option<wgpu::Face>,
+                        depth_stencil: Option<wgpu::DepthStencilState>,
+                        target: Option<wgpu::ColorTargetState>,
+                        multisample: wgpu::MultisampleState| {
+            let targets = [target];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(layout),
+                vertex: wgpu::VertexState {
+                    module,
+                    entry_point: Some(vs),
+                    compilation_options: Default::default(),
+                    buffers,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: cull,
+                    ..Default::default()
+                },
+                depth_stencil,
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module,
+                    entry_point: Some(fs),
+                    compilation_options: Default::default(),
+                    targets: if targets[0].is_some() { &targets } else { &[] },
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let single = wgpu::MultisampleState::default();
+        let gbuf_target =
+            Some(wgpu::ColorTargetState { format: GBUF_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
+        let ao_target =
+            Some(wgpu::ColorTargetState { format: AO_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL });
+        // Las dos caras hacen sombra; el sesgo evita el acné.
+        let shadow_pipeline = pipeline(
+            "visor sombras",
+            &globals_layout,
+            shader,
+            ("vs_shadow", "fs_shadow"),
+            &mesh_buffers,
+            None,
+            Some(depth(true, wgpu::DepthBiasState { constant: 2, slope_scale: 1.5, clamp: 0.0 })),
+            None,
+            single,
+        );
+        let prepass_pipeline = pipeline(
+            "visor prepase",
+            &globals_layout,
+            shader,
+            ("vs_mesh", "fs_prepass"),
+            &mesh_buffers,
+            Some(wgpu::Face::Back),
+            Some(depth(true, Default::default())),
+            gbuf_target.clone(),
+            single,
+        );
+        let prepass_ground_pipeline = pipeline(
+            "visor prepase suelo",
+            &globals_layout,
+            shader,
+            ("vs_ground", "fs_ground_prepass"),
+            &[],
+            None,
+            Some(depth(true, Default::default())),
+            gbuf_target,
+            single,
+        );
+        let ground_pipeline = pipeline(
+            "visor suelo",
+            main_layout,
+            shader,
+            ("vs_ground", "fs_ground"),
+            &[],
+            None,
+            Some(depth(false, Default::default())),
+            Some(wgpu::ColorTargetState {
+                format: COLOR_FORMAT,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            }),
+            multisample,
+        );
+        let unfilterable = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("visor ssao"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                unfilterable(1),
+                unfilterable(2),
+            ],
+        });
+        let ssao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("visor ssao"),
+            bind_group_layouts: &[Some(&ssao_layout)],
+            immediate_size: 0,
+        });
+        let ssao_pipeline = pipeline(
+            "visor ssao",
+            &ssao_pipeline_layout,
+            &ssao_shader,
+            ("vs_full", "fs_ssao"),
+            &[],
+            None,
+            None,
+            ao_target.clone(),
+            single,
+        );
+        let blur_pipeline = pipeline(
+            "visor ssao desenfoque",
+            &ssao_pipeline_layout,
+            &ssao_shader,
+            ("vs_full", "fs_blur"),
+            &[],
+            None,
+            None,
+            ao_target,
+            single,
+        );
+        let ssao_params = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("visor ssao"),
+            size: std::mem::size_of::<SsaoParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("visor mapa de sombras"),
+                size: wgpu::Extent3d { width: SHADOW_SIZE, height: SHADOW_SIZE, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("visor sombras"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        Effects {
+            shadow_view,
+            shadow_sampler,
+            shadow_pipeline,
+            shadow_fresh: false,
+            light: None,
+            frame_layout,
+            prepass_pipeline,
+            prepass_ground_pipeline,
+            ground_pipeline,
+            ssao_layout,
+            ssao_params,
+            ssao_pipeline,
+            blur_pipeline,
+            bounds: None,
         }
     }
 
@@ -546,6 +889,11 @@ impl Viewport {
             self.env.intensity = l.intensity;
             self.env.background = l.background;
         }
+        let sun = light.and_then(|l| l.sun());
+        if sun.map(|s| s.dir) != self.env.sun.map(|s| s.dir) {
+            self.effects.shadow_fresh = false;
+        }
+        self.env.sun = sun;
     }
 
     /// Grupo de enlace con los globales y las texturas (o una capa vacía).
@@ -721,6 +1069,11 @@ impl Viewport {
             .collect();
         self.transparent_bsp = transparent_bsp;
         self.sorted_for = None;
+        self.effects.bounds = opaque.iter().fold(None, |acc, &i| {
+            let p = Vec3::from(vertices[i as usize].pos);
+            Some(acc.map_or((p, p), |(lo, hi): (Vec3, Vec3)| (lo.min(p), hi.max(p))))
+        });
+        self.effects.shadow_fresh = false;
     }
 
     /// Líneas que se ven también a través de la malla (más tenues donde las tapa).
@@ -799,6 +1152,37 @@ impl Viewport {
             self.sample_count,
             wgpu::TextureUsages::RENDER_ATTACHMENT,
         );
+        let single = |label: &str, format| {
+            make(label, format, 1, wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING)
+        };
+        let gbuf = single("visor prepase", GBUF_FORMAT);
+        let gbuf_depth = make("visor prepase profundidad", DEPTH_FORMAT, 1, wgpu::TextureUsages::RENDER_ATTACHMENT);
+        let ao_raw = single("visor ssao", AO_FORMAT);
+        let ao = single("visor ssao desenfocada", AO_FORMAT);
+        let fx = &self.effects;
+        let make_ssao_group = |third: &wgpu::TextureView| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("visor ssao"),
+                layout: &fx.ssao_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: fx.ssao_params.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&gbuf) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(third) },
+                ],
+            })
+        };
+        // La pasada de la oclusión escribe en ao_raw: no puede leerla a la vez.
+        let ssao_group = make_ssao_group(&ao);
+        let blur_group = make_ssao_group(&ao_raw);
+        let frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("visor sombras"),
+            layout: &fx.frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&fx.shadow_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&fx.shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&ao) },
+            ],
+        });
         let mut renderer = rs.renderer.write();
         let texture_id = match self.target.take() {
             Some(old) => {
@@ -818,6 +1202,13 @@ impl Viewport {
             resolved,
             depth,
             texture_id,
+            gbuf,
+            gbuf_depth,
+            ao_raw,
+            ao,
+            ssao_group,
+            blur_group,
+            frame_group,
         })
     }
 
@@ -827,8 +1218,25 @@ impl Viewport {
         let aspect = size[0] as f32 / size[1] as f32;
         let view = p.camera.view();
         let proj = p.camera.proj(aspect, p.scene_radius);
-        // El sol viene de delante a la derecha y desde arriba, fijo en el mundo.
-        let sun = Vec3::new(0.45, 0.8, 0.55).normalize();
+        let has_env = self.env.lighting.is_some();
+        // Con entorno, la luz dominante del cielo con sombras; sin él, el sol
+        // de siempre: de delante a la derecha y desde arriba, fijo en el mundo.
+        let env_sun = self.env.sun.filter(|_| has_env);
+        let sun = env_sun.map_or(Vec3::new(0.45, 0.8, 0.55).normalize(), |s| s.dir.normalize());
+        let fx = &mut self.effects;
+        if !fx.shadow_fresh {
+            fx.light = match (env_sun, fx.bounds) {
+                (Some(s), Some(b)) => Some(light_camera(s.dir, b)),
+                _ => None,
+            };
+        }
+        let shadows = env_sun.is_some() && fx.light.is_some();
+        let (light_view_proj, texel, range) = fx.light.unwrap_or((glam::Mat4::IDENTITY, 1.0, 1.0));
+        // El suelo bajo lo más bajo (como en el trazado), si la cámara lo ve desde arriba.
+        let ground_y = fx.bounds.map_or(0.0, |(lo, _)| lo.y.min(0.0));
+        let ground = has_env && fx.bounds.is_some() && p.camera.eye().y > ground_y + 1e-4;
+        let occlusion = has_env && fx.bounds.is_some();
+        let diagonal = fx.bounds.map_or(1.0, |(lo, hi)| (hi - lo).length().max(1e-3));
         let globals = Globals {
             view_proj: (proj * view).to_cols_array_2d(),
             view: view.to_cols_array_2d(),
@@ -842,16 +1250,35 @@ impl Viewport {
             ],
             sun: sun.extend(0.0).to_array(),
             mode: [p.checker as u8 as f32, 0.0, 0.0, 0.0],
+            light_view_proj: light_view_proj.to_cols_array_2d(),
+            sun_color: env_sun.map_or([0.0; 4], |s| [s.color[0], s.color[1], s.color[2], 1.0]),
+            shadow: [
+                shadows as u8 as f32,
+                texel,
+                env_sun.map_or(0.0, |s| s.radius.tan()),
+                range,
+            ],
+            ground: [p.grid.0, p.grid.1, p.grid.2, ground_y],
+            effects: [occlusion as u8 as f32, 0.0, 0.0, 0.0],
         };
+        rs.queue.write_buffer(
+            &self.effects.ssao_params,
+            0,
+            bytemuck::bytes_of(&SsaoParams {
+                proj: proj.to_cols_array_2d(),
+                params: [diagonal * 0.05, p.camera.ortho as u8 as f32, size[0] as f32, size[1] as f32],
+            }),
+        );
         rs.queue
             .write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         let mut sh = [[0.0f32; 4]; 9];
         if let Some(l) = &self.env.lighting {
-            for (i, c) in l.sh.iter().enumerate() {
+            // Con luz dominante, el cielo sin ella: ella va aparte (con su sombra).
+            let source = if env_sun.is_some() { &l.sh_sky } else { &l.sh };
+            for (i, c) in source.iter().enumerate() {
                 sh[i] = [c[0], c[1], c[2], 0.0];
             }
         }
-        let has_env = self.env.lighting.is_some();
         let sky = has_env && self.env.background;
         let env_params = EnvParams {
             inv_view_proj: (proj * view).inverse().to_cols_array_2d(),
@@ -868,6 +1295,82 @@ impl Viewport {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("visor"),
             });
+        let fx = &self.effects;
+        if shadows && !fx.shadow_fresh {
+            if let (Some(v), Some(i)) = (&self.vertices, &self.opaque) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("visor sombras"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &fx.shadow_view,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&fx.shadow_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, v.buffer.slice(..));
+                pass.set_index_buffer(i.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..i.count, 0, 0..1);
+            }
+        }
+        if occlusion {
+            // Prepase (normal y profundidad de lo opaco y del suelo), oclusión y desenfoque.
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("visor prepase"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &target.gbuf,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &target.gbuf_depth,
+                        depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                        stencil_ops: None,
+                    }),
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                if let (Some(v), Some(i)) = (&self.vertices, &self.opaque) {
+                    pass.set_pipeline(&fx.prepass_pipeline);
+                    pass.set_vertex_buffer(0, v.buffer.slice(..));
+                    pass.set_index_buffer(i.buffer.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(0..i.count, 0, 0..1);
+                }
+                if ground {
+                    pass.set_pipeline(&fx.prepass_ground_pipeline);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+            for (label, pipeline, group, out) in [
+                ("visor ssao", &fx.ssao_pipeline, &target.ssao_group, &target.ao_raw),
+                ("visor ssao desenfoque", &fx.blur_pipeline, &target.blur_group, &target.ao),
+            ] {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(label),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: out,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
         {
             let (view, resolve_target) = match &target.msaa {
                 Some(msaa) => (msaa, Some(&target.resolved)),
@@ -899,6 +1402,7 @@ impl Viewport {
             });
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_bind_group(1, &self.env.group, &[]);
+            pass.set_bind_group(2, &target.frame_group, &[]);
             if sky {
                 pass.set_pipeline(&self.sky_pipeline);
                 pass.draw(0..3, 0..1);
@@ -910,6 +1414,10 @@ impl Viewport {
                     pass.set_pipeline(pipeline);
                     pass.draw_indexed(0..i.count, 0, 0..1);
                 }
+            }
+            if ground {
+                pass.set_pipeline(&fx.ground_pipeline);
+                pass.draw(0..6, 0..1);
             }
             if let Some(l) = &self.lines {
                 pass.set_pipeline(&self.line_pipeline);
@@ -931,6 +1439,9 @@ impl Viewport {
             }
         }
         rs.queue.submit([encoder.finish()]);
+        if shadows {
+            self.effects.shadow_fresh = true;
+        }
         target.texture_id
     }
 }

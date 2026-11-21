@@ -47,8 +47,8 @@ para lo que lleve otra transformación o se repita (instance_of reutiliza la mal
 perspectiva. Magenta = caras vistas por detrás (normales invertidas o agujeros). highlight pinta en naranja lo \
 que selecciona un select: compruébalo antes de extruir o borrar. Para ver todos los lados, views turntable; \
 para un encuadre de presentación, set_camera y su nombre en views (las cámaras van también en el .glb); \
-set_environment ilumina con un cielo (estudio, día, atardecer, nublado o un .hdr/.exr) y quality final traza la \
-luz (sombras, reflejos, emisivos) para la imagen definitiva.
+set_environment ilumina con un cielo (estudio, día, atardecer, nublado o un .hdr/.exr), con sombras de su sol, y \
+quality final traza la luz (reflejos, rebotes, emisivos) para la imagen definitiva.
 4. analyze: medidas, etiquetas y problemas (bordes abiertos, no-manifold, normales, autointersecciones y \
 piezas que se atraviesan); con upto, el estado antes de una op.
 5. edit_ops corrige la lista (reemplaza, inserta o borra ops); update_object mueve, gira o reasigna.
@@ -996,7 +996,7 @@ impl ModelEasyServer {
     }
 
     #[tool(
-        description = "Luz de entorno (HDRI): un cielo que ilumina y se refleja en todo (visor y render_views)."
+        description = "Luz de entorno (HDRI): un cielo que ilumina y se refleja en todo; su sol o foco principal hace sombras (visor, render_views) y va al .glb."
     )]
     async fn set_environment(&self, params: Parameters<SetEnvironmentArgs>) -> ToolResult {
         let a = params.0;
@@ -1030,10 +1030,15 @@ impl ModelEasyServer {
             modeleasy_geom::environment::lighting(doc, &env)?;
             Ok(None)
         })?;
+        // La luz dominante (la que hace las sombras) en el mundo, ya girada.
+        let sun = match modeleasy_geom::environment::scene_light(&doc).ok().flatten().and_then(|l| l.sun()) {
+            Some(s) => format!("; {}: hace las sombras", s.summary()),
+            None => "; sin luz dominante: solo oclusión, sin sombras marcadas".into(),
+        };
         Ok(match &doc.environment {
             None => "Entorno quitado: vuelve la luz neutra".into(),
             Some(e) => format!(
-                "Entorno {}{}{}{}: míralo con render_views",
+                "Entorno {}{}{}{}{sun}. Míralo con render_views",
                 e.image.as_ref().map_or_else(|| e.preset.name().to_string(), |i| format!("imagen {i}")),
                 if e.rotation != 0.0 { format!(", giro {}°", e.rotation) } else { String::new() },
                 if e.intensity != 1.0 { format!(", intensidad {}", e.intensity) } else { String::new() },
@@ -1833,6 +1838,8 @@ mod tests {
         s.add_object(args(json!({"path": p, "name": "bola", "ops": [{"op": "sphere"}]}))).await.unwrap();
         let out = s.set_environment(args(json!({"path": p, "preset": "sunset", "background": true}))).await.unwrap();
         assert!(out.contains("sunset") && out.contains("de fondo"), "{out}");
+        // El sol del atardecer (acimut -70° del mapa) viene casi del horizonte.
+        assert!(out.contains("acimut 290°") && out.contains("5° de altura"), "{out}");
         let err = s.set_environment(args(json!({"path": p, "preset": "noche"}))).await.unwrap_err();
         assert!(err.contains("overcast"), "{err}");
         let err = s.set_environment(args(json!({"path": p, "image": "nada.hdr"}))).await.unwrap_err();

@@ -529,6 +529,17 @@ reflejos en mapas prefiltrados con GGX para seis rugosidades, todo calculado en 
 CPU (~0,25 s, recordado). Por MCP, `set_environment`; en la interfaz, la sección
 Entorno del inspector de la escena. Sin `environment`, la luz neutra de siempre.
 
+La luz dominante del cielo (el sol de `sky` y `sunset`, el foco principal de
+`studio` o lo que más destaque de una imagen) se separa del resto y hace sombras
+en el visor y en las vistas previas: un mapa de sombras visto desde ella con
+penumbra según su tamaño (PCSS: nítidas al sol, suaves con el foco del estudio),
+oclusión ambiente en pantalla (SSAO) y un suelo en y = 0 (o lo más bajo de la
+escena) que recoge las sombras sobre el fondo, como en las imágenes trazadas.
+`set_environment` dice de dónde viene. Un cielo sin nada que destaque (`overcast`)
+solo da oclusión. En el `.glb` va como luz direccional (`KHR_lights_punctual`,
+con la irradiancia en las unidades del cielo normalizado, como la lee three.js),
+salvo con un `--target` de motor de juego o al exportar un objeto suelto.
+
 ### Imágenes trazadas (path tracing)
 
 `render --quality final` (o `draft`; `render_views` con `quality`) traza caminos

@@ -8,6 +8,7 @@
 mod canvas;
 mod library;
 mod preview;
+mod shadow;
 mod text;
 mod trace;
 

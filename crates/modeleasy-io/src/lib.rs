@@ -124,7 +124,8 @@ pub(crate) fn exported(scene: &EvaluatedScene) -> impl Iterator<Item = &modeleas
 /// su posición ni su giro (sí con su escala) y con el origen en su pivote
 /// (sin pivote, en su origen). Así un asset sale igual en `.glb` (nodo en el
 /// origen), `.obj` y `.stl`. El objeto se exporta aunque esté oculto; las
-/// cámaras no van y las animaciones solo llevan las pistas de esos objetos.
+/// cámaras y la luz del entorno no van y las animaciones solo llevan las
+/// pistas de esos objetos.
 pub fn isolate(doc: &Document, scene: &EvaluatedScene, name: &str) -> Result<(Document, EvaluatedScene), String> {
     let index = doc.object_index(name).ok_or_else(|| {
         let names: Vec<&str> = doc.objects.iter().map(|o| o.name.as_str()).collect();
@@ -135,6 +136,7 @@ pub fn isolate(doc: &Document, scene: &EvaluatedScene, name: &str) -> Result<(Do
 
     let mut out = doc.clone();
     out.cameras.clear();
+    out.environment = None;
     let scale = DVec3::from(doc.objects[index].scale);
     let pivot = modeleasy_geom::engine::object_pivot(doc, scene, index);
     {

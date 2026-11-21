@@ -1,13 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: vidrio (9.5). Los materiales tienen
-`transmission`, `ior`, `thickness` (0 = pared fina) y `attenuation_color`/
-`_distance`; el path tracer los refracta con una BSDF dieléctrica GGX y absorbe
-dentro del volumen, y van al `.glb` como `KHR_materials_transmission`/`ior`/
-`volume` (y vuelven con `import`). Ejemplo en `examples/vidrio.json`.
+**2026-11-21.** Última tarea: sombras con entorno (9.5). `prepare` separa la
+luz dominante del cielo (`environment::Sun`) y el difuso sin ella (`sh_sky`);
+las vistas rápidas (`render/src/shadow.rs`) y el visor (pasadas en
+`viewport.rs`, `ssao.wgsl`) hacen mapa de sombras con PCSS, SSAO y un suelo que
+recoge sombras; el `.glb` lleva el sol como `KHR_lights_punctual`.
 
-**Siguiente:** sombras en las vistas rápidas y el visor (9.5).
+**Siguiente:** suelo que recoge sombras como plano difuso real en los rebotes (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -39,7 +39,8 @@ diario completo que había aquí).
   `max_aspect`, `convex` con planos de aristas cóncavas y cortes por adelantado, `heat`
   entre piezas que se tocan, pesos `voxel`, formas clave en el `import` de escenas.
 - **Fase 9.5 (parte):** vidrio (`transmission`, `ior`, volumen) en el trazado y
-  en el `.glb`.
+  en el `.glb`; sombras de la luz dominante del entorno, SSAO y suelo en vistas
+  rápidas y visor, y el sol en el `.glb`.
 
 ## Pendiente
 
@@ -48,8 +49,6 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.5 Render y exportación**
-- [ ] Sombras en las vistas rápidas y el visor: luz direccional dominante del cielo
-  con mapa de sombras y SSAO; en el `.glb`, como `KHR_lights_punctual`
 - [ ] Suelo que recoge sombras como plano difuso real en los rebotes, y los rayos
   que bajan del horizonte lo intersecan
 - [ ] Filtro à-trous guiado por albedo, normal y profundidad (manchas con `draft`)
@@ -153,9 +152,14 @@ diario completo que había aquí).
   `occlusionTexture.strength` se toman como 1. El visor hornea cada material a
   512 px; el trazado calcula su propia oclusión (no usa `occlusion_map`).
 - El GIF de la vuelta tiene 256 colores (el `.apng`, a todo color, solo en la CLI).
-- La luz de entorno de las vistas rápidas y del visor no hace sombras ni
-  oclusión entre objetos (para eso, la op `ao`, `bake` o `quality` trazada) y
-  no va en el `.glb` (glTF no tiene un estándar para ello).
+- Las sombras de las vistas rápidas y del visor son solo las de la luz
+  dominante del entorno (lo que pasa de una décima del pico y de cuatro veces
+  la media a menos de 30° de él; el resto del cielo solo da SSAO, que no ve lo
+  que queda fuera de la pantalla), las hace lo opaco y lo recortado (no lo
+  transparente ni el vidrio) y el mapa de 2048 px abarca toda la escena, así
+  que en escenas muy grandes los detalles pequeños pierden su sombra. Sin
+  entorno no hay sombras ni oclusión (la luz neutra de siempre). En el `.glb`
+  solo va esa luz (el resto del cielo no tiene estándar en glTF).
 - Vidrio (`transmission`): el trazado no hace cáusticas; las sombras del
   vidrio dejan pasar la luz recta (teñida y absorbida) solo desde superficies
   rugosas y el suelo, y un espejo pulido no ve la luz a través de él más que

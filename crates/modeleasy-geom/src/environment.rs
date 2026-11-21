@@ -9,6 +9,10 @@
 //! `v = acos(y) / π` (v = 0 arriba); el centro de la imagen mira hacia -Z.
 //! El brillo se normaliza: la cara más iluminada de un objeto blanco mate
 //! recibe 1 (con `intensity` 1), así que cualquier .hdr se ve bien expuesto.
+//!
+//! La luz dominante (el sol de un cielo, el foco principal de un estudio) se
+//! separa del resto como una luz direccional (`Sun`) para hacer sombras con
+//! ella: `SceneLight::shade_split` da sus partes por separado.
 
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
@@ -333,18 +337,114 @@ pub struct Lighting {
     pub specular: Vec<EnvMap>,
     /// El entorno para el fondo (como mucho 1024 de ancho).
     pub background: EnvMap,
+    /// La luz dominante, si la hay (en las direcciones del mapa).
+    pub sun: Option<Sun>,
+    /// El difuso sin la luz dominante (igual que `sh` si no la hay).
+    pub sh_sky: [[f32; 3]; 9],
+}
+
+/// La luz dominante de un entorno: lo que sobresale del resto del cielo
+/// alrededor de su punto más brillante, como una luz direccional.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sun {
+    /// Dirección hacia la luz.
+    pub dir: Vec3,
+    /// Lo que da a una cara que la mira de frente, en las unidades del
+    /// difuso (se multiplica por el albedo y el coseno): su irradiancia / π.
+    pub color: [f32; 3],
+    /// Radio angular en radianes (el del disco con su ángulo sólido).
+    pub radius: f32,
+}
+
+impl Sun {
+    /// De dónde viene: acimut (0 = +Z, 90 = +X, como `rotation`), altura y tamaño.
+    pub fn summary(&self) -> String {
+        let d = self.dir.normalize_or_zero();
+        let azimuth = d.x.atan2(d.z).to_degrees().rem_euclid(360.0);
+        let height = d.y.clamp(-1.0, 1.0).asin().to_degrees();
+        format!(
+            "luz dominante desde acimut {azimuth:.0}° (0 = +Z, 90 = +X) y {height:.0}° de altura, de {:.1}° de radio",
+            self.radius.to_degrees()
+        )
+    }
+}
+
+/// Evalúa unos armónicos esféricos de orden 2 en `n` (sin negativos).
+fn sh_eval(sh: &[[f32; 3]; 9], n: Vec3) -> [f32; 3] {
+    let y = sh_basis(n);
+    let mut c = [0.0f32; 3];
+    for i in 0..9 {
+        for k in 0..3 {
+            c[k] += sh[i][k] * y[i];
+        }
+    }
+    c.map(|x| x.max(0.0))
+}
+
+fn luma(c: [f32; 3]) -> f32 {
+    0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+}
+
+/// Banda de cada coeficiente en la convolución con el coseno (π, 2π/3, π/4) y /π.
+const COSINE_BAND: [f32; 9] = [1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25];
+
+/// Busca la luz dominante de un mapa: los píxeles a menos de 30° del más
+/// brillante que pasan de un umbral (una décima del pico y cuatro veces la
+/// media). Se queda con lo que pasa del umbral (el resto sigue en el cielo);
+/// None si el pico no destaca o si da menos de una cuarta parte de la luz
+/// que recibe una cara que lo mira.
+fn find_sun(map: &EnvMap, sh: &[[f32; 3]; 9]) -> Option<Sun> {
+    let (w, h) = (map.width, map.height);
+    let solid = |y: usize| ((y as f32 + 0.5) / h as f32 * PI).sin() * (PI / h as f32) * (TAU / w as f32);
+    let mut total = 0.0f32;
+    let mut peak = (0.0f32, 0usize);
+    for y in 0..h {
+        let s = solid(y);
+        for x in 0..w {
+            let l = luma(map.data[y * w + x]);
+            total += l * s;
+            if l > peak.0 {
+                peak = (l, y * w + x);
+            }
+        }
+    }
+    let mean = total / (4.0 * PI);
+    if peak.0 <= 8.0 * mean {
+        return None;
+    }
+    let threshold = (peak.0 * 0.1).max(4.0 * mean);
+    let pixel_dir = |i: usize| uv_to_dir(((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32);
+    let center = pixel_dir(peak.1);
+    let cos_max = 30f32.to_radians().cos();
+    let (mut energy, mut weighted, mut omega) = ([0.0f32; 3], Vec3::ZERO, 0.0f32);
+    for (i, c) in map.data.iter().enumerate() {
+        let l = luma(*c);
+        if l <= threshold {
+            continue;
+        }
+        let d = pixel_dir(i);
+        if d.dot(center) < cos_max {
+            continue;
+        }
+        let s = solid(i / w);
+        let k = (1.0 - threshold / l) * s;
+        for j in 0..3 {
+            energy[j] += c[j] * k;
+        }
+        weighted += d * (l * k);
+        omega += s;
+    }
+    let dir = weighted.normalize_or_zero();
+    let color = energy.map(|e| e / PI);
+    if dir == Vec3::ZERO || luma(color) < 0.25 * luma(sh_eval(sh, dir)) {
+        return None;
+    }
+    Some(Sun { dir, color, radius: (1.0 - omega / TAU).clamp(-1.0, 1.0).acos() })
 }
 
 impl Lighting {
     fn diffuse_raw(&self, n: Vec3) -> [f32; 3] {
-        let y = sh_basis(n);
-        let mut c = [0.0f32; 3];
-        for i in 0..9 {
-            for k in 0..3 {
-                c[k] += self.sh[i][k] * y[i];
-            }
-        }
-        c.map(|x| x.max(0.0))
+        sh_eval(&self.sh, n)
     }
 
     fn specular_raw(&self, r: Vec3, rough: f32) -> [f32; 3] {
@@ -386,6 +486,65 @@ impl SceneLight {
         self.lighting.background.sample(self.to_map(d)).map(|x| x * self.intensity)
     }
 
+    /// La luz dominante en el mundo (girada con el entorno y con su intensidad).
+    pub fn sun(&self) -> Option<Sun> {
+        self.lighting.sun.map(|s| Sun {
+            dir: glam::Quat::from_rotation_y(self.rotation) * s.dir,
+            color: s.color.map(|c| c * self.intensity),
+            radius: s.radius,
+        })
+    }
+
+    /// Luz difusa del cielo sin la luz dominante.
+    pub fn diffuse_sky(&self, n: Vec3) -> [f32; 3] {
+        sh_eval(&self.lighting.sh_sky, self.to_map(n)).map(|x| x * self.intensity)
+    }
+
+    /// Como `shade`, por partes para poder añadir sombra y oclusión
+    /// (`Shading::combine`); sin ellas da casi lo mismo (el difuso de la luz
+    /// dominante es el coseno exacto en vez del suavizado de los armónicos).
+    pub fn shade_split(&self, n: Vec3, v: Vec3, albedo: [f32; 3], metallic: f32, rough: f32) -> Shading {
+        let Some(sun) = self.sun() else {
+            let diff = self.diffuse(n);
+            return Shading {
+                ambient: [0, 1, 2].map(|k| albedo[k] * (1.0 - metallic) * diff[k]),
+                specular: self.specular_part(n, v, albedo, metallic, rough),
+                sun_specular: 0.0,
+                sun: [0.0; 3],
+            };
+        };
+        let sky = self.diffuse_sky(n);
+        let specular = self.specular_part(n, v, albedo, metallic, rough);
+        let l = sun.dir;
+        let nl = n.dot(l).max(0.0);
+        // Qué parte del reflejo del entorno es la luz dominante: su GGX
+        // directo frente a todo el reflejo.
+        let direct = ggx_specular(n, v, l, albedo, metallic, rough).map(|x| x * nl * PI);
+        let total = luma(specular);
+        let sun_specular = if total > 1e-6 {
+            (luma([0, 1, 2].map(|k| direct[k] * sun.color[k])) / total).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Shading {
+            ambient: [0, 1, 2].map(|k| albedo[k] * (1.0 - metallic) * sky[k]),
+            specular,
+            sun_specular,
+            sun: [0, 1, 2].map(|k| albedo[k] * (1.0 - metallic) * sun.color[k] * nl),
+        }
+    }
+
+    fn specular_part(&self, n: Vec3, v: Vec3, albedo: [f32; 3], metallic: f32, rough: f32) -> [f32; 3] {
+        let nv = n.dot(v).max(1e-4);
+        let r = (2.0 * n.dot(v) * n - v).normalize_or_zero();
+        let (a, b) = env_brdf(rough, nv);
+        let spec = self.specular(r, rough);
+        [0, 1, 2].map(|k| {
+            let f0 = 0.04 + (albedo[k] - 0.04) * metallic;
+            spec[k] * (f0 * a + b)
+        })
+    }
+
     /// Sombreado PBR completo (difuso + reflejo con la aproximación de Karis
     /// del término de BRDF): `n` normal y `v` hacia la cámara, en el mundo.
     pub fn shade(&self, n: Vec3, v: Vec3, albedo: [f32; 3], metallic: f32, rough: f32) -> [f32; 3] {
@@ -399,6 +558,49 @@ impl SceneLight {
             albedo[k] * (1.0 - metallic) * diff[k] + spec[k] * (f0 * a + b)
         })
     }
+}
+
+/// Las partes del sombreado con entorno (`SceneLight::shade_split`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shading {
+    /// Difuso del cielo sin la luz dominante (lo tapa la oclusión ambiente).
+    pub ambient: [f32; 3],
+    /// Reflejo del entorno, luz dominante incluida.
+    pub specular: [f32; 3],
+    /// Parte del reflejo que viene de la luz dominante (0 a 1).
+    pub sun_specular: f32,
+    /// Difuso de la luz dominante (lo tapa su sombra).
+    pub sun: [f32; 3],
+}
+
+impl Shading {
+    /// El color con la oclusión ambiente `ao`, la luz dominante visible en
+    /// `shadow` (0 a 1) y la oclusión del mapa del material, que como en glTF
+    /// solo tapa la luz indirecta.
+    pub fn combine(&self, ao: f32, shadow: f32, occlusion: f32) -> [f32; 3] {
+        let w = self.sun_specular;
+        let spec = w * shadow + (1.0 - w) * occlusion * (0.5 + 0.5 * ao);
+        [0, 1, 2].map(|k| self.ambient[k] * ao * occlusion + self.specular[k] * spec + self.sun[k] * shadow)
+    }
+}
+
+/// Reflejo GGX de una luz direccional (sin el coseno), como el del visor.
+fn ggx_specular(n: Vec3, v: Vec3, l: Vec3, albedo: [f32; 3], metallic: f32, rough: f32) -> [f32; 3] {
+    let h = (v + l).normalize_or_zero();
+    let nl = n.dot(l).max(0.0);
+    let nv = n.dot(v).max(1e-4);
+    let nh = n.dot(h).max(0.0);
+    let vh = v.dot(h).max(0.0);
+    let a = (rough * rough).max(0.002);
+    let a2 = a * a;
+    let d = a2 / (PI * (nh * nh * (a2 - 1.0) + 1.0).powi(2));
+    let k = (rough + 1.0) * (rough + 1.0) / 8.0;
+    let vis = 1.0 / ((nv * (1.0 - k) + k) * (nl * (1.0 - k) + k));
+    [0, 1, 2].map(|c| {
+        let f0 = 0.04 + (albedo[c] - 0.04) * metallic;
+        let f = f0 + (1.0 - f0) * (1.0 - vh).powi(5);
+        d * vis * f / 4.0
+    })
 }
 
 /// Término de BRDF integrado (escala y sesgo de F0), aproximación de Karis.
@@ -438,36 +640,43 @@ pub fn prepare(mut map: EnvMap) -> Lighting {
             }
         }
     }
-    // Convolución con el coseno (π, 2π/3, π/4) y /π: radiancia difusa.
-    let band = [1.0, 2.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.25, 0.25, 0.25, 0.25, 0.25];
-    for (i, b) in band.iter().enumerate() {
+    // Convolución con el coseno: radiancia difusa.
+    for (i, b) in COSINE_BAND.iter().enumerate() {
         for k in 0..3 {
             sh[i][k] *= b;
         }
     }
+    // La luz dominante, buscada en el mapa grande, y el cielo sin ella: su
+    // energía (π·color) como una delta en su dirección.
+    let mut sun = find_sun(&mips[0], &sh);
+    let mut sh_sky = sh;
+    if let Some(s) = &sun {
+        for (i, y) in sh_basis(s.dir).iter().enumerate() {
+            for k in 0..3 {
+                sh_sky[i][k] -= PI * s.color[k] * y * COSINE_BAND[i];
+            }
+        }
+    }
     // Normaliza: la cara más iluminada de un blanco mate recibe 1.
-    let probe = Lighting {
-        sh,
-        specular: Vec::new(),
-        background: EnvMap { width: 1, height: 1, data: vec![[0.0; 3]] },
-    };
     let brightest = (0..64)
         .map(|i| {
             // Direcciones repartidas por la esfera (espiral de Fibonacci).
             let y = 1.0 - 2.0 * (i as f32 + 0.5) / 64.0;
             let r = (1.0 - y * y).sqrt();
             let a = i as f32 * 2.399_963;
-            let c = probe.diffuse_raw(Vec3::new(r * a.cos(), y, r * a.sin()));
-            0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+            luma(sh_eval(&sh, Vec3::new(r * a.cos(), y, r * a.sin())))
         })
         .fold(0.0f32, f32::max);
     let scale = if brightest > 1e-6 { 1.0 / brightest } else { 1.0 };
-    for c in sh.iter_mut().flatten() {
+    for c in sh.iter_mut().chain(sh_sky.iter_mut()).flatten() {
         *c *= scale;
+    }
+    if let Some(s) = &mut sun {
+        s.color = s.color.map(|c| c * scale);
     }
     let mips: Vec<EnvMap> = mips.into_iter().map(|m| m.scaled(scale)).collect();
     let specular = prefilter(&mips);
-    Lighting { sh, specular, background: mips[0].clone() }
+    Lighting { sh, specular, background: mips[0].clone(), sun, sh_sky }
 }
 
 /// Muestra trilineal de la pirámide en el nivel (fraccionario) `level`.
@@ -629,10 +838,6 @@ pub fn scene_light(doc: &Document) -> Result<Option<SceneLight>, String> {
 mod tests {
     use super::*;
 
-    fn luma(c: [f32; 3]) -> f32 {
-        0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-    }
-
     #[test]
     fn directions_round_trip() {
         for d in [
@@ -679,6 +884,44 @@ mod tests {
             let l = prepare(preset_map(p));
             assert!(l.sh.iter().flatten().all(|x| x.is_finite()), "{p:?}");
         }
+    }
+
+    #[test]
+    fn presets_find_their_dominant_light() {
+        let near = |a: Vec3, b: Vec3, deg: f32| a.dot(b) > deg.to_radians().cos();
+        let sky = prepare(preset_map(EnvPreset::Sky));
+        let sun = sky.sun.expect("el cielo tiene sol");
+        assert!(near(sun.dir, dir(35.0, 50.0), 1.0), "{sun:?}");
+        assert!(sun.radius.to_degrees() < 3.0, "{sun:?}");
+        // Buena parte de la luz de una cara que mira al sol viene de él.
+        assert!(luma(sun.color) > 0.4 * luma(sh_eval(&sky.sh, sun.dir)), "{sun:?}");
+        let studio = prepare(preset_map(EnvPreset::Studio)).sun.expect("el estudio tiene foco");
+        assert!(near(studio.dir, dir(40.0, 35.0), 3.0), "{studio:?}");
+        assert!(studio.radius.to_degrees() > 8.0, "foco grande, sombras suaves: {studio:?}");
+        let sunset = prepare(preset_map(EnvPreset::Sunset)).sun.expect("el atardecer tiene sol");
+        assert!(near(sunset.dir, dir(-70.0, 5.0), 1.5), "{sunset:?}");
+        assert!(prepare(preset_map(EnvPreset::Overcast)).sun.is_none());
+
+        // Sin sombra ni oclusión, por partes da casi lo mismo que entero, y
+        // a la sombra se queda con el cielo.
+        let light = SceneLight { lighting: Arc::new(sky), rotation: 0.7, intensity: 1.5, background: false };
+        let world_sun = light.sun().unwrap().dir;
+        assert!(near(world_sun, glam::Quat::from_rotation_y(0.7) * sun.dir, 0.2));
+        for n in [world_sun, Vec3::Y, Vec3::X, -Vec3::Z, Vec3::new(0.3, -0.4, 0.86).normalize()] {
+            let v = (n + Vec3::new(0.1, 0.5, 0.2)).normalize();
+            let whole = light.shade(n, v, [0.8, 0.6, 0.4], 0.0, 0.5);
+            let parts = light.shade_split(n, v, [0.8, 0.6, 0.4], 0.0, 0.5);
+            let lit = parts.combine(1.0, 1.0, 1.0);
+            assert!((luma(lit) - luma(whole)).abs() < 0.12 * luma(whole) + 0.03, "{n}: {lit:?} {whole:?}");
+            let shadowed = parts.combine(1.0, 0.0, 1.0);
+            assert!(luma(shadowed) <= luma(lit) + 1e-6);
+        }
+        let facing = light.shade_split(world_sun, world_sun, [1.0; 3], 0.0, 0.5);
+        assert!(luma(facing.combine(1.0, 0.0, 1.0)) < 0.7 * luma(facing.combine(1.0, 1.0, 1.0)));
+        // Un espejo que refleja el sol lo pierde a la sombra.
+        let n = (world_sun + Vec3::Y).normalize();
+        let mirror = light.shade_split(n, (2.0 * n.dot(world_sun) * n - world_sun).normalize(), [0.9; 3], 1.0, 0.05);
+        assert!(mirror.sun_specular > 0.9, "{mirror:?}");
     }
 
     #[test]
