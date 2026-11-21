@@ -4,11 +4,16 @@
 //!
 //! La descomposición (`convex`) parte cada pieza cerrada con planos: en cada
 //! paso corta la pieza con más volumen de aire dentro de su envolvente por el
-//! plano que deja menos aire entre las dos mitades (perpendicular a los ejes
-//! del objeto, a los ejes principales de la pieza o a sus caras más grandes,
-//! así que las piezas en diagonal se cortan igual de bien), hasta
-//! que el aire de todas cabe en `concavity` o se llega a `max_hulls`. Los cortes
-//! los hace Manifold, así que cada mitad sigue siendo un sólido cerrado.
+//! plano que deja menos aire entre las dos mitades, hasta que el aire de todas
+//! cabe en `concavity` o se llega a `max_hulls`. Los planos candidatos son los
+//! de las aristas cóncavas (como en CoACD) y, en los ejes del objeto, los
+//! principales de la pieza y las normales de sus caras grandes, posiciones
+//! repartidas que se afinan por sección áurea. Los cortes se puntúan sin
+//! hacerlos (la envolvente de cada mitad es la de sus vértices y los cruces de
+//! las aristas con el plano, `hull::hull_volume`). Si ningún corte quita
+//! bastante aire de una vez (un anillo), se mira hasta tres cortes adelante.
+//! Solo el corte elegido lo hace Manifold, así que cada mitad sigue siendo un
+//! sólido cerrado.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -20,6 +25,7 @@ use manifold_rust::manifold::Manifold;
 use modeleasy_core::{Collision, CollisionShape, Document};
 
 use crate::eval::EvaluatedScene;
+use crate::hull::hull_volume;
 use crate::mesh::Mesh;
 
 /// Las piezas de colisión de un objeto, en su espacio local.
@@ -52,7 +58,10 @@ impl CollisionShapes {
         if let Some(c) = self.coverage.filter(|_| self.shape != CollisionShape::Mesh) {
             s += &format!(", {:.0} % del volumen del objeto", c * 100.0);
             if c > 1.5 {
-                s += " (! mucho aire: prueba shape convex o sube max_hulls)";
+                s += match self.shape {
+                    CollisionShape::Convex => " (! mucho aire: sube max_hulls)",
+                    _ => " (! mucho aire: prueba shape convex)",
+                };
             }
         }
         s
@@ -160,14 +169,6 @@ fn manifold_mesh(m: &Manifold) -> Mesh {
     out
 }
 
-fn hull_volume(points: &[DVec3]) -> f64 {
-    if points.len() < 4 {
-        return 0.0;
-    }
-    let pts: Vec<MVec3> = points.iter().map(|p| to_m(*p)).collect();
-    Manifold::hull(&pts).volume()
-}
-
 /// Envolvente convexa de los puntos con `max_vertices` vértices como mucho,
 /// con sus caras planas juntas en polígonos. Si hay que quitar vértices, se
 /// simplifica, se vuelve a envolver lo que queda y se escala desde el centro
@@ -265,7 +266,7 @@ fn decompose(mesh: &Mesh, max_hulls: usize, concavity: f64, volume: Option<f64>)
         if air <= concavity * reference {
             break;
         }
-        match best_split(&parts[i]) {
+        match split_part(&parts[i], max_hulls - parts.len() + 1) {
             Some((a, b)) => {
                 parts[i] = Part::of_solid(a);
                 parts.push(Part::of_solid(b));
@@ -279,7 +280,7 @@ fn decompose(mesh: &Mesh, max_hulls: usize, concavity: f64, volume: Option<f64>)
 /// Direcciones de corte de una pieza: los ejes del objeto, los ejes
 /// principales de sus puntos y las normales de sus caras más grandes, sin
 /// repetir (las que se separan menos de ~8° cuentan como la misma).
-fn split_directions(solid: &Manifold, points: &[DVec3]) -> Vec<DVec3> {
+fn split_directions(mesh: &Mesh) -> Vec<DVec3> {
     let mut dirs: Vec<DVec3> = vec![DVec3::X, DVec3::Y, DVec3::Z];
     let add = |d: DVec3, dirs: &mut Vec<DVec3>| {
         let d = d.normalize_or_zero();
@@ -287,18 +288,14 @@ fn split_directions(solid: &Manifold, points: &[DVec3]) -> Vec<DVec3> {
             dirs.push(d);
         }
     };
-    for axis in principal_axes(points) {
+    for axis in principal_axes(&mesh.positions) {
         add(axis, &mut dirs);
     }
     // Área de las caras por dirección (con su opuesta).
-    let mesh = manifold_mesh(solid);
     let mut normals: Vec<(DVec3, f64)> = Vec::new();
     for f in 0..mesh.faces.len() {
         let area = mesh.face_area(f);
-        let mut n = mesh.face_normal(f);
-        if n.dot(DVec3::new(1.0, 1e-3, 1e-6)) < 0.0 {
-            n = -n;
-        }
+        let (n, _) = canonical(mesh.face_normal(f), 0.0);
         match normals.iter_mut().find(|(m, _)| m.dot(n) > 0.99) {
             Some(entry) => entry.1 += area,
             None => normals.push((n, area)),
@@ -363,34 +360,235 @@ fn principal_axes(points: &[DVec3]) -> Vec<DVec3> {
     (0..3).map(|k| DVec3::new(v[0][k], v[1][k], v[2][k])).collect()
 }
 
-/// El corte (7 posiciones por dirección de `split_directions`) que deja menos aire.
-fn best_split(part: &Part) -> Option<(Manifold, Manifold)> {
-    let solid = part.solid.as_ref()?;
-    let mut best: Option<(f64, Manifold, Manifold)> = None;
-    for normal in split_directions(solid, &part.points) {
-        let (lo, hi) = part
-            .points
-            .iter()
-            .map(|p| p.dot(normal))
-            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| (lo.min(x), hi.max(x)));
-        if hi - lo <= 1e-9 {
+/// Los triángulos y las aristas de un sólido, para puntuar cortes sin hacerlos.
+struct Shape {
+    mesh: Mesh,
+    edges: Vec<(u32, u32)>,
+    /// Tolerancia de «en el plano».
+    eps: f64,
+}
+
+impl Shape {
+    fn of(solid: &Manifold) -> Shape {
+        let mesh = manifold_mesh(solid);
+        let mut edges: Vec<(u32, u32)> =
+            mesh.faces.iter().flat_map(|f| f.edges()).map(|(a, b)| (a.min(b), a.max(b))).collect();
+        edges.sort_unstable();
+        edges.dedup();
+        let eps = mesh.bbox().map_or(0.0, |(lo, hi)| 1e-10 * (hi - lo).length());
+        Shape { mesh, edges, eps }
+    }
+
+    fn points(&self) -> &[DVec3] {
+        &self.mesh.positions
+    }
+
+    /// Volumen de las envolventes de las dos mitades del corte por el plano
+    /// `normal · p = offset`, sin cortar: los vértices de cada mitad son los
+    /// suyos más los puntos donde las aristas cruzan el plano. None si el plano
+    /// no deja vértices a los dos lados.
+    fn cut_score(&self, normal: DVec3, offset: f64) -> Option<f64> {
+        let p = &self.mesh.positions;
+        let d: Vec<f64> = p.iter().map(|q| q.dot(normal) - offset).collect();
+        let (mut above, mut below) = (Vec::new(), Vec::new());
+        let (mut any_above, mut any_below) = (false, false);
+        for (q, &dq) in p.iter().zip(&d) {
+            if dq > self.eps {
+                above.push(*q);
+                any_above = true;
+            } else if dq < -self.eps {
+                below.push(*q);
+                any_below = true;
+            } else {
+                above.push(*q);
+                below.push(*q);
+            }
+        }
+        if !(any_above && any_below) {
+            return None;
+        }
+        for &(a, b) in &self.edges {
+            let (da, db) = (d[a as usize], d[b as usize]);
+            if (da > self.eps && db < -self.eps) || (da < -self.eps && db > self.eps) {
+                let x = p[a as usize].lerp(p[b as usize], da / (da - db));
+                above.push(x);
+                below.push(x);
+            }
+        }
+        Some(hull_volume(&above) + hull_volume(&below))
+    }
+}
+
+/// Corta el sólido por el plano; None si una mitad queda vacía.
+fn cut(solid: &Manifold, normal: DVec3, offset: f64) -> Option<(Manifold, Manifold)> {
+    let (a, b) = solid.split_by_plane(to_m(normal), offset);
+    (!a.is_empty() && !b.is_empty() && a.volume() > 0.0 && b.volume() > 0.0).then_some((a, b))
+}
+
+/// Un plano de corte con el volumen de las envolventes de sus dos mitades.
+#[derive(Clone, Copy)]
+struct Plane {
+    score: f64,
+    normal: DVec3,
+    offset: f64,
+}
+
+impl Plane {
+    fn try_on(shape: &Shape, normal: DVec3, offset: f64, best: &mut Option<Plane>) -> f64 {
+        let score = shape.cut_score(normal, offset).unwrap_or(f64::INFINITY);
+        if score.is_finite() && best.is_none_or(|b| score < b.score) {
+            *best = Some(Plane { score, normal, offset });
+        }
+        score
+    }
+}
+
+fn extent(points: &[DVec3], normal: DVec3) -> (f64, f64) {
+    points.iter().map(|p| p.dot(normal)).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), x| {
+        (lo.min(x), hi.max(x))
+    })
+}
+
+/// El plano con la normal en el sentido de `(1, 1e-3, 1e-6)`, para comparar.
+fn canonical(n: DVec3, offset: f64) -> (DVec3, f64) {
+    if n.dot(DVec3::new(1.0, 1e-3, 1e-6)) < 0.0 { (-n, -offset) } else { (n, offset) }
+}
+
+/// Planos que pasan por las aristas cóncavas del sólido (los de sus dos caras,
+/// como en CoACD): cortar por ellos deja la arista convexa en las dos mitades.
+/// Los planos casi iguales se juntan y se quedan los `limit` con más arista
+/// cóncava (longitud por ángulo).
+fn concave_planes(shape: &Shape, limit: usize) -> Vec<(DVec3, f64)> {
+    let mesh = &shape.mesh;
+    let Some((lo, hi)) = mesh.bbox() else { return Vec::new() };
+    let tolerance = 1e-3 * (hi - lo).length();
+    let mut edges: Vec<((u32, u32), Vec<usize>)> = mesh.edge_faces().into_iter().collect();
+    edges.sort_by_key(|(k, _)| *k);
+    let mut planes: Vec<(DVec3, f64, f64)> = Vec::new();
+    for ((a, b), faces) in edges {
+        let [f1, f2] = faces[..] else { continue };
+        let (pa, pb) = (mesh.positions[a as usize], mesh.positions[b as usize]);
+        let (n1, n2) = (mesh.face_normal(f1), mesh.face_normal(f2));
+        // El vértice de f2 que no está en la arista, delante de la cara f1: cóncava.
+        let Some(&far) = mesh.faces[f2].verts.iter().find(|&&v| v != a && v != b) else { continue };
+        let to_far = mesh.positions[far as usize] - pa;
+        if to_far.dot(n1) <= 0.02 * to_far.length() {
             continue;
         }
-        for k in 1..8 {
-            let offset = lo + (hi - lo) * k as f64 / 8.0;
-            let (a, b) = solid.split_by_plane(to_m(normal), offset);
-            if a.is_empty() || b.is_empty() || a.volume() <= 0.0 || b.volume() <= 0.0 {
-                continue;
-            }
-            let score = hull_volume(&vertices(&a)) + hull_volume(&vertices(&b));
-            if best.as_ref().is_none_or(|(s, _, _)| score < *s) {
-                best = Some((score, a, b));
+        let weight = (pb - pa).length() * n1.angle_between(n2);
+        for n in [n1, n2] {
+            let (n, offset) = canonical(n, n.dot(pa));
+            match planes.iter_mut().find(|(m, d, _)| m.dot(n) > 0.9995 && (d - offset).abs() < tolerance) {
+                Some(entry) => entry.2 += weight,
+                None => planes.push((n, offset, weight)),
             }
         }
     }
-    let (score, a, b) = best?;
-    // Si cortar apenas quita aire, no merece otra envolvente.
-    (score < part.hull - 0.25 * part.air()).then_some((a, b))
+    planes.sort_by(|a, b| b.2.total_cmp(&a.2));
+    planes.into_iter().take(limit).map(|(n, d, _)| (n, d)).collect()
+}
+
+/// El plano que deja menos aire: 7 posiciones por cada dirección de
+/// `split_directions`, las tres mejores afinadas por sección áurea, y los
+/// planos de las aristas cóncavas.
+fn best_plane(shape: &Shape) -> Option<Plane> {
+    let points = shape.points();
+    let mut best: Option<Plane> = None;
+    // Primero los cóncavos: a igual aire, gana el que pasa justo por la arista.
+    for (normal, offset) in concave_planes(shape, 12) {
+        Plane::try_on(shape, normal, offset, &mut best);
+    }
+    // (aire, dirección, extensión y posición en octavos) de la mejor muestra de cada dirección.
+    let mut samples: Vec<(f64, DVec3, f64, f64, usize)> = Vec::new();
+    for normal in split_directions(&shape.mesh) {
+        let (lo, hi) = extent(points, normal);
+        if hi - lo <= 1e-9 {
+            continue;
+        }
+        let mut best_here = (f64::INFINITY, 0);
+        for k in 1..8 {
+            let score = Plane::try_on(shape, normal, lo + (hi - lo) * k as f64 / 8.0, &mut best);
+            if score < best_here.0 {
+                best_here = (score, k);
+            }
+        }
+        if best_here.0.is_finite() {
+            samples.push((best_here.0, normal, lo, hi, best_here.1));
+        }
+    }
+    samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for &(_, normal, lo, hi, k) in samples.iter().take(3) {
+        // Sección áurea entre las muestras vecinas.
+        let mut score = |t: f64| Plane::try_on(shape, normal, lo + (hi - lo) * t / 8.0, &mut best);
+        const R: f64 = 0.381_966_011_250_105;
+        let (mut a, mut b) = (k as f64 - 1.0, k as f64 + 1.0);
+        let (mut c, mut d) = (a + R * (b - a), b - R * (b - a));
+        let (mut fc, mut fd) = (score(c), score(d));
+        for _ in 0..5 {
+            if fc < fd {
+                (b, d, fd) = (d, c, fc);
+                c = a + R * (b - a);
+                fc = score(c);
+            } else {
+                (a, c, fc) = (c, d, fd);
+                d = b - R * (b - a);
+                fd = score(d);
+            }
+        }
+    }
+    best
+}
+
+/// Lo menos que suman las envolventes del sólido partido en 2^depth piezas
+/// como mucho, cortando cada vez por el mejor plano.
+fn refined(solid: &Manifold, depth: u32) -> f64 {
+    let shape = Shape::of(solid);
+    let hull = hull_volume(shape.points());
+    if depth == 0 {
+        return hull;
+    }
+    match best_plane(&shape) {
+        Some(p) if p.score < hull => match (depth > 1).then(|| cut(solid, p.normal, p.offset)).flatten() {
+            Some((a, b)) => (refined(&a, depth - 1) + refined(&b, depth - 1)).min(p.score),
+            None => p.score,
+        },
+        _ => hull,
+    }
+}
+
+/// El corte que conviene hacer en la pieza (que puede acabar en `room`
+/// envolventes), si alguno quita bastante aire. Si ninguno lo quita de una
+/// vez (un anillo partido por la mitad deja dos C con la misma envolvente),
+/// mira más cortes adelante: el mejor plano y los que pasan por el centro,
+/// con cada mitad partida a su vez hasta en 4 piezas si caben.
+fn split_part(part: &Part, room: usize) -> Option<(Manifold, Manifold)> {
+    let solid = part.solid.as_ref()?;
+    let shape = Shape::of(solid);
+    let goal = part.hull - 0.25 * part.air();
+    let best = best_plane(&shape)?;
+    if best.score < goal {
+        return cut(solid, best.normal, best.offset);
+    }
+    let depth = match room {
+        8.. => 2,
+        4..=7 => 1,
+        _ => return None,
+    };
+    let center = part.points.iter().sum::<DVec3>() / part.points.len() as f64;
+    let mut planes = vec![(best.normal, best.offset)];
+    let mut dirs: Vec<DVec3> = vec![DVec3::X, DVec3::Y, DVec3::Z];
+    for axis in principal_axes(&part.points) {
+        if dirs.iter().all(|d| d.dot(axis).abs() < 0.99) {
+            dirs.push(axis);
+        }
+    }
+    planes.extend(dirs.into_iter().map(|n| (n, center.dot(n))));
+    let (total, a, b) = planes
+        .into_iter()
+        .filter_map(|(n, o)| cut(solid, n, o))
+        .map(|(a, b)| (refined(&a, depth) + refined(&b, depth), a, b))
+        .min_by(|x, y| x.0.total_cmp(&y.0))?;
+    (total < goal).then_some((a, b))
 }
 
 #[cfg(test)]
@@ -484,6 +682,45 @@ mod tests {
         assert_eq!(parts.parts.len(), 3);
         assert!((0.99..1.02).contains(&c), "{c}");
         assert!(parts.parts.iter().all(|p| convex(p) && crate::analyze(p).issues().is_empty()));
+    }
+
+    fn convex_parts(m: &Mesh, max_hulls: u32) -> Arc<CollisionShapes> {
+        let s = collision_shapes(m, &Collision { shape: CollisionShape::Convex, max_hulls, ..Collision::default() });
+        assert!(s.parts.iter().all(|p| convex(p) && crate::analyze(p).issues().is_empty()));
+        s
+    }
+
+    #[test]
+    fn convex_decomposition_cuts_through_concave_edges() {
+        // Una cruz girada: los planos de las esquinas interiores la parten en
+        // una barra y dos medias barras.
+        let cross = mesh(
+            r#"[{"op": "prism", "points": [[-0.2,1],[0.2,1],[0.2,0.2],[1,0.2],[1,-0.2],[0.2,-0.2],
+                [0.2,-1],[-0.2,-1],[-0.2,-0.2],[-1,-0.2],[-1,0.2],[-0.2,0.2]], "height": 0.4,
+                "rotation": [10, 25, 40]}]"#,
+        );
+        let s = convex_parts(&cross, 8);
+        let c = s.coverage.unwrap();
+        assert_eq!(s.parts.len(), 3);
+        assert!(c < 1.01, "{c}");
+    }
+
+    #[test]
+    fn convex_decomposition_looks_ahead_in_rings() {
+        // Ningún corte solo quita aire a un anillo (las dos mitades en C
+        // envuelven lo mismo): hay que mirar un corte más allá.
+        let torus = mesh(r#"[{"op": "torus", "radius": 1, "tube": 0.25}]"#);
+        assert!(collision_shapes(&torus, &Collision::default()).coverage.unwrap() > 1.8);
+        let s = convex_parts(&torus, 8);
+        let c = s.coverage.unwrap();
+        assert!((6..=8).contains(&s.parts.len()) && c < 1.12, "{} {c}", s.parts.len());
+        // Una taza de pared fina necesita más piezas y mira dos cortes adelante.
+        let cup = mesh(
+            r#"[{"op": "lathe", "points": [[0,0],[0.5,0],[0.5,1],[0.45,1],[0.45,0.1],[0,0.1]], "segments": 24}]"#,
+        );
+        assert!(collision_shapes(&cup, &Collision::default()).coverage.unwrap() > 3.5);
+        let c = convex_parts(&cup, 16).coverage.unwrap();
+        assert!(c < 1.4, "{c}");
     }
 
     #[test]

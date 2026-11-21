@@ -21,6 +21,7 @@ pub mod curves;
 pub mod engine;
 pub mod environment;
 pub mod eval;
+pub mod hull;
 pub mod ik;
 pub mod import;
 pub mod lod;

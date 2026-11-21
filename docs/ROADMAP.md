@@ -1,13 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-20.** Última tarea: `boolean` con `max_aspect` (9.4). Las caras que
-quedan con agujeros se refinan con Ruppert y los puntos de Üngör
-(`geom/src/refine.rs`) antes de juntarlas en polígonos convexos. Los vértices
-que parten el borde entran, alineados, en las caras vecinas.
+**2026-11-21.** Última tarea: descomposición `convex` tipo CoACD (9.4). Los
+cortes candidatos incluyen los planos de las aristas cóncavas, las posiciones
+se afinan por sección áurea y se puntúan sin cortar (quickhull propio,
+`geom/src/hull.rs`); en anillos mira hasta tres cortes adelante (toro: del 189 %
+al 108 % del volumen; taza: del 369 % al 125 %).
 
-**Siguiente:** resto de la fase 9.4 (`convex` tipo CoACD, pesos `heat` entre
-piezas) o formas clave en el `import` de escenas `.json`.
+**Siguiente:** resto de la fase 9.4 (pesos `heat` entre piezas) o formas clave
+en el `import` de escenas `.json`.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -36,7 +37,7 @@ diario completo que había aquí).
   con `cage`/`match` y caché en disco.
 - **Fase 9.4 (parte):** `unwrap` en rejilla, `simplify` con posición óptima y
   cuádricas de atributos, `bevel` exacto, `apply_scale`, `boolean` con
-  `max_aspect`.
+  `max_aspect`, `convex` con planos de aristas cóncavas y cortes por adelantado.
 
 ## Pendiente
 
@@ -45,8 +46,6 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.4 Calidad de los algoritmos**
-- [ ] Descomposición `convex`: planos de las aristas cóncavas como candidatos
-  (CoACD) y búsqueda ternaria de la posición
 - [ ] Pesos `heat`: aristas virtuales entre piezas sueltas cercanas; después, modo
   `voxel` (geodesic voxel binding) para piezas que se atraviesan y vértices tapados
 - [ ] Formas clave en el `import` de escenas `.json` (biblioteca)
@@ -116,9 +115,11 @@ diario completo que había aquí).
   a mano (se hace con ops, escalando o con una instancia). El primer horneado
   de cada versión tarda (≈0.5 s por objeto a 1024 px); la caché en disco
   guarda solo los 8 más recientes.
-- La descomposición `convex` prueba 7 posiciones por dirección de corte (ejes
-  del objeto, ejes principales y caras grandes de la pieza): formas curvas
-  muy cóncavas pueden necesitar más `max_hulls` que una descomposición óptima.
+- La descomposición `convex` es voraz: corta solo por planos (los de las
+  aristas cóncavas y los perpendiculares a los ejes del objeto, a los
+  principales y a las caras grandes) y mira como mucho tres cortes adelante,
+  así que formas curvas muy cóncavas pueden necesitar más `max_hulls` que una
+  descomposición óptima (taza de pared fina con 16: 125 % del volumen).
 - `simplify`: en una costura o un borde, el vértice solo va a lo largo de la
   arista; donde se juntan tres o más islas UV no se mueve, así que una malla
   con muchas islas pequeñas no baja tanto (esfera desplegada de 3968
