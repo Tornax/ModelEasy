@@ -4,15 +4,21 @@ Modelador 3D poligonal en Rust, controlado por IA a través de MCP. Visión gene
 en `README.md`.
 
 ## Al empezar una sesión
-1. Lee `docs/ROADMAP.md`: la sección **Estado actual** dice dónde vamos y cuál es
-   el siguiente paso; las casillas marcan lo hecho.
-2. Revisa `git log --oneline | head` si hay commits.
+1. Lee `docs/ROADMAP.md`: **Estado actual** dice cuál es el siguiente paso y
+   **Pendiente** lo que queda.
+2. Revisa `git status` (trabajo a medias de una sesión cortada) y
+   `git log --oneline | head`.
 
 ## Al terminar una tarea
-- Marca sus casillas en `docs/ROADMAP.md` y actualiza **Estado actual**
-  (fecha, qué se hizo y cuál es el siguiente paso).
-- Si cambia una limitación, actualiza «Limitaciones conocidas».
-- Pasa `cargo test --workspace` y `cargo clippy --workspace --all-targets` sin avisos.
+- Pasa `cargo test --workspace` (~10 min, en segundo plano) y
+  `cargo clippy --workspace --all-targets` sin avisos.
+- En `docs/ROADMAP.md`: **sustituye** «Estado actual» (fecha, la tarea en 2–4
+  líneas y el siguiente paso; no añadas entradas), quita la casilla de
+  «Pendiente» y súmala a «Hecho» en pocas palabras. Si se descartó un enfoque
+  tras probarlo, una línea en «Decisiones que no conviene repetir». Si cambia
+  una limitación, actualiza «Limitaciones conocidas».
+- Haz un commit con el resumen de la tarea (el detalle va en el mensaje, no en
+  el ROADMAP).
 
 ## Comandos
 ```sh
