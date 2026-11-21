@@ -1,0 +1,15 @@
+[package]
+name = "modeleasy-render"
+version.workspace = true
+edition.workspace = true
+description = "Vistas previas de ModelEasy por software: varias vistas con alambre, rejilla y etiquetas"
+
+[dependencies]
+ab_glyph.workspace = true
+epaint_default_fonts.workspace = true
+gif.workspace = true
+color_quant.workspace = true
+glam.workspace = true
+modeleasy-core.workspace = true
+modeleasy-geom.workspace = true
+png.workspace = true

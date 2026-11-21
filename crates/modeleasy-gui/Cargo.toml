@@ -1,0 +1,20 @@
+[package]
+name = "modeleasy-gui"
+version.workspace = true
+edition.workspace = true
+description = "Interfaz gráfica de ModelEasy: visor 3D con recarga en vivo de la escena"
+
+[[bin]]
+name = "modeleasy-gui"
+path = "src/main.rs"
+
+[dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "wayland", "x11", "default_fonts", "clipboard"] }
+glam.workspace = true
+modeleasy-core.workspace = true
+modeleasy-geom.workspace = true
+modeleasy-render.workspace = true
+schemars.workspace = true
+serde_json.workspace = true
+png.workspace = true

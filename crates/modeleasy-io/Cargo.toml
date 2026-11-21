@@ -1,0 +1,15 @@
+[package]
+name = "modeleasy-io"
+version.workspace = true
+edition.workspace = true
+description = "Exportación de escenas de ModelEasy a glTF binario (.glb), OBJ y STL"
+
+[dependencies]
+glam.workspace = true
+png.workspace = true
+modeleasy-core.workspace = true
+modeleasy-geom.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+gltf = "1"

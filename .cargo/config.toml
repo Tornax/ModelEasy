@@ -1,0 +1,4 @@
+# Fuera de la carpeta del proyecto: la ruta tiene espacios y algunas
+# dependencias nativas (C/C++) que vendrán no los admiten al compilar.
+[build]
+target-dir = "/home/tornax/.cache/modeleasy-target"

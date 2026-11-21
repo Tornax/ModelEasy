@@ -1,0 +1,105 @@
+{
+  "format": 1,
+  "name": "personaje",
+  "materials": [
+    {"name": "piel", "color": "#e0ac85", "roughness": 0.7},
+    {"name": "camisa", "color": "#3f7cc4", "roughness": 0.8},
+    {"name": "pantalon", "color": "#3b3f4a", "roughness": 0.9},
+    {"name": "zapato", "color": "#5a3a22", "roughness": 0.5},
+    {"name": "sombrero", "color": "#c23b2f", "roughness": 0.6}
+  ],
+  "objects": [
+    {
+      "name": "personaje",
+      "material": "piel",
+      "smooth_angle": 60,
+      "ops": [
+        {"op": "cube", "size": [0.36, 0.52, 0.2], "center": [0, 1.17, 0], "segments": [2, 4, 2], "tag": "camisa"},
+        {"op": "cube", "size": [0.32, 0.2, 0.19], "center": [0, 0.86, 0], "segments": [2, 1, 1], "tag": "pantalon"},
+        {"op": "cylinder", "radius": 0.05, "height": 0.14, "segments": 8, "center": [0, 1.47, 0]},
+        {"op": "sphere", "radius": 0.12, "segments": 12, "rings": 8, "center": [0, 1.62, 0]},
+        {"op": "sweep", "path": [[0.24, 1.4, 0], [0.24, 1.08, 0], [0.24, 0.8, 0]], "radius": 0.05, "sides": 8, "smooth": true, "segments": 4, "tag": "brazo"},
+        {"op": "sphere", "radius": 0.05, "segments": 8, "rings": 6, "center": [0.24, 0.75, 0], "tag": "lado"},
+        {"op": "sweep", "path": [[0.09, 0.9, 0], [0.09, 0.48, 0], [0.09, 0.1, 0]], "radius": 0.07, "sides": 8, "smooth": true, "segments": 4, "tag": "pierna"},
+        {"op": "cube", "size": [0.1, 0.08, 0.24], "center": [0.09, 0.04, 0.04], "tag": "zapato"},
+        {"op": "tag", "name": "lado", "select": {"tags": ["brazo", "pierna", "zapato"]}},
+        {"op": "tag", "name": "camisa", "select": {"tags": ["brazo"], "min": [null, 1.2, null]}},
+        {"op": "tag", "name": "pantalon", "select": "pierna"},
+        {"op": "mirror", "axis": "x", "select": "lado"},
+        {"op": "material", "name": "camisa", "select": "camisa"},
+        {"op": "material", "name": "pantalon", "select": "pantalon"},
+        {"op": "material", "name": "zapato", "select": "zapato"}
+      ],
+      "skeleton": {
+        "bones": [
+          {"name": "cadera", "head": [0, 0.86, 0], "tail": [0, 1.0, 0]},
+          {"name": "columna", "parent": "cadera", "head": [0, 1.0, 0], "tail": [0, 1.4, 0]},
+          {"name": "cuello", "parent": "columna", "head": [0, 1.4, 0], "tail": [0, 1.52, 0]},
+          {"name": "cabeza", "parent": "cuello", "head": [0, 1.52, 0], "tail": [0, 1.74, 0]},
+          {"name": "brazo.L", "parent": "columna", "head": [0.24, 1.4, 0], "tail": [0.24, 1.08, 0]},
+          {"name": "antebrazo.L", "parent": "brazo.L", "head": [0.24, 1.08, 0], "tail": [0.24, 0.72, 0]},
+          {"name": "brazo.R", "parent": "columna", "head": [-0.24, 1.4, 0], "tail": [-0.24, 1.08, 0]},
+          {"name": "antebrazo.R", "parent": "brazo.R", "head": [-0.24, 1.08, 0], "tail": [-0.24, 0.72, 0]},
+          {"name": "muslo.L", "parent": "cadera", "head": [0.09, 0.88, 0], "tail": [0.09, 0.48, 0]},
+          {"name": "pierna.L", "parent": "muslo.L", "head": [0.09, 0.48, 0], "tail": [0.09, 0.08, 0]},
+          {"name": "pie.L", "parent": "pierna.L", "head": [0.09, 0.08, 0], "tail": [0.09, 0.04, 0.15]},
+          {"name": "muslo.R", "parent": "cadera", "head": [-0.09, 0.88, 0], "tail": [-0.09, 0.48, 0]},
+          {"name": "pierna.R", "parent": "muslo.R", "head": [-0.09, 0.48, 0], "tail": [-0.09, 0.08, 0]},
+          {"name": "pie.R", "parent": "pierna.R", "head": [-0.09, 0.08, 0], "tail": [-0.09, 0.04, 0.15]}
+        ]
+      }
+    },
+    {
+      "name": "sombrero",
+      "parent": "personaje",
+      "bone": "cabeza",
+      "position": [0, 1.71, 0],
+      "rotation": [-8, 0, 0],
+      "material": "sombrero",
+      "ops": [
+        {"op": "cylinder", "radius": 0.17, "height": 0.02, "segments": 16},
+        {"op": "cylinder", "radius": 0.1, "radius_top": 0.09, "height": 0.1, "segments": 16, "center": [0, 0.06, 0]}
+      ]
+    }
+  ],
+  "animations": [
+    {
+      "name": "andar",
+      "loop": true,
+      "tracks": [
+        {"object": "personaje", "bone": "cadera", "interpolation": "smooth",
+         "position": [[0, [0, 0, 0]], [0.25, [0, 0.025, 0]], [0.5, [0, 0, 0]], [0.75, [0, 0.025, 0]], [1, [0, 0, 0]]],
+         "rotation": [[0, [0, 6, 0]], [0.5, [0, -6, 0]], [1, [0, 6, 0]]]},
+        {"object": "personaje", "bone": "muslo.L", "interpolation": "smooth",
+         "rotation": [[0, [-28, 0, 0]], [0.5, [24, 0, 0]], [1, [-28, 0, 0]]]},
+        {"object": "personaje", "bone": "pierna.L", "interpolation": "smooth",
+         "rotation": [[0, [6, 0, 0]], [0.25, [14, 0, 0]], [0.5, [8, 0, 0]], [0.75, [55, 0, 0]], [1, [6, 0, 0]]]},
+        {"object": "personaje", "bone": "pie.L", "interpolation": "smooth",
+         "rotation": [[0, [-10, 0, 0]], [0.5, [10, 0, 0]], [0.75, [-5, 0, 0]], [1, [-10, 0, 0]]]},
+        {"object": "personaje", "bone": "muslo.R", "interpolation": "smooth",
+         "rotation": [[0, [24, 0, 0]], [0.5, [-28, 0, 0]], [1, [24, 0, 0]]]},
+        {"object": "personaje", "bone": "pierna.R", "interpolation": "smooth",
+         "rotation": [[0, [8, 0, 0]], [0.25, [55, 0, 0]], [0.5, [6, 0, 0]], [0.75, [14, 0, 0]], [1, [8, 0, 0]]]},
+        {"object": "personaje", "bone": "pie.R", "interpolation": "smooth",
+         "rotation": [[0, [10, 0, 0]], [0.25, [-5, 0, 0]], [0.5, [-10, 0, 0]], [1, [10, 0, 0]]]},
+        {"object": "personaje", "bone": "brazo.L", "interpolation": "smooth",
+         "rotation": [[0, [22, 0, 4]], [0.5, [-22, 0, 4]], [1, [22, 0, 4]]]},
+        {"object": "personaje", "bone": "antebrazo.L", "rotation": [[0, [-20, 0, 0]]]},
+        {"object": "personaje", "bone": "brazo.R", "interpolation": "smooth",
+         "rotation": [[0, [-22, 0, -4]], [0.5, [22, 0, -4]], [1, [-22, 0, -4]]]},
+        {"object": "personaje", "bone": "antebrazo.R", "rotation": [[0, [-20, 0, 0]]]}
+      ]
+    },
+    {
+      "name": "saludar",
+      "tracks": [
+        {"object": "personaje", "bone": "brazo.R", "interpolation": "smooth",
+         "rotation": [[0, [0, 0, 0]], [0.4, [0, 0, -160]], [1.6, [0, 0, -160]], [2, [0, 0, 0]]]},
+        {"object": "personaje", "bone": "antebrazo.R", "interpolation": "smooth",
+         "rotation": [[0, [0, 0, 0]], [0.4, [0, 0, 20]], [0.7, [0, 0, -20]], [1.0, [0, 0, 20]], [1.3, [0, 0, -20]], [1.6, [0, 0, 20]], [2, [0, 0, 0]]]},
+        {"object": "personaje", "bone": "cabeza", "interpolation": "smooth",
+         "rotation": [[0, [0, 0, 0]], [0.4, [0, -15, 8]], [1.6, [0, -15, 8]], [2, [0, 0, 0]]]}
+      ]
+    }
+  ]
+}

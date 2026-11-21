@@ -1,0 +1,11 @@
+[package]
+name = "modeleasy-core"
+version.workspace = true
+edition.workspace = true
+description = "Formato de las escenas de ModelEasy: objetos, operaciones, selecciones y materiales"
+
+[dependencies]
+glam.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true

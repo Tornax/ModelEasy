@@ -1,0 +1,15 @@
+[package]
+name = "modeleasy-cli"
+version.workspace = true
+edition.workspace = true
+description = "Binario modeleasy: crear, revisar, renderizar y exportar escenas"
+
+[[bin]]
+name = "modeleasy"
+path = "src/main.rs"
+
+[dependencies]
+modeleasy-core.workspace = true
+modeleasy-geom.workspace = true
+modeleasy-io.workspace = true
+modeleasy-render.workspace = true

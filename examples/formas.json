@@ -1,0 +1,35 @@
+{
+  "name": "formas",
+  "materials": [
+    {"name": "piel", "color": "#7cc46a", "roughness": 0.6},
+    {"name": "ojo", "color": "#1d1d24", "roughness": 0.2},
+    {"name": "boca", "color": "#6b1f2a", "roughness": 0.8}
+  ],
+  "objects": [
+    {"name": "cabeza", "material": "piel", "smooth_angle": 70, "ops": [
+      {"op": "sphere", "radius": 0.5, "segments": 32, "rings": 16, "center": [0, 0.5, 0]},
+      {"op": "material", "name": "boca", "select": {"min": [-0.16, 0.24, 0.3], "max": [0.16, 0.33, null]}},
+      {"op": "sphere", "radius": 0.07, "segments": 12, "rings": 6, "center": [0.17, 0.66, 0.43], "tag": "ojo"},
+      {"op": "mirror", "axis": "x", "select": "ojo"},
+      {"op": "material", "name": "ojo", "select": "ojo"},
+      {"op": "scale", "factor": [1, 1, 1], "pivot": [0, 0, 0]}
+    ],
+     "shape_keys": [
+      {"name": "boca_abierta", "ops": [
+        {"op": "translate", "offset": [0, -0.12, 0.03], "select": {"material": "boca", "max": [null, 0.29, null]}, "falloff": 0.16}]},
+      {"name": "mofletes", "ops": [
+        {"op": "scale", "factor": [1.16, 1, 1.12], "pivot": [0, 0.4, 0], "select": {"not_tags": ["ojo"], "min": [null, 0.34, 0], "max": [null, 0.46, null]}, "falloff": 0.28}]},
+      {"name": "estirar", "params": [{"op": 5, "set": {"factor": [0.88, 1.25, 0.88]}}]}
+    ]}
+  ],
+  "animations": [
+    {"name": "hablar", "loop": true, "tracks": [
+      {"object": "cabeza", "interpolation": "smooth", "shapes": {
+        "boca_abierta": [[0, 0], [0.25, 1], [0.5, 0.2], [0.75, 0.9], [1, 0]],
+        "estirar": [[0, 0], [0.25, 0.4], [0.5, 0], [0.75, 0.3], [1, 0]]}}
+    ]},
+    {"name": "inflar", "tracks": [
+      {"object": "cabeza", "interpolation": "smooth", "shapes": {"mofletes": [[0, 0], [0.6, 1], [1.2, 1]]}}
+    ]}
+  ]
+}

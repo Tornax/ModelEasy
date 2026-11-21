@@ -1,0 +1,356 @@
+//! Cinemática inversa: gira los huesos de cada cadena (`Skeleton::ik`) para
+//! que su punta llegue al objetivo.
+//!
+//! Se resuelve sobre la pose de las claves, cadena a cadena y en el espacio
+//! de la malla:
+//! 1. Las articulaciones de la cadena forman un plano (raíz, punta y la
+//!    articulación más separada de la recta entre ellas). Un giro de toda la
+//!    cadena sobre su raíz lleva la recta raíz → punta hacia el objetivo y el
+//!    lado al que se dobla hacia el `pole` (o hacia donde ya se doblaba).
+//! 2. Dentro de ese plano se colocan las articulaciones: con dos huesos, por
+//!    el teorema del coseno; con más, con FABRIK.
+//! 3. Cada hueso gira desde su cabeza por el arco más corto hasta su nueva
+//!    dirección; como todo está en el plano, el giro es sobre su normal y la
+//!    torsión de los huesos solo cambia con el giro del paso 1.
+//!
+//! El giro se guarda en la pose del hueso (`BonePose::rotation`), así que los
+//! hijos de la cadena (el pie) la siguen y el `.glb` lo exporta como claves.
+
+use glam::{DMat3, DMat4, DQuat, DVec3};
+use modeleasy_core::Skeleton;
+
+use crate::anim::{pose_globals, BonePose};
+
+/// Vueltas de FABRIK como mucho.
+const FABRIK_ITERATIONS: usize = 64;
+
+/// Resuelve las cadenas IK del esqueleto sobre `poses` (las de las claves).
+pub fn solve(sk: &Skeleton, poses: &mut [BonePose]) {
+    if sk.ik.is_empty() || poses.len() != sk.bones.len() {
+        return;
+    }
+    let parents = sk.parents();
+    for ik in &sk.ik {
+        let chain = sk.ik_chain(ik);
+        let (Some(target), Some(&end)) = (sk.bone_index(&ik.target), chain.last()) else {
+            continue;
+        };
+        if chain.len() != ik.chain {
+            continue;
+        }
+        let globals = pose_globals(sk, poses);
+        let head = |g: &[DMat4], i: usize| g[i].transform_point3(DVec3::ZERO);
+        let tail_offset = DVec3::from(sk.bones[end].tail) - DVec3::from(sk.bones[end].head);
+        let joints = |g: &[DMat4]| -> Vec<DVec3> {
+            let mut p: Vec<DVec3> = chain.iter().map(|&i| head(g, i)).collect();
+            p.push(g[end].transform_point3(tail_offset));
+            p
+        };
+        let start = joints(&globals);
+        let goal = head(&globals, target);
+        let pole = ik.pole.as_deref().and_then(|p| sk.bone_index(p)).map(|p| head(&globals, p));
+        let Some((turn, solved)) = place(&start, goal, pole) else {
+            continue;
+        };
+        // Cada hueso, de la raíz a la punta, hacia su nueva dirección.
+        let normal = (solved[1] - solved[0]).cross(solved[solved.len() - 1] - solved[0]);
+        for (k, &bone) in chain.iter().enumerate() {
+            let g = pose_globals(sk, poses);
+            let now = joints(&g);
+            let mut from = now[k + 1] - now[k];
+            let mut delta = DQuat::IDENTITY;
+            if k == 0 {
+                delta = turn;
+                from = turn * from;
+            }
+            delta = arc(from, solved[k + 1] - solved[k], normal) * delta;
+            if delta.xyz().length() < 1e-14 {
+                continue;
+            }
+            // En los ejes del padre: R' = Qp⁻¹ · Δ · Qp · R.
+            let parent = parents[bone].map_or(DQuat::IDENTITY, |p| g[p].to_scale_rotation_translation().1);
+            poses[bone].rotation = (parent.inverse() * delta * parent * poses[bone].rotation).normalize();
+        }
+    }
+}
+
+/// Giro más corto de `from` a `to`; media vuelta sobre `normal` si son opuestos.
+fn arc(from: DVec3, to: DVec3, normal: DVec3) -> DQuat {
+    let (a, b) = (from.normalize_or_zero(), to.normalize_or_zero());
+    if a == DVec3::ZERO || b == DVec3::ZERO {
+        return DQuat::IDENTITY;
+    }
+    if a.dot(b) < -1.0 + 1e-12 {
+        let axis = normal.try_normalize().unwrap_or_else(|| a.any_orthonormal_vector());
+        return DQuat::from_axis_angle(axis, std::f64::consts::PI);
+    }
+    DQuat::from_rotation_arc(a, b)
+}
+
+/// Parte de `v` perpendicular a la dirección unitaria `u`, normalizada (None
+/// si es casi paralela).
+fn across(v: DVec3, u: DVec3, scale: f64) -> Option<DVec3> {
+    let p = v - u * v.dot(u);
+    (p.length() > 1e-9 * scale.max(1e-9)).then(|| p.normalize())
+}
+
+/// Hacia dónde se dobla la cadena `p` (perpendicular a `u`): la articulación
+/// más separada de la recta raíz → `u`; recta, hacia delante (+Z) o arriba.
+fn bend_side(p: &[DVec3], u: DVec3, scale: f64) -> DVec3 {
+    let root = p[0];
+    let far = p[1..p.len() - 1]
+        .iter()
+        .map(|&q| q - root)
+        .map(|d| d - u * d.dot(u))
+        .max_by(|a, b| a.length().total_cmp(&b.length()));
+    far.and_then(|d| across(d, u, scale))
+        .or_else(|| across(DVec3::Z, u, 1.0))
+        .unwrap_or_else(|| across(DVec3::Y, u, 1.0).unwrap_or(DVec3::X))
+}
+
+/// Nuevas posiciones de las articulaciones `p` (cabezas y la punta final)
+/// para que la punta llegue a `goal`, y el giro de toda la cadena sobre su
+/// raíz que las lleva al plano en que se resuelve. None si no hay nada que
+/// hacer (objetivo en la raíz, cadena sin longitud).
+pub fn place(p: &[DVec3], goal: DVec3, pole: Option<DVec3>) -> Option<(DQuat, Vec<DVec3>)> {
+    let n = p.len() - 1;
+    let lengths: Vec<f64> = p.windows(2).map(|w| (w[1] - w[0]).length()).collect();
+    let total: f64 = lengths.iter().sum();
+    let root = p[0];
+    let reach = goal - root;
+    if total < 1e-12 || reach.length() < 1e-9 * total {
+        return None;
+    }
+    let u = reach.normalize();
+    // 1. El plano de la cadena hacia el objetivo y el pole.
+    let u_old = (p[n] - root).try_normalize().unwrap_or_else(|| (p[1] - root).normalize());
+    let v_old = bend_side(p, u_old, total);
+    let v = if n == 1 {
+        across(v_old, u, 1.0)
+    } else {
+        pole.and_then(|q| across(q - root, u, total)).or_else(|| across(v_old, u, 1.0))
+    }
+    .unwrap_or_else(|| bend_side(&[root, root + u], u, total));
+    let basis = |u: DVec3, v: DVec3| DMat3::from_cols(u, v, u.cross(v));
+    let turn = DQuat::from_mat3(&(basis(u, v) * basis(u_old, v_old).transpose())).normalize();
+    let mut q: Vec<DVec3> = p.iter().map(|&x| root + turn * (x - root)).collect();
+    // 2. Las articulaciones en el plano.
+    let d = reach.length();
+    if n == 1 {
+        q[1] = root + u * lengths[0];
+    } else if d >= total {
+        // No llega: recta hacia el objetivo.
+        for k in 0..n {
+            q[k + 1] = q[k] + u * lengths[k];
+        }
+    } else if n == 2 {
+        let (a, b) = (lengths[0], lengths[1]);
+        let d = d.max((a - b).abs()).max(1e-12);
+        let cos = ((a * a + d * d - b * b) / (2.0 * a * d)).clamp(-1.0, 1.0);
+        let sin = (1.0 - cos * cos).sqrt();
+        q[1] = root + (u * cos + v * sin) * a;
+        q[2] = root + u * d;
+    } else {
+        // Recta, FABRIK no sabría hacia dónde doblarla: un arco hacia `v`.
+        let straight = q[1..n].iter().all(|&x| (x - root).cross(u).length() < 1e-6 * total);
+        if straight {
+            let mut along = 0.0;
+            for k in 1..n {
+                along += lengths[k - 1];
+                let s = along / total;
+                q[k] = root + u * (along * d / total) + v * (total * 0.25 * (std::f64::consts::PI * s).sin());
+            }
+        }
+        fabrik(&mut q, &lengths, goal, total);
+    }
+    Some((turn, q))
+}
+
+/// FABRIK: alterna fijar la punta en el objetivo y la raíz en su sitio.
+fn fabrik(q: &mut [DVec3], lengths: &[f64], goal: DVec3, total: f64) {
+    let n = lengths.len();
+    let root = q[0];
+    let tol = 1e-7 * total;
+    for _ in 0..FABRIK_ITERATIONS {
+        if (q[n] - goal).length() < tol {
+            break;
+        }
+        q[n] = goal;
+        for k in (0..n).rev() {
+            let dir = (q[k] - q[k + 1]).try_normalize().unwrap_or(DVec3::Y);
+            q[k] = q[k + 1] + dir * lengths[k];
+        }
+        q[0] = root;
+        for k in 0..n {
+            let dir = (q[k + 1] - q[k]).try_normalize().unwrap_or(DVec3::Y);
+            q[k + 1] = q[k] + dir * lengths[k];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::anim::{bone_globals, bone_poses};
+    use modeleasy_core::Animation;
+
+    /// Pierna: muslo y espinilla algo doblados hacia delante, pie, un control
+    /// colgado de la cadera y un pole delante de la rodilla.
+    fn leg(ik: &str) -> Skeleton {
+        serde_json::from_str(&format!(
+            r#"{{"bones": [
+                {{"name": "cadera", "head": [0, 1, 0], "tail": [0, 1.2, 0]}},
+                {{"name": "muslo", "parent": "cadera", "head": [0, 1, 0], "tail": [0, 0.5, 0.05]}},
+                {{"name": "espinilla", "parent": "muslo", "head": [0, 0.5, 0.05], "tail": [0, 0, 0]}},
+                {{"name": "pie", "parent": "espinilla", "head": [0, 0, 0], "tail": [0, 0, 0.2]}},
+                {{"name": "control", "parent": "cadera", "head": [0, 0, 0], "tail": [0, 0, 0.2], "deform": false}},
+                {{"name": "rodilla", "parent": "cadera", "head": [0, 0.5, 1], "tail": [0, 0.5, 1.1], "deform": false}}],
+                "ik": [{ik}]}}"#
+        ))
+        .unwrap()
+    }
+
+    fn anim(tracks: &str) -> Animation {
+        serde_json::from_str(&format!(r#"{{"name": "a", "tracks": [{tracks}]}}"#)).unwrap()
+    }
+
+    fn point(g: &[DMat4], sk: &Skeleton, bone: &str, tail: bool) -> DVec3 {
+        let i = sk.bone_index(bone).unwrap();
+        let b = &sk.bones[i];
+        let local = if tail { DVec3::from(b.tail) - DVec3::from(b.head) } else { DVec3::ZERO };
+        g[i].transform_point3(local)
+    }
+
+    fn length(g: &[DMat4], sk: &Skeleton, bone: &str) -> f64 {
+        (point(g, sk, bone, true) - point(g, sk, bone, false)).length()
+    }
+
+    #[test]
+    fn rest_pose_is_already_solved() {
+        let sk = leg(r#"{"bone": "espinilla", "target": "control", "pole": "rodilla"}"#);
+        assert!(sk.validate().is_ok(), "{:?}", sk.validate());
+        let poses = bone_poses(&sk, None, "o", 0.0);
+        for p in &poses {
+            assert!(p.rotation.angle_between(DQuat::IDENTITY) < 1e-9, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn two_bones_reach_the_target_and_bend_toward_the_pole() {
+        let sk = leg(r#"{"bone": "espinilla", "target": "control", "pole": "rodilla"}"#);
+        // El control sube 30 cm y se adelanta 20 y el pole va hacia un lado:
+        // la punta sigue al control y la rodilla, al pole.
+        let a = anim(
+            r#"{"object": "o", "bone": "control", "position": [[0, [0, 0, 0]], [1, [0, 0.3, 0.2]]]},
+               {"object": "o", "bone": "rodilla", "position": [[0, [0, 0, 0]], [1, [0.8, 0, 0]]]}"#,
+        );
+        for t in [0.25, 0.5, 1.0] {
+            let g = bone_globals(&sk, Some(&a), "o", t);
+            let goal = point(&g, &sk, "control", false);
+            let tip = point(&g, &sk, "espinilla", true);
+            assert!((tip - goal).length() < 1e-9, "t={t}: {tip} {goal}");
+            // Los huesos no cambian de largo y la espinilla sigue pegada al muslo.
+            assert!((length(&g, &sk, "muslo") - (0.25f64 + 0.0025).sqrt()).abs() < 1e-9);
+            assert!((point(&g, &sk, "muslo", true) - point(&g, &sk, "espinilla", false)).length() < 1e-9);
+            // La rodilla, en el plano de cadera, objetivo y pole, del lado del pole.
+            let (hip, knee) = (point(&g, &sk, "muslo", false), point(&g, &sk, "espinilla", false));
+            let pole = point(&g, &sk, "rodilla", false);
+            let n = (goal - hip).cross(pole - hip).normalize();
+            assert!((knee - hip).dot(n).abs() < 1e-9, "t={t}");
+            assert!((knee - hip).dot(pole - hip) > 0.0);
+            // El pie (hijo de la espinilla) va con su punta.
+            assert!((point(&g, &sk, "pie", false) - tip).length() < 1e-9);
+        }
+        // Lejos: la pierna se estira recta hacia el objetivo.
+        let a = anim(r#"{"object": "o", "bone": "control", "position": [[0, [0, -2, 0]]]}"#);
+        let g = bone_globals(&sk, Some(&a), "o", 0.0);
+        let dir = (point(&g, &sk, "espinilla", true) - point(&g, &sk, "muslo", false)).normalize();
+        assert!((dir + DVec3::Y).length() < 1e-9, "{dir}");
+    }
+
+    #[test]
+    fn without_pole_the_chain_keeps_bending_its_way() {
+        let sk = leg(r#"{"bone": "espinilla", "target": "control"}"#);
+        let a = anim(r#"{"object": "o", "bone": "control", "position": [[0, [0, 0.4, 0]]]}"#);
+        let g = bone_globals(&sk, Some(&a), "o", 0.0);
+        let knee = point(&g, &sk, "espinilla", false);
+        assert!(knee.z > 0.2 && knee.x.abs() < 1e-9, "{knee}");
+        assert!((point(&g, &sk, "espinilla", true) - DVec3::new(0.0, 0.4, 0.0)).length() < 1e-9);
+    }
+
+    #[test]
+    fn longer_chains_use_fabrik_and_single_bones_aim() {
+        // Una cola de cuatro huesos en línea que se curva hasta el objetivo.
+        let sk: Skeleton = serde_json::from_str(
+            r#"{"bones": [
+                {"name": "base", "head": [0, 0, 0], "tail": [0, 0, -0.1]},
+                {"name": "c1", "parent": "base", "head": [0, 0, 0], "tail": [0, 0, -0.5]},
+                {"name": "c2", "parent": "c1", "head": [0, 0, -0.5], "tail": [0, 0, -1]},
+                {"name": "c3", "parent": "c2", "head": [0, 0, -1], "tail": [0, 0, -1.5]},
+                {"name": "c4", "parent": "c3", "head": [0, 0, -1.5], "tail": [0, 0, -2]},
+                {"name": "punta", "parent": "base", "head": [0, 0, -2], "tail": [0, 0, -2.1], "deform": false},
+                {"name": "mira", "head": [0, 0, 1], "tail": [0, 0, 1.3]},
+                {"name": "foco", "head": [0, 1, 2], "tail": [0, 1, 2.1], "deform": false}],
+                "ik": [{"bone": "c4", "target": "punta", "chain": 4}, {"bone": "mira", "target": "foco", "chain": 1}]}"#,
+        )
+        .unwrap();
+        assert!(sk.validate().is_ok(), "{:?}", sk.validate());
+        let a = anim(r#"{"object": "o", "bone": "punta", "position": [[0, [1, 0.5, 0.8]]]}"#);
+        let g = bone_globals(&sk, Some(&a), "o", 0.0);
+        let goal = point(&g, &sk, "punta", false);
+        assert!((point(&g, &sk, "c4", true) - goal).length() < 1e-6);
+        for b in ["c1", "c2", "c3", "c4"] {
+            assert!((length(&g, &sk, b) - 0.5).abs() < 1e-9, "{b}");
+        }
+        assert!((point(&g, &sk, "c1", true) - point(&g, &sk, "c2", false)).length() < 1e-9);
+        // Un hueso solo apunta su punta hacia el objetivo.
+        let dir = (point(&g, &sk, "mira", true) - point(&g, &sk, "mira", false)).normalize();
+        assert!((dir - DVec3::new(0.0, 1.0, 1.0).normalize()).length() < 1e-9, "{dir}");
+    }
+
+    #[test]
+    fn renames_follow_the_chains_and_scenes_pose_with_them() {
+        let mut sk = leg(r#"{"bone": "espinilla", "target": "control", "pole": "rodilla"}"#);
+        sk.bones[0].deform = false;
+        let mut doc = modeleasy_core::Document::from_json(
+            r#"{"name": "x", "objects": [{"name": "o", "ops": [
+                {"op": "cube", "size": [0.1, 1, 0.1], "segments": [1, 6, 1], "center": [0, 0.5, 0.03]}]}],
+             "animations": [{"name": "a", "tracks": [{"object": "o", "bone": "control", "position": [[0, [0, 0.3, 0.1]]]}]}]}"#,
+        )
+        .unwrap();
+        doc.objects[0].skeleton = Some(sk);
+        assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+        for (old, new) in [("espinilla", "tibia"), ("control", "pie_ik"), ("rodilla", "polo")] {
+            doc.rename_bone("o", old, new).unwrap();
+        }
+        let ik = &doc.objects[0].skeleton.as_ref().unwrap().ik[0];
+        assert_eq!(
+            (ik.bone.as_str(), ik.target.as_str(), ik.pole.as_deref()),
+            ("tibia", "pie_ik", Some("polo"))
+        );
+        assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+        // El pie de la malla sube con el control (de 0 a ~0.3 m).
+        let scene = crate::eval::evaluate(&doc).unwrap();
+        let posed = crate::anim::pose_scene(&doc, &scene, doc.animation("a"), 0.0);
+        let low = posed.get("o").unwrap().mesh.positions.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+        assert!((low - 0.3).abs() < 0.05, "{low}");
+        let lines = crate::anim::bone_lines(&doc, &posed, doc.animation("a"), 0.0);
+        let tibia = lines.iter().find(|l| l.bone == "tibia").unwrap();
+        assert!((tibia.tail - DVec3::new(0.0, 0.3, 0.1)).length() < 1e-9, "{:?}", tibia.tail);
+    }
+
+    #[test]
+    fn bones_with_roll_and_scaled_parents_still_reach() {
+        let mut sk = leg(r#"{"bone": "espinilla", "target": "control", "pole": "rodilla"}"#);
+        sk.bones[1].roll = Some(40.0);
+        sk.bones[2].roll = Some(-15.0);
+        let a = anim(
+            r#"{"object": "o", "bone": "control", "position": [[0, [0.1, 0.3, 0.3]]]},
+               {"object": "o", "bone": "cadera", "rotation": [[0, [0, 30, 10]]], "scale": [[0, [1.2, 1.2, 1.2]]]},
+               {"object": "o", "bone": "muslo", "rotation": [[0, [20, 0, 0]]]}"#,
+        );
+        let g = bone_globals(&sk, Some(&a), "o", 0.0);
+        let tip = point(&g, &sk, "espinilla", true);
+        assert!((tip - point(&g, &sk, "control", false)).length() < 1e-9, "{tip}");
+    }
+}

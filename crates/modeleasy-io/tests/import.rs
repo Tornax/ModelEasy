@@ -1,0 +1,348 @@
+//! Ida y vuelta: lo que exporta ModelEasy se vuelve a importar con la op import
+//! con la misma forma, las mismas piezas y los mismos materiales.
+
+use std::path::{Path, PathBuf};
+
+use modeleasy_core::{Document, Object, Op};
+use modeleasy_geom::{analyze, evaluate, Mesh};
+
+fn examples() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples")
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("modeleasy-ida-vuelta-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Las mallas visibles de la escena juntas en el mundo.
+fn world_mesh(doc: &Document) -> Mesh {
+    let scene = evaluate(doc).unwrap();
+    let mut out = Mesh::new();
+    for o in scene.objects.iter().filter(|o| o.visible) {
+        let mut m = (*o.mesh).clone();
+        m.transform(o.world);
+        out.append(&m);
+    }
+    out
+}
+
+/// Una escena con un solo objeto que importa `file`, ya completada con adopt.
+fn importing(dir: &Path, file: &str) -> Document {
+    let mut doc = Document::new("importada");
+    doc.base_dir = Some(dir.to_path_buf());
+    let mut o = Object::new("modelo");
+    o.ops.push(serde_json::from_str(&format!(r#"{{"op":"import","path":"{file}"}}"#)).unwrap());
+    doc.objects.push(o);
+    modeleasy_geom::import::adopt(&mut doc, None);
+    doc
+}
+
+fn assert_same_shape(original: &Mesh, imported: &Mesh, what: &str) {
+    let (a, b) = (analyze(original), analyze(imported));
+    let rel = |x: f64, y: f64| (x - y).abs() / x.abs().max(1e-9);
+    assert!(rel(a.area, b.area) < 1e-4, "{what}: área {} → {}", a.area, b.area);
+    if let (Some(va), Some(vb)) = (a.volume, b.volume) {
+        assert!(rel(va, vb) < 1e-4, "{what}: volumen {va} → {vb}");
+    }
+    let ((lo_a, hi_a), (lo_b, hi_b)) = (a.bbox.unwrap(), b.bbox.unwrap());
+    assert!(lo_a.distance(lo_b) < 1e-4 && hi_a.distance(hi_b) < 1e-4, "{what}: caja");
+    assert_eq!(a.boundary_edges, b.boundary_edges, "{what}: bordes abiertos");
+    assert_eq!(b.inconsistent_edges, 0, "{what}: normales");
+    // Los triángulos coplanarios vuelven a ser polígonos: no más caras que
+    // triángulos tenía el original, y bastantes menos.
+    assert!(b.faces < a.triangles, "{what}: {} caras de {} triángulos", b.faces, a.triangles);
+}
+
+#[test]
+fn glb_obj_and_stl_come_back() {
+    let doc = Document::load(examples().join("silla.json")).unwrap();
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir("silla");
+    for file in ["silla.glb", "silla.obj", "silla.stl"] {
+        modeleasy_io::export(&doc, &scene, &dir.join(file)).unwrap();
+    }
+    let original = world_mesh(&doc);
+    for file in ["silla.glb", "silla.obj", "silla.stl"] {
+        let back = importing(&dir, file);
+        let mesh = world_mesh(&back);
+        assert_same_shape(&original, &mesh, file);
+        if file == "silla.stl" {
+            continue;
+        }
+        // Una pieza por objeto, con su nombre.
+        for name in ["silla", "cojin", "jarron"] {
+            assert!(mesh.find_tag(name).is_some(), "{file}: falta la pieza {name}: {:?}", mesh.tag_names);
+        }
+        // Los materiales vuelven con el mismo color.
+        for m in &doc.materials {
+            let got = back.material(&m.name).unwrap_or_else(|| panic!("{file}: falta el material {}", m.name));
+            let (a, b) = (m.color.linear(), got.color.linear());
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() < 2e-3), "{file}: {} {:?} → {:?}", m.name, m.color, got.color);
+            assert!((m.roughness - got.roughness).abs() < 0.02, "{file}: {} rugosidad {} → {}", m.name, m.roughness, got.roughness);
+        }
+        let Op::Import { materials, .. } = &back.objects[0].ops[0] else { panic!() };
+        assert_eq!(materials.len(), doc.materials.len(), "{file}: {materials:?}");
+        // El cojín y el jarrón son suaves: el ángulo de suavizado vuelve.
+        assert!(back.objects[0].smooth_angle.is_some(), "{file}");
+    }
+}
+
+#[test]
+fn textures_come_back_as_images() {
+    let doc = Document::load(examples().join("texturas.json")).unwrap();
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir("texturas");
+    modeleasy_io::export(&doc, &scene, &dir.join("texturas.glb")).unwrap();
+    let back = importing(&dir, "texturas.glb");
+    assert_same_shape(&world_mesh(&doc), &world_mesh(&back), "texturas.glb");
+    let wood = back.material("madera").unwrap();
+    let tex = wood.texture.as_ref().expect("textura");
+    assert_eq!(tex.image.as_deref(), Some("texturas_texturas/madera.png"));
+    assert!(dir.join("texturas_texturas/madera.png").exists());
+    // La escena importada se vuelve a exportar sin problemas.
+    let again = evaluate(&back).unwrap();
+    modeleasy_io::export(&back, &again, &dir.join("otra_vez.glb")).unwrap();
+}
+
+/// Diferencia media entre dos canales horneados (None si solo uno lo tiene).
+fn mean_diff(a: &Option<Vec<[f32; 3]>>, b: &Option<Vec<[f32; 3]>>) -> Option<f32> {
+    match (a, b) {
+        (None, None) => Some(0.0),
+        (Some(a), Some(b)) if a.len() == b.len() => {
+            let sum: f32 = a.iter().zip(b).map(|(x, y)| (0..3).map(|k| (x[k] - y[k]).abs()).sum::<f32>() / 3.0).sum();
+            Some(sum / a.len() as f32)
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn pbr_maps_come_back_from_glb() {
+    let doc = Document::load(examples().join("mapas.json")).unwrap();
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir("mapas");
+    modeleasy_io::export(&doc, &scene, &dir.join("mapas.glb")).unwrap();
+    let back = importing(&dir, "mapas.glb");
+    assert_same_shape(&world_mesh(&doc), &world_mesh(&back), "mapas.glb");
+    for m in &doc.materials {
+        let got = back.material(&m.name).unwrap_or_else(|| panic!("falta el material {}", m.name));
+        let has = |m: &modeleasy_core::Material| [m.normal_map.is_some(), m.metal_rough_map.is_some(), m.occlusion_map.is_some(), m.emissive_map.is_some()];
+        assert_eq!(has(m), has(got), "{}: mapas", m.name);
+        assert_eq!(m.alpha(), got.alpha(), "{}", m.name);
+        assert_eq!(m.alpha_cutoff, got.alpha_cutoff, "{}", m.name);
+        match (m.uv_transform, got.uv_transform) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                let close = |x: f32, y: f32| (x - y).abs() < 1e-4;
+                assert!(
+                    (0..2).all(|k| close(a.offset[k], b.offset[k]) && close(a.scale[k], b.scale[k])) && close(a.rotation, b.rotation),
+                    "{}: {a:?} → {b:?}",
+                    m.name
+                );
+            }
+            (a, b) => panic!("{}: uv_transform {a:?} → {b:?}", m.name),
+        }
+        // Horneados desde la escena, los dos materiales dan la misma imagen
+        // (también el mapa de normales del material girado, que el exportador
+        // reorienta para los motores y el importador devuelve a su marco).
+        let (Some(a), Some(b)) =
+            (modeleasy_geom::texture::bake(&doc, m).unwrap(), modeleasy_geom::texture::bake(&back, got).unwrap())
+        else {
+            assert!(!m.has_images() && !got.has_images(), "{}", m.name);
+            continue;
+        };
+        assert_eq!(a.size, b.size, "{}", m.name);
+        for (what, x, y) in [
+            ("color", Some(a.color.clone()), Some(b.color.clone())),
+            ("normal", a.normal.clone(), b.normal.clone()),
+            ("orm", a.orm.clone(), b.orm.clone()),
+            ("emisivo", a.emissive.clone(), b.emissive.clone()),
+        ] {
+            let d = mean_diff(&x, &y).unwrap_or_else(|| panic!("{}: {what} solo en uno", m.name));
+            assert!(d < 0.01, "{}: {what} difiere {d}", m.name);
+        }
+    }
+    // Las texturas que comparten imagen (oclusión y metal/rugosidad) se escriben una vez.
+    let placa = back.material("placa").unwrap();
+    assert_eq!(placa.metal_rough_map, placa.occlusion_map);
+}
+
+#[test]
+fn pbr_maps_come_back_from_obj() {
+    let doc = Document::load(examples().join("mapas.json")).unwrap();
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir("mapas-obj");
+    modeleasy_io::export(&doc, &scene, &dir.join("mapas.obj")).unwrap();
+    let back = importing(&dir, "mapas.obj");
+    // map_Bump (normales), map_Pr y map_Pm (juntos en metal_rough) y map_Ke.
+    let placa = back.material("placa").expect("placa");
+    assert!(placa.normal_map.is_some() && placa.metal_rough_map.is_some() && placa.emissive_map.is_some(), "{placa:?}");
+    let (a, b) = (
+        modeleasy_geom::texture::bake(&doc, doc.material("placa").unwrap()).unwrap().unwrap(),
+        modeleasy_geom::texture::bake(&back, placa).unwrap().unwrap(),
+    );
+    // El .obj no tiene oclusión: el canal R vuelve a 1 (va multiplicada en el color).
+    let rough_metal = |o: &Option<Vec<[f32; 3]>>| o.as_ref().map(|v| v.iter().map(|p| [0.0, p[1], p[2]]).collect());
+    assert!(mean_diff(&rough_metal(&a.orm), &rough_metal(&b.orm)).unwrap() < 0.01);
+    assert!(mean_diff(&a.normal, &b.normal).unwrap() < 0.01);
+    assert!(mean_diff(&a.emissive, &b.emissive).unwrap() < 0.01);
+}
+
+/// Superficie de las mallas visibles de una escena posada, en el mundo: área,
+/// centro (ponderado por área) y caja. No depende de cómo se triangule.
+fn posed_surface(doc: &Document, anim: &str, t: f64) -> (f64, glam::DVec3, glam::DVec3, glam::DVec3) {
+    let scene = evaluate(doc).unwrap();
+    let posed = modeleasy_geom::anim::pose_scene(doc, &scene, doc.animation(anim), t);
+    let (mut area, mut center) = (0.0, glam::DVec3::ZERO);
+    let (mut lo, mut hi) = (glam::DVec3::splat(f64::INFINITY), glam::DVec3::splat(f64::NEG_INFINITY));
+    for o in posed.objects.iter().filter(|o| o.visible) {
+        let tm = modeleasy_geom::trimesh::build_trimesh(&o.mesh, None);
+        let p: Vec<glam::DVec3> = tm.positions.iter().map(|p| o.world.transform_point3(glam::Vec3::from(*p).as_dvec3())).collect();
+        for t in &tm.indices {
+            let [a, b, c] = t.map(|i| p[i as usize]);
+            let s = (b - a).cross(c - a).length() / 2.0;
+            area += s;
+            center += (a + b + c) / 3.0 * s;
+        }
+        for q in p {
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+    }
+    (area, center / area, lo, hi)
+}
+
+#[test]
+fn skeletons_animations_and_cameras_come_back_from_glb() {
+    // Un brazo de dos huesos (uno con roll) colocado y girado en el mundo,
+    // con una mano pegada a un hueso, una animación que gira, desplaza y
+    // escala, y una cámara.
+    let doc = Document::from_json(
+        r#"{"name": "x",
+            "objects": [
+                {"name": "brazo", "position": [1, 0.5, 0], "rotation": [0, 30, 0],
+                 "ops": [{"op": "cylinder", "radius": 0.1, "height": 2, "segments": 8, "rotation": [0, 0, 90]},
+                    {"op": "bisect", "normal": [1, 0, 0]}, {"op": "bisect", "origin": [0.5, 0, 0], "normal": [1, 0, 0]}],
+                 "skeleton": {"bones": [
+                    {"name": "a", "head": [-1, 0, 0], "tail": [0, 0, 0], "roll": 90},
+                    {"name": "b", "parent": "a", "head": [0, 0, 0], "tail": [1, 0, 0]}]}},
+                {"name": "mano", "parent": "brazo", "bone": "b", "position": [1.1, 0, 0],
+                 "ops": [{"op": "cube", "size": [0.2, 0.2, 0.2]}]}],
+            "cameras": [{"name": "vista", "position": [3, 2, 4], "target": [1, 0.5, 0], "fov": 35, "aspect": 1.5}],
+            "animations": [{"name": "doblar", "loop": true, "tracks": [
+                {"object": "brazo", "bone": "b", "rotation": [[0, [0, 0, 0]], [0.5, [0, 0, 60]], [1, [20, 0, 90]]],
+                 "position": [[0, [0, 0, 0]], [1, [0.1, 0, 0]]]},
+                {"object": "brazo", "bone": "a", "rotation_mode": "quat",
+                 "rotation": [[0, [0, 0, 0]], [1, [45, 0, 0]]], "scale": [[0, [1, 1, 1]], [1, [1.2, 1.2, 1.2]]]}]}]}"#,
+    )
+    .unwrap();
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir("esqueleto");
+    modeleasy_io::export(&doc, &scene, &dir.join("brazo.glb")).unwrap();
+
+    let back = importing(&dir, "brazo.glb");
+    assert!(back.validate().is_empty(), "{:?}", back.validate());
+    let sk = back.objects[0].skeleton.as_ref().expect("esqueleto");
+    assert_eq!(sk.weights, modeleasy_core::WeightMode::Imported);
+    let names: Vec<&str> = sk.bones.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(sk.bones[1].parent.as_deref(), Some("a"));
+    let anim = back.animation("doblar").expect("animación");
+    assert!(anim.looping && anim.tracks.iter().all(|t| t.object == "modelo"));
+    let cam = back.camera("vista").expect("cámara");
+    let want = doc.camera("vista").unwrap();
+    assert!((cam.forward() - want.forward()).length() < 1e-5 && (cam.fov - 35.0).abs() < 1e-3 && (cam.aspect - 1.5).abs() < 1e-4);
+    assert!(glam::DVec3::from(cam.position).distance(glam::DVec3::from(want.position)) < 1e-5);
+
+    // Posados, el original y el importado ocupan lo mismo en cada instante.
+    for t in [0.0, 0.25, 0.5, 0.8, 1.0] {
+        let (a0, c0, lo0, hi0) = posed_surface(&doc, "doblar", t);
+        let (a1, c1, lo1, hi1) = posed_surface(&back, "doblar", t);
+        assert!((a0 - a1).abs() / a0 < 1e-5, "t={t}: área {a0} → {a1}");
+        let err = c0.distance(c1).max(lo0.distance(lo1)).max(hi0.distance(hi1));
+        assert!(err < 1e-4, "t={t}: centro {c0} → {c1}, caja {lo0}..{hi0} → {lo1}..{hi1}");
+    }
+
+    // Una op después de import: los vértices nuevos toman pesos por calor y
+    // los demás siguen con los del archivo.
+    let mut edited = back.clone();
+    edited.objects[0].ops.push(serde_json::from_str(r#"{"op": "cube", "size": [0.1, 0.1, 0.1], "center": [1.5, 0.5, 0.6]}"#).unwrap());
+    let before = evaluate(&back).unwrap();
+    let after = evaluate(&edited).unwrap();
+    let (old, new) = (before.objects[0].skin.as_ref().unwrap(), after.objects[0].skin.as_ref().unwrap());
+    assert_eq!(new.joints.len(), after.objects[0].mesh.positions.len());
+    let n = old.joints.len();
+    assert!(n < new.joints.len());
+    for v in 0..n {
+        let same = (0..4).all(|k| old.weights[v][k] == 0.0 || (old.joints[v][k] == new.joints[v][k] && (old.weights[v][k] - new.weights[v][k]).abs() < 1e-6));
+        assert!(same, "vértice {v}: {:?} {:?} → {:?} {:?}", old.joints[v], old.weights[v], new.joints[v], new.weights[v]);
+    }
+    for w in &new.weights[n..] {
+        assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4);
+    }
+}
+
+#[test]
+fn shape_keys_and_their_animations_come_back_from_glb() {
+    let mut doc = Document::load(examples().join("formas.json")).unwrap();
+    doc.objects[0].shape_keys[1].weight = 0.25;
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir("formas");
+    modeleasy_io::export(&doc, &scene, &dir.join("formas.glb")).unwrap();
+
+    let back = importing(&dir, "formas.glb");
+    assert!(back.validate().is_empty(), "{:?}", back.validate());
+    let keys = &back.objects[0].shape_keys;
+    let names: Vec<&str> = keys.iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(names, ["boca_abierta", "mofletes", "estirar"]);
+    assert_eq!(keys[1].weight, 0.25, "el peso por defecto del archivo es el de reposo");
+    // Cada forma cambia el campo morphs de la op import.
+    let set = &keys[0].params[0].set;
+    assert_eq!(keys[0].params[0].op, 0);
+    assert_eq!(set["morphs"], serde_json::json!({"boca_abierta": 1.0}));
+
+    // Las formas mueven lo mismo y las animaciones, igual.
+    let (a, b) = (evaluate(&doc).unwrap(), evaluate(&back).unwrap());
+    let (sa, sb) = (a.objects[0].shapes.as_ref().unwrap(), b.objects[0].shapes.as_ref().unwrap());
+    for (x, y) in sa.reach().iter().zip(sb.reach()) {
+        assert!((x - y).abs() < 1e-5, "alcance {:?} → {:?}", sa.reach(), sb.reach());
+    }
+    for anim in ["hablar", "inflar"] {
+        assert!(back.animation(anim).is_some(), "falta la animación {anim}");
+        for t in [0.0, 0.2, 0.25, 0.6, 0.9] {
+            let (a0, c0, lo0, hi0) = posed_surface(&doc, anim, t);
+            let (a1, c1, lo1, hi1) = posed_surface(&back, anim, t);
+            assert!((a0 - a1).abs() / a0 < 1e-3, "{anim} t={t}: área {a0} → {a1}");
+            let err = c0.distance(c1).max(lo0.distance(lo1)).max(hi0.distance(hi1));
+            assert!(err < 1e-3, "{anim} t={t}: centro {c0} → {c1}, caja {lo0}..{hi0} → {lo1}..{hi1}");
+        }
+    }
+    assert!(back.animation("hablar").unwrap().looping);
+
+    // Volver a completar la op (al cambiarla) no repite las formas.
+    let mut again = back.clone();
+    if let Op::Import { scale, .. } = &mut again.objects[0].ops[0] {
+        *scale = 2.0;
+    }
+    modeleasy_geom::import::adopt(&mut again, Some(&back));
+    assert_eq!(again.objects[0].shape_keys.len(), 3);
+    assert_eq!(again.animations.len(), back.animations.len());
+
+    // Un peso en la op mueve la malla base; una forma que no existe es un error.
+    let mut weighted = back.clone();
+    if let Op::Import { morphs, .. } = &mut weighted.objects[0].ops[0] {
+        morphs.insert("estirar".into(), 1.0);
+    }
+    let tall = evaluate(&weighted).unwrap().objects[0].shapes.as_ref().unwrap().basis.bbox().unwrap();
+    let base = sb.basis.bbox().unwrap();
+    assert!(tall.1.y - tall.0.y > (base.1.y - base.0.y) * 1.2);
+    if let Op::Import { morphs, .. } = &mut weighted.objects[0].ops[0] {
+        morphs.insert("nada".into(), 1.0);
+    }
+    let err = evaluate(&weighted).unwrap_err();
+    assert!(err.contains("no tiene la forma clave 'nada'") && err.contains("boca_abierta"), "{err}");
+}

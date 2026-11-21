@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "modeleasy": {
+      "command": "/home/tornax/Código y Proyectos de programación/ModelEasy/target/release/modeleasy-mcp",
+      "args": []
+    }
+  }
+}

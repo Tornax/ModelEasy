@@ -1,0 +1,174 @@
+{
+  "format": 1,
+  "name": "salon",
+  "materials": [
+    {
+      "name": "roble",
+      "color": "#a0703f",
+      "roughness": 0.7,
+      "texture": {
+        "pattern": "wood",
+        "color2": "#6e4522",
+        "repeat": 2
+      }
+    },
+    {
+      "name": "tela",
+      "color": "#3f6e8c",
+      "roughness": 0.95
+    },
+    {
+      "name": "pantalla",
+      "color": "#f2e6c9",
+      "roughness": 0.9,
+      "opacity": 0.85
+    },
+    {
+      "name": "metal",
+      "color": "#c9ccd1",
+      "metallic": 1.0,
+      "roughness": 0.35
+    },
+    {
+      "name": "luz",
+      "color": "#fff3d6",
+      "roughness": 0.6,
+      "emissive": "#ffd9a0"
+    },
+    {
+      "name": "tela_roja",
+      "color": "#a83a32",
+      "roughness": 0.95
+    },
+    {
+      "name": "parquet",
+      "color": "#c49a6c",
+      "roughness": 0.6,
+      "texture": {
+        "pattern": "tiles",
+        "color2": "#8a6440",
+        "repeat": 4
+      }
+    }
+  ],
+  "objects": [
+    {
+      "name": "suelo",
+      "material": "parquet",
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            3.2,
+            0.04,
+            2.4
+          ],
+          "center": [
+            0,
+            -0.02,
+            0
+          ]
+        },
+        {
+          "op": "uv",
+          "mode": "box",
+          "size": 1
+        }
+      ]
+    },
+    {
+      "name": "mesa",
+      "ops": [
+        {
+          "op": "import",
+          "path": "biblioteca/muebles.json",
+          "object": "mesa",
+          "materials": {
+            "roble": "roble"
+          }
+        }
+      ],
+      "position": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "name": "silla",
+      "smooth_angle": 40.0,
+      "ops": [
+        {
+          "op": "import",
+          "path": "biblioteca/muebles.json",
+          "object": "silla",
+          "materials": {
+            "roble": "roble",
+            "tela": "tela"
+          }
+        }
+      ],
+      "position": [
+        -0.35,
+        0,
+        0.55
+      ],
+      "rotation": [
+        0,
+        180,
+        0
+      ]
+    },
+    {
+      "name": "silla_roja",
+      "position": [
+        0.35,
+        0,
+        0.55
+      ],
+      "rotation": [
+        0,
+        180,
+        0
+      ],
+      "ops": [
+        {
+          "op": "import",
+          "path": "biblioteca/muebles.json",
+          "object": "silla",
+          "materials": {
+            "roble": "roble",
+            "tela": "tela"
+          }
+        },
+        {
+          "op": "material",
+          "name": "tela_roja",
+          "select": "cojin"
+        }
+      ],
+      "smooth_angle": 40.0
+    },
+    {
+      "name": "lampara",
+      "smooth_angle": 35.0,
+      "ops": [
+        {
+          "op": "import",
+          "path": "biblioteca/muebles.json",
+          "object": "lampara",
+          "materials": {
+            "luz": "luz",
+            "metal": "metal",
+            "pantalla": "pantalla"
+          }
+        }
+      ],
+      "position": [
+        1.1,
+        0,
+        -0.6
+      ]
+    }
+  ]
+}

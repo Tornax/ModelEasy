@@ -1,0 +1,448 @@
+{
+  "name": "texturas",
+  "materials": [
+    {
+      "name": "ladrillo",
+      "color": "#9c4a32",
+      "roughness": 0.9,
+      "texture": {
+        "pattern": "bricks",
+        "color2": "#c9c2b5",
+        "repeat": 3,
+        "bump": 0.6,
+        "variation": 0.4
+      }
+    },
+    {
+      "name": "baldosa",
+      "color": "#d8d2c4",
+      "texture": {
+        "pattern": "tiles",
+        "color2": "#5a5650",
+        "repeat": 4,
+        "bump": 0.5,
+        "variation": 0.15
+      }
+    },
+    {
+      "name": "madera",
+      "color": "#b07a45",
+      "texture": {
+        "pattern": "wood",
+        "color2": "#6b4325",
+        "repeat": 3,
+        "variation": 0.2
+      }
+    },
+    {
+      "name": "piedra",
+      "color": "#8d8a84",
+      "roughness": 0.85,
+      "texture": {
+        "pattern": "noise",
+        "color2": "#5d5a55",
+        "repeat": 4,
+        "bump": 0.7
+      }
+    },
+    {
+      "name": "tablero",
+      "color": "#eeeeee",
+      "texture": {
+        "pattern": "checker",
+        "color2": "#222222",
+        "repeat": 8
+      }
+    },
+    {
+      "name": "lunares",
+      "color": "#2a6fb0",
+      "roughness": 0.4,
+      "texture": {
+        "pattern": "dots",
+        "color2": "#f2f2f2",
+        "repeat": 6,
+        "bump": 0.3
+      }
+    },
+    {
+      "name": "baliza",
+      "color": "#e0c040",
+      "texture": {
+        "pattern": "stripes",
+        "color2": "#303030",
+        "repeat": 6
+      }
+    },
+    {
+      "name": "blanco",
+      "color": "#ffffff",
+      "roughness": 0.9
+    },
+    {
+      "name": "lienzo",
+      "color": "#ffffff",
+      "roughness": 0.8,
+      "texture": {
+        "pattern": "image",
+        "image": "assets/paisaje.png"
+      }
+    }
+  ],
+  "objects": [
+    {
+      "name": "suelo",
+      "material": "baldosa",
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            3,
+            0.04,
+            2.4
+          ],
+          "center": [
+            0,
+            -0.02,
+            0
+          ]
+        },
+        {
+          "op": "uv"
+        }
+      ]
+    },
+    {
+      "name": "muro",
+      "material": "ladrillo",
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            2,
+            1.2,
+            0.25
+          ],
+          "center": [
+            0,
+            0.6,
+            -0.8
+          ]
+        },
+        {
+          "op": "boolean",
+          "operation": "difference",
+          "object": "hueco",
+          "tag": "jamba"
+        },
+        {
+          "op": "uv"
+        }
+      ]
+    },
+    {
+      "name": "hueco",
+      "visible": false,
+      "position": [
+        0.3,
+        0.65,
+        -0.8
+      ],
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            0.6,
+            0.5,
+            0.5
+          ]
+        }
+      ]
+    },
+    {
+      "name": "marco",
+      "material": "madera",
+      "position": [
+        0.3,
+        0.65,
+        -0.8
+      ],
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            0.62,
+            0.52,
+            0.08
+          ]
+        },
+        {
+          "op": "cube",
+          "size": [
+            0.5,
+            0.4,
+            0.2
+          ],
+          "tag": "luz"
+        },
+        {
+          "op": "boolean",
+          "operation": "difference",
+          "select": "luz"
+        },
+        {
+          "op": "uv",
+          "size": 0.5
+        }
+      ]
+    },
+    {
+      "name": "caja",
+      "material": "madera",
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            0.5,
+            0.4,
+            0.5
+          ],
+          "center": [
+            -0.8,
+            0.2,
+            0.2
+          ]
+        },
+        {
+          "op": "bevel",
+          "amount": 0.02
+        },
+        {
+          "op": "uv",
+          "size": 0.5
+        }
+      ]
+    },
+    {
+      "name": "roca",
+      "material": "piedra",
+      "smooth_angle": 70,
+      "ops": [
+        {
+          "op": "sphere",
+          "radius": 0.3,
+          "segments": 16,
+          "rings": 8,
+          "center": [
+            0.1,
+            0.25,
+            0.3
+          ]
+        },
+        {
+          "op": "scale",
+          "factor": [
+            1.3,
+            0.8,
+            1
+          ]
+        },
+        {
+          "op": "uv",
+          "mode": "unwrap"
+        }
+      ]
+    },
+    {
+      "name": "ajedrez",
+      "material": "tablero",
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            0.5,
+            0.04,
+            0.5
+          ],
+          "center": [
+            0.9,
+            0.02,
+            0.4
+          ]
+        },
+        {
+          "op": "uv",
+          "mode": "plane",
+          "fit": true
+        }
+      ]
+    },
+    {
+      "name": "bola",
+      "material": "lunares",
+      "smooth_angle": 70,
+      "ops": [
+        {
+          "op": "sphere",
+          "radius": 0.18,
+          "segments": 24,
+          "rings": 12,
+          "center": [
+            0.9,
+            0.22,
+            0.4
+          ]
+        },
+        {
+          "op": "uv",
+          "mode": "sphere"
+        }
+      ]
+    },
+    {
+      "name": "poste",
+      "material": "baliza",
+      "smooth_angle": 50,
+      "ops": [
+        {
+          "op": "cylinder",
+          "radius": 0.06,
+          "height": 1,
+          "segments": 16,
+          "center": [
+            1.2,
+            0.5,
+            -0.3
+          ]
+        },
+        {
+          "op": "uv",
+          "mode": "cylinder",
+          "fit": true
+        }
+      ]
+    },
+    {
+      "name": "arbol",
+      "material": "blanco",
+      "position": [
+        -1.1,
+        0,
+        -0.3
+      ],
+      "ops": [
+        {
+          "op": "cylinder",
+          "radius": 0.06,
+          "height": 0.4,
+          "segments": 6,
+          "center": [
+            0,
+            0.2,
+            0
+          ],
+          "tag": "tronco"
+        },
+        {
+          "op": "cylinder",
+          "radius": 0.35,
+          "radius_top": 0,
+          "height": 0.7,
+          "segments": 7,
+          "center": [
+            0,
+            0.7,
+            0
+          ],
+          "tag": "copa"
+        },
+        {
+          "op": "cylinder",
+          "radius": 0.27,
+          "radius_top": 0,
+          "height": 0.5,
+          "segments": 7,
+          "center": [
+            0,
+            1.0,
+            0
+          ],
+          "rotation": [
+            0,
+            20,
+            0
+          ],
+          "tag": "copa"
+        },
+        {
+          "op": "paint",
+          "color": "#7a4b2a",
+          "select": "tronco"
+        },
+        {
+          "op": "paint",
+          "color": "#2f6b35",
+          "to": "#6fbf4a",
+          "jitter": 0.2,
+          "select": "copa"
+        },
+        {
+          "op": "ao",
+          "distance": 0.4,
+          "objects": [
+            "suelo"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "cuadro",
+      "material": "madera",
+      "position": [
+        -0.55,
+        0.72,
+        -0.66
+      ],
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            0.56,
+            0.43,
+            0.03
+          ]
+        },
+        {
+          "op": "uv",
+          "size": 0.5
+        },
+        {
+          "op": "cube",
+          "size": [
+            0.5,
+            0.375,
+            0.004
+          ],
+          "center": [
+            0,
+            0,
+            0.0175
+          ],
+          "tag": "lienzo"
+        },
+        {
+          "op": "material",
+          "name": "lienzo",
+          "select": "lienzo"
+        },
+        {
+          "op": "uv",
+          "mode": "plane",
+          "axis": "z",
+          "fit": true,
+          "select": "lienzo"
+        }
+      ]
+    }
+  ]
+}

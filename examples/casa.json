@@ -1,0 +1,39 @@
+{
+  "name": "casa",
+  "materials": [
+    {"name": "pared", "color": "#e9dcc3", "roughness": 0.9},
+    {"name": "tejado", "color": "#a8432f", "roughness": 0.8},
+    {"name": "madera", "color": "#6b4226", "roughness": 0.7},
+    {"name": "cristal", "color": "#9fc6e0", "roughness": 0.1, "metallic": 0.2}
+  ],
+  "objects": [
+    {"name": "casa", "material": "pared", "ops": [
+      {"op": "cube", "size": [4, 2.6, 3], "center": [0, 1.3, 0]},
+      {"op": "bisect", "origin": [0, 2.0, 0], "normal": [0, 1, 0]},
+      {"op": "bisect", "origin": [0, 0.9, 0], "normal": [0, 1, 0]},
+      {"op": "bisect", "origin": [0, 1.7, 0], "normal": [0, 1, 0]},
+      {"op": "bisect", "origin": [-0.45, 0, 0], "normal": [1, 0, 0]},
+      {"op": "bisect", "origin": [0.45, 0, 0], "normal": [1, 0, 0]},
+      {"op": "bisect", "origin": [-1.6, 0, 0], "normal": [1, 0, 0]},
+      {"op": "bisect", "origin": [-1.0, 0, 0], "normal": [1, 0, 0]},
+      {"op": "bisect", "origin": [1.0, 0, 0], "normal": [1, 0, 0]},
+      {"op": "bisect", "origin": [1.6, 0, 0], "normal": [1, 0, 0]},
+      {"op": "extrude", "distance": -0.1, "tag": "puerta", "select": {"tags": ["front"], "min": [-0.45, null, null], "max": [0.45, 2.0, null]}},
+      {"op": "tag", "name": "ventana", "select": {"tags": ["front"], "min": [-1.6, 0.9, null], "max": [-1.0, 1.7, null]}},
+      {"op": "tag", "name": "ventana", "select": {"tags": ["front"], "min": [1.0, 0.9, null], "max": [1.6, 1.7, null]}},
+      {"op": "inset", "amount": 0.05, "select": "ventana", "side_tag": "marco"},
+      {"op": "extrude", "distance": -0.06, "select": "ventana"},
+      {"op": "material", "name": "madera", "select": {"tags": ["puerta", "marco"]}},
+      {"op": "material", "name": "cristal", "select": "ventana"}
+    ]},
+    {"name": "tejado", "material": "tejado", "parent": "casa", "position": [0, 2.6, 0], "ops": [
+      {"op": "cube", "size": [4.4, 0.1, 3.4], "center": [0, 0.05, 0], "tag": "alero"},
+      {"op": "prism", "points": [[-1.9, 0], [1.9, 0], [0, 1.3]], "height": 3.2, "rotation": [-90, 0, 0], "center": [0, 0.1, 0], "tag": "faldon"}
+    ]},
+    {"name": "chimenea", "parent": "casa", "material": "pared", "position": [1.1, 3.1, -0.6], "ops": [
+      {"op": "cube", "size": [0.4, 1.0, 0.4]},
+      {"op": "inset", "amount": 0.06, "select": "top", "tag": "boca"},
+      {"op": "extrude", "distance": -0.4, "select": "boca"}
+    ]}
+  ]
+}

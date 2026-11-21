@@ -1,0 +1,50 @@
+{
+  "format": 1,
+  "name": "muneca",
+  "materials": [
+    {"name": "piel", "color": "#e0ac85", "roughness": 0.7},
+    {"name": "franja", "color": "#c23b2f", "roughness": 0.6}
+  ],
+  "objects": [
+    {
+      "name": "sin_segmentos",
+      "material": "piel",
+      "position": [-0.3, 0, 0],
+      "ops": [
+        {"op": "cube", "size": [0.14, 0.9, 0.06], "center": [0, 0.55, 0], "segments": [2, 18, 1]},
+        {"op": "material", "name": "franja", "select": "front"}
+      ],
+      "skeleton": {
+        "bones": [
+          {"name": "antebrazo", "head": [0, 0.1, 0], "tail": [0, 0.75, 0]},
+          {"name": "mano", "parent": "antebrazo", "head": [0, 0.75, 0], "tail": [0, 1.0, 0]}
+        ]
+      }
+    },
+    {
+      "name": "con_segmentos",
+      "material": "piel",
+      "position": [0.3, 0, 0],
+      "ops": [
+        {"op": "cube", "size": [0.14, 0.9, 0.06], "center": [0, 0.55, 0], "segments": [2, 18, 1]},
+        {"op": "material", "name": "franja", "select": "front"}
+      ],
+      "skeleton": {
+        "bones": [
+          {"name": "antebrazo", "head": [0, 0.1, 0], "tail": [0, 0.75, 0], "twist_segments": 4},
+          {"name": "mano", "parent": "antebrazo", "head": [0, 0.75, 0], "tail": [0, 1.0, 0]}
+        ]
+      }
+    }
+  ],
+  "animations": [
+    {
+      "name": "girar",
+      "loop": true,
+      "tracks": [
+        {"object": "sin_segmentos", "bone": "mano", "interpolation": "smooth", "rotation": [[0, [0, 0, 0]], [1, [0, 160, 0]], [2, [0, 0, 0]]]},
+        {"object": "con_segmentos", "bone": "mano", "interpolation": "smooth", "rotation": [[0, [0, 0, 0]], [1, [0, 160, 0]], [2, [0, 0, 0]]]}
+      ]
+    }
+  ]
+}

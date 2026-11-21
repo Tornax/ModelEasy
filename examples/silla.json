@@ -1,0 +1,27 @@
+{
+  "name": "silla",
+  "materials": [
+    {"name": "madera", "color": "#8b5a2b", "roughness": 0.7},
+    {"name": "tela", "color": "#2f5d8a", "roughness": 0.9},
+    {"name": "ceramica", "color": "#e8e0d0", "roughness": 0.3}
+  ],
+  "objects": [
+    {"name": "silla", "material": "madera", "ops": [
+      {"op": "cube", "size": [0.45, 0.05, 0.45], "center": [0, 0.45, 0], "tag": "asiento"},
+      {"op": "cube", "size": [0.04, 0.425, 0.04], "center": [0.19, 0.2125, 0.19], "tag": "pata"},
+      {"op": "mirror", "axis": "x", "select": "pata"},
+      {"op": "cube", "size": [0.04, 0.9, 0.04], "center": [0.19, 0.45, -0.19], "tag": "poste"},
+      {"op": "mirror", "axis": "x", "select": "poste"},
+      {"op": "cube", "size": [0.34, 0.14, 0.025], "center": [0, 0.8, -0.19], "segments": [1, 1, 1], "tag": "respaldo"},
+      {"op": "cube", "size": [0.34, 0.04, 0.025], "center": [0, 0.62, -0.19], "tag": "respaldo"}
+    ]},
+    {"name": "cojin", "parent": "silla", "material": "tela", "position": [0, 0.5, 0.01], "smooth_angle": 180, "ops": [
+      {"op": "cube", "size": [0.4, 0.06, 0.38], "segments": [2, 1, 2]},
+      {"op": "subdivide", "levels": 2}
+    ]},
+    {"name": "jarron", "material": "ceramica", "position": [0.6, 0, 0], "smooth_angle": 50, "ops": [
+      {"op": "lathe", "segments": 24, "caps": false, "points": [[0, 0], [0.07, 0], [0.11, 0.08], [0.115, 0.14], [0.08, 0.24], [0.045, 0.3], [0.055, 0.34]]},
+      {"op": "solidify", "thickness": 0.008}
+    ]}
+  ]
+}

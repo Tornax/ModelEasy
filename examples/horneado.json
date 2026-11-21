@@ -1,0 +1,303 @@
+{
+  "name": "horneado",
+  "materials": [
+    {
+      "name": "pintura",
+      "color": "#c8a040",
+      "metallic": 0.3,
+      "roughness": 0.5
+    },
+    {
+      "name": "roble",
+      "color": "#9a6a3a",
+      "roughness": 0.8
+    },
+    {
+      "name": "suelo",
+      "color": "#6d6a64",
+      "roughness": 0.95
+    },
+    {
+      "name": "hierro",
+      "color": "#3c3c3e",
+      "metallic": 0.8,
+      "roughness": 0.45
+    }
+  ],
+  "objects": [
+    {
+      "name": "suelo",
+      "material": "suelo",
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            3,
+            0.04,
+            2
+          ],
+          "center": [
+            0,
+            -0.02,
+            0
+          ]
+        }
+      ]
+    },
+    {
+      "name": "caja",
+      "material": "pintura",
+      "position": [
+        -0.7,
+        0,
+        0
+      ],
+      "bake": {
+        "from": [
+          "caja_alta"
+        ]
+      },
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            0.8,
+            0.6,
+            0.6
+          ],
+          "center": [
+            0,
+            0.3,
+            0
+          ]
+        },
+        {
+          "op": "uv",
+          "mode": "unwrap"
+        }
+      ]
+    },
+    {
+      "name": "caja_alta",
+      "visible": false,
+      "position": [
+        -0.7,
+        0,
+        0
+      ],
+      "smooth_angle": 35,
+      "ops": [
+        {
+          "op": "cube",
+          "size": [
+            0.8,
+            0.6,
+            0.6
+          ],
+          "center": [
+            0,
+            0.3,
+            0
+          ]
+        },
+        {
+          "op": "inset",
+          "amount": 0.06,
+          "individual": true,
+          "tag": "panel"
+        },
+        {
+          "op": "extrude",
+          "distance": -0.02,
+          "individual": true,
+          "select": "panel"
+        },
+        {
+          "op": "inset",
+          "amount": 0.08,
+          "individual": true,
+          "select": "panel",
+          "tag": "centro"
+        },
+        {
+          "op": "extrude",
+          "distance": 0.01,
+          "individual": true,
+          "select": "centro"
+        },
+        {
+          "op": "bevel",
+          "amount": 0.01,
+          "segments": 2,
+          "angle": 30
+        },
+        {
+          "op": "cylinder",
+          "radius": 0.018,
+          "height": 0.02,
+          "segments": 12,
+          "center": [
+            0.34,
+            0.54,
+            0.3
+          ],
+          "rotation": [
+            90,
+            0,
+            0
+          ],
+          "tag": "perno"
+        },
+        {
+          "op": "mirror",
+          "axis": "x",
+          "select": "perno"
+        },
+        {
+          "op": "mirror",
+          "axis": "y",
+          "origin": 0.3,
+          "select": "perno"
+        },
+        {
+          "op": "mirror",
+          "axis": "z",
+          "select": "perno"
+        }
+      ]
+    },
+    {
+      "name": "barril",
+      "material": "roble",
+      "smooth_angle": 60,
+      "position": [
+        0.5,
+        0,
+        0
+      ],
+      "bake": {
+        "from": [
+          "barril_alto"
+        ],
+        "maps": [
+          "normal",
+          "ao",
+          "color"
+        ]
+      },
+      "ops": [
+        {
+          "op": "lathe",
+          "points": [
+            [
+              0.24,
+              0.0
+            ],
+            [
+              0.27,
+              0.15
+            ],
+            [
+              0.29,
+              0.35
+            ],
+            [
+              0.27,
+              0.55
+            ],
+            [
+              0.24,
+              0.7
+            ]
+          ],
+          "segments": 12
+        },
+        {
+          "op": "uv",
+          "mode": "unwrap"
+        }
+      ]
+    },
+    {
+      "name": "barril_alto",
+      "visible": false,
+      "smooth_angle": 50,
+      "position": [
+        0.5,
+        0,
+        0
+      ],
+      "ops": [
+        {
+          "op": "lathe",
+          "points": [
+            [
+              0.24,
+              0.0
+            ],
+            [
+              0.27,
+              0.15
+            ],
+            [
+              0.29,
+              0.35
+            ],
+            [
+              0.27,
+              0.55
+            ],
+            [
+              0.24,
+              0.7
+            ]
+          ],
+          "segments": 48
+        },
+        {
+          "op": "inset",
+          "amount": 0.025,
+          "select": "top",
+          "tag": "tapa"
+        },
+        {
+          "op": "extrude",
+          "distance": -0.02,
+          "select": "tapa"
+        },
+        {
+          "op": "torus",
+          "radius": 0.272,
+          "tube": 0.012,
+          "segments": 48,
+          "tube_segments": 8,
+          "center": [
+            0,
+            0.15,
+            0
+          ],
+          "tag": "aro"
+        },
+        {
+          "op": "torus",
+          "radius": 0.272,
+          "tube": 0.012,
+          "segments": 48,
+          "tube_segments": 8,
+          "center": [
+            0,
+            0.55,
+            0
+          ],
+          "tag": "aro"
+        },
+        {
+          "op": "material",
+          "name": "hierro",
+          "select": "aro"
+        }
+      ],
+      "material": "roble"
+    }
+  ]
+}

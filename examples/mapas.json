@@ -1,0 +1,80 @@
+{
+  "name": "mapas",
+  "materials": [
+    {
+      "name": "placa",
+      "color": "#c8ccd2",
+      "metallic": 1.0,
+      "roughness": 1.0,
+      "emissive": "#ffffff",
+      "normal_map": "assets/placa_normal.png",
+      "metal_rough_map": "assets/placa_mr.png",
+      "occlusion_map": "assets/placa_ao.png",
+      "emissive_map": "assets/placa_emisivo.png"
+    },
+    {
+      "name": "placa_girada",
+      "color": "#b0884a",
+      "metallic": 1.0,
+      "roughness": 1.0,
+      "normal_map": "assets/placa_normal.png",
+      "metal_rough_map": "assets/placa_mr.png",
+      "uv_transform": {
+        "offset": [0.1, 0.25],
+        "scale": [2.0, 2.0],
+        "rotation": 45.0
+      }
+    },
+    {
+      "name": "hoja",
+      "color": "#ffffff",
+      "roughness": 0.6,
+      "texture": {
+        "pattern": "image",
+        "image": "assets/hoja.png"
+      },
+      "alpha_mode": "mask",
+      "alpha_cutoff": 0.5
+    },
+    {
+      "name": "suelo",
+      "color": "#9a9590",
+      "roughness": 0.9
+    }
+  ],
+  "objects": [
+    {
+      "name": "suelo",
+      "material": "suelo",
+      "ops": [
+        { "op": "cube", "size": [3, 0.04, 2], "center": [0, -0.02, 0] }
+      ]
+    },
+    {
+      "name": "caja",
+      "material": "placa",
+      "ops": [
+        { "op": "cube", "size": [0.8, 0.8, 0.8], "center": [-0.8, 0.4, 0] },
+        { "op": "uv", "size": 0.8 }
+      ]
+    },
+    {
+      "name": "bola",
+      "material": "placa_girada",
+      "ops": [
+        { "op": "sphere", "radius": 0.4, "center": [0.1, 0.4, 0] },
+        { "op": "uv", "mode": "sphere" }
+      ]
+    },
+    {
+      "name": "hojas",
+      "material": "hoja",
+      "ops": [
+        { "op": "plane", "size": [0.5, 0.7], "center": [0.85, 0.35, 0.1], "rotation": [90, 0, 0] },
+        { "op": "plane", "size": [0.5, 0.7], "center": [1.1, 0.4, -0.3], "rotation": [90, -30, 0] },
+        { "op": "uv", "mode": "plane", "axis": "z", "fit": true, "select": { "normal": [0, 0, 1] } },
+        { "op": "solidify", "thickness": 0.005 }
+      ]
+    }
+  ]
+}

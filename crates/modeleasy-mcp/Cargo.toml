@@ -1,0 +1,17 @@
+[package]
+name = "modeleasy-mcp"
+version.workspace = true
+edition.workspace = true
+description = "Servidor MCP para modelar con ModelEasy desde un asistente de IA"
+
+[dependencies]
+base64.workspace = true
+modeleasy-core.workspace = true
+modeleasy-geom.workspace = true
+modeleasy-io.workspace = true
+modeleasy-render.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
