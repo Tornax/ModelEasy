@@ -1742,6 +1742,7 @@ dependencies = [
  "modeleasy-core",
  "modeleasy-geom",
  "png",
+ "serde_json",
 ]
 
 [[package]]

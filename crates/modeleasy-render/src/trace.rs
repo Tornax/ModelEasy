@@ -26,10 +26,14 @@
 //! plano difuso que tapa lo que hay por debajo del horizonte: su albedo hace
 //! que, lejos de los objetos, se vea como el cielo en esa dirección.
 //!
-//! Las muestras se reparten en dos mitades (pares e impares): su diferencia
-//! estima la varianza de cada píxel, que guía al eliminador de ruido (un
-//! filtro à-trous con bordes por normal, plano y luminancia sobre la luz
-//! dividida por el albedo, como SVGF).
+//! El eliminador de ruido es un filtro à-trous sobre la luz dividida por el
+//! albedo, como SVGF: con bordes por normal, plano y luminancia (según la
+//! varianza de cada píxel, de los momentos de sus muestras) y por la
+//! visibilidad de la luz dominante del entorno (un rayo de sombra por
+//! muestra), que guarda los bordes de las sombras con pocas muestras. En el
+//! vidrio y los espejos pulidos el albedo es el de lo que se ve a través.
+//! El muestreo del entorno cubre su interpolación bilineal (sin puntos
+//! sueltos muy claros junto al sol).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -95,6 +99,18 @@ pub(crate) struct TraceScene {
     /// Separación de los rayos que salen de una superficie.
     eps: f64,
     checker: bool,
+    /// La luz dominante del entorno: guía al eliminador de ruido por su sombra.
+    sun: Option<SunGuide>,
+}
+
+/// La luz dominante vista por el eliminador de ruido.
+#[derive(Clone, Copy)]
+struct SunGuide {
+    dir: DVec3,
+    /// Radio angular (radianes).
+    radius: f64,
+    /// Su parte de la luz que llega a un suelo despejado (0 a 1).
+    share: f64,
 }
 
 impl TraceScene {
@@ -113,7 +129,13 @@ impl TraceScene {
         let size = if prep.tris.is_empty() { 1.0 } else { (prep.hi - prep.lo).length() + prep.hi.abs().max(prep.lo.abs()).max_element() };
         let ground_y = if prep.tris.is_empty() { 0.0 } else { prep.lo.y.min(0.0) };
         let ground_open = open_irradiance(&light);
-        TraceScene { bvh, light, env, emitters, ground_y, ground_open, eps: (size * 1e-7).max(1e-9), checker }
+        let sun = light.sun().map(|sun| {
+            let dir = sun.dir.as_dvec3().normalize();
+            // Irradiancia del sol en el suelo: color · π · cos (`color` es irradiancia / π).
+            let direct = luma(rgb(sun.color)) * PI * dir.y.max(0.0);
+            SunGuide { dir, radius: sun.radius as f64, share: (direct / luma(ground_open).max(1e-12)).clamp(0.0, 1.0) }
+        });
+        TraceScene { bvh, light, env, emitters, ground_y, ground_open, eps: (size * 1e-7).max(1e-9), checker, sun }
     }
 
     /// Distancia al suelo del rayo que sale de `o` hacia `d`, si baja hacia él
@@ -456,6 +478,70 @@ impl TraceScene {
         out
     }
 
+    /// Albedo de un vidrio o un espejo pulidos para el filtro: el de lo que
+    /// se ve a través (siguiendo la refracción o el reflejo hasta la primera
+    /// superficie rugosa) con el tinte del camino, y blanco en lo que refleja
+    /// la primera cara. Así la luz entre el albedo es lisa y el filtro no
+    /// emborrona lo de detrás. None si no es pulido o el camino sale al cielo.
+    fn albedo_through(&self, prep: &Prepared, first: &Surface, d: DVec3) -> Option<DVec3> {
+        let polished = |s: &Surface| {
+            let mirror = s.metallic >= 0.99 && s.alpha < ROUGH_ALPHA;
+            let glass = s.volume_glass() && s.transmission >= 0.99 && s.metallic <= 0.01 && s.alpha < ROUGH_ALPHA;
+            (mirror || glass).then_some(mirror)
+        };
+        let reflected = if polished(first)? { 0.0 } else { fresnel_exact(first.ns.dot(-d).abs(), first.eta) };
+        let (mut s, mut d) = (first.clone(), d);
+        let (mut tint, mut medium) = (DVec3::ONE, DVec3::ZERO);
+        for _ in 0..8 {
+            let Some(mirror) = polished(&s) else {
+                return Some(DVec3::splat(reflected) + s.albedo * tint * (1.0 - reflected));
+            };
+            let wo = -d;
+            let refracted = if mirror { None } else { refract(wo, s.ns, s.eta).filter(|wi| wi.dot(s.ng) < 0.0) };
+            let wi = match refracted {
+                Some(wi) => {
+                    tint *= s.albedo;
+                    medium = if s.entering { s.absorption } else { DVec3::ZERO };
+                    wi
+                }
+                None => {
+                    if mirror {
+                        tint *= s.albedo;
+                    }
+                    Some((s.ns * (2.0 * wo.dot(s.ns)) - wo).normalize()).filter(|wi| wi.dot(s.ng) > 0.0)?
+                }
+            };
+            let o = s.offset(wi, self.eps);
+            let ground = self.ground_t(o, wi);
+            let hit = self.bvh.closest(o, wi, ground.unwrap_or(f64::INFINITY));
+            let t = hit.as_ref().map(|h| h.t).or(ground)?;
+            tint *= (-medium * t).exp();
+            s = match hit {
+                Some(h) => self.surface(prep, &h, wi),
+                None => self.ground_surface(o + wi * t, wi),
+            };
+            d = wi;
+        }
+        None
+    }
+
+    /// Si el punto `p` (normal geométrica `ng`, del lado de la cámara) ve la
+    /// luz dominante, por un rayo a un punto de su disco: guía del filtro.
+    fn sun_visibility(&self, prep: &Prepared, p: DVec3, ng: DVec3, rng: &mut Rng) -> f64 {
+        let Some(sun) = self.sun else { return 0.0 };
+        let (a, b) = basis(sun.dir);
+        let (r, phi) = (sun.radius * rng.next().sqrt(), TAU * rng.next());
+        let d = (sun.dir + (a * phi.cos() + b * phi.sin()) * r.tan()).normalize();
+        if d.dot(ng) <= 0.0 {
+            return 0.0;
+        }
+        let o = p + ng * self.eps;
+        if self.ground_t(o, d).is_some() {
+            return 0.0;
+        }
+        luma(self.transmittance(prep, o, d, f64::INFINITY, true).0).clamp(0.0, 1.0)
+    }
+
     /// Luz que llega al suelo en `p` con los objetos (sombra) y sin ellos.
     fn ground_light(&self, prep: &Prepared, p: DVec3, rng: &mut Rng) -> (DVec3, DVec3) {
         let o = p + DVec3::Y * self.eps;
@@ -526,6 +612,7 @@ fn open_irradiance(light: &SceneLight) -> DVec3 {
 }
 
 /// Punto de una superficie con su material.
+#[derive(Clone)]
 struct Surface {
     p: DVec3,
     /// Normal geométrica, del lado del rayo que llegó.
@@ -834,11 +921,21 @@ impl EnvSampler {
         let mean = map.data.iter().map(|c| luma(rgb(*c))).sum::<f64>() / map.data.len().max(1) as f64;
         // Un poco de todo para que ninguna dirección con luz quede sin probabilidad.
         let floor = mean * 0.02 + 1e-9;
+        // El cielo se lee con interpolación bilineal: dentro de un píxel llega
+        // el brillo de sus vecinos. Con el máximo de los 3×3 la densidad nunca
+        // se queda corta junto al sol (si no, salen puntos sueltos muy claros).
+        let lumas: Vec<f64> = map.data.iter().map(|c| luma(rgb(*c)).max(0.0)).collect();
         let mut weight = vec![0.0; w * h];
         for y in 0..h {
             let sin = (PI * (y as f64 + 0.5) / h as f64).sin();
             for x in 0..w {
-                weight[y * w + x] = (luma(rgb(map.data[y * w + x])).max(0.0) + floor) * sin;
+                let mut peak = 0.0f64;
+                for yy in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+                    for dx in [w - 1, 0, 1] {
+                        peak = peak.max(lumas[yy * w + (x + dx) % w]);
+                    }
+                }
+                weight[y * w + x] = (peak + floor) * sin;
             }
         }
         let total: f64 = weight.iter().sum();
@@ -1007,7 +1104,7 @@ impl Emitters {
 
 // ---------- Imagen ----------
 
-/// Lo acumulado en una mitad de las muestras de un píxel.
+/// Lo acumulado en las muestras de un píxel.
 #[derive(Clone, Copy, Default)]
 struct Half {
     n: u32,
@@ -1050,8 +1147,10 @@ impl Half {
 
 #[derive(Clone, Copy, Default)]
 struct Pixel {
-    half: [Half; 2],
+    sum: Half,
     guide: GuideSum,
+    /// Suma de la luminancia de cada muestra (luz entre albedo) y de su cuadrado.
+    moments: [f64; 2],
 }
 
 /// Peso de las muestras que encontraron algo (objeto o suelo) y sus guías.
@@ -1062,14 +1161,17 @@ struct GuideSum {
     pos: DVec3,
     /// Lado de un píxel en metros a esa distancia.
     footprint: f64,
+    /// Visibilidad de la luz dominante.
+    sun: f64,
 }
 
 impl GuideSum {
-    fn add(&mut self, weight: f64, normal: DVec3, pos: DVec3, footprint: f64) {
+    fn add(&mut self, weight: f64, normal: DVec3, pos: DVec3, footprint: f64, sun: f64) {
         self.hits += weight;
         self.normal += normal * weight;
         self.pos += pos * weight;
         self.footprint += footprint * weight;
+        self.sun += sun * weight;
     }
 }
 
@@ -1167,6 +1269,7 @@ pub(crate) fn render(
     };
     let n = (width * height) as usize;
     let mut pixels = vec![Pixel::default(); n];
+    let sun_share = scene.sun.map_or(0.0, |s| s.share);
     let target = opts.samples.max(2);
     let mut done = 0u32;
     let mut stopped = false;
@@ -1186,7 +1289,7 @@ pub(crate) fn render(
         let out_of_time = opts.time_limit.is_some_and(|l| start.elapsed() >= l);
         if let Some(cb) = progress.as_mut() {
             if done < target && !out_of_time {
-                let canvas = finish(&pixels, &rays, opts.denoise && done >= 4);
+                let canvas = finish(&pixels, &rays, opts.denoise && done >= 4, sun_share);
                 stopped = !cb(&canvas, done);
             }
         }
@@ -1194,7 +1297,7 @@ pub(crate) fn render(
         stopped |= out_of_time;
     }
     let denoised = opts.denoise && done >= 4;
-    let canvas = finish(&pixels, &rays, denoised);
+    let canvas = finish(&pixels, &rays, denoised, sun_share);
     if let Some(cb) = progress.as_mut() {
         cb(&canvas, done);
     }
@@ -1217,13 +1320,34 @@ fn background(rays: &Rays, scene: &TraceScene, y: f64, d: DVec3) -> DVec3 {
 
 #[allow(clippy::too_many_arguments)]
 fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, x: u32, y: u32, s: u32, px: &mut Pixel) {
+    let mut one = Half { n: 1, ..Half::default() };
+    trace_sample(scene, prep, rays, bounces, x, y, s, &mut one, &mut px.guide);
+    let l = luma(one.color() / one.albedo());
+    if l.is_finite() {
+        px.moments[0] += l;
+        px.moments[1] += l * l;
+    }
+    px.sum = px.sum.add(one);
+}
+
+/// Una muestra del píxel (x, y): lo que aporta en `sample` y las guías en `guide`.
+#[allow(clippy::too_many_arguments)]
+fn trace_sample(
+    scene: &TraceScene,
+    prep: &Prepared,
+    rays: &Rays,
+    bounces: u32,
+    x: u32,
+    y: u32,
+    s: u32,
+    sample: &mut Half,
+    guide: &mut GuideSum,
+) {
     let index = y as u64 * rays.width as u64 + x as u64;
     let mut rng = Rng::new(index.wrapping_mul(0x1_0000_01B3) ^ (s as u64).wrapping_mul(0xD1B5_4A32_D192_ED03));
     let (fx, fy) = (x as f64 + rng.next(), y as f64 + rng.next());
     let (o, d) = rays.ray(fx, fy);
     let bg = background(rays, scene, fy, d);
-    let half = &mut px.half[(s % 2) as usize];
-    half.n += 1;
     // Las capas translúcidas que ve la cámara aportan según su cobertura (sin
     // sorteo: el filtro necesita guías estables) y lo que pasa recto sigue detrás.
     let mut weight = DVec3::ONE;
@@ -1238,30 +1362,32 @@ fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, 
         if let Some(t) = ground {
             let p = o + d * t;
             let (shadowed, open) = scene.ground_light(prep, p, &mut rng);
-            half.ground += bg * weight;
-            half.shadowed += shadowed * weight;
-            half.open += open * weight;
+            sample.ground += bg * weight;
+            sample.shadowed += shadowed * weight;
+            sample.open += open * weight;
             if bounces >= 2 {
                 let e = scene.ground_bounce(prep, p, bounces - 1, &mut rng);
                 if e.is_finite() {
-                    half.bounce += scene.ground_albedo(bg) * e * weight / PI;
+                    sample.bounce += scene.ground_albedo(bg) * e * weight / PI;
                 }
             }
-            half.albedo += bg * weight;
-            px.guide.add(luma(weight), DVec3::Y, p, rays.footprint(t));
+            sample.albedo += bg * weight;
+            let sun = scene.sun_visibility(prep, p, DVec3::Y, &mut rng);
+            guide.add(luma(weight), DVec3::Y, p, rays.footprint(t), sun);
             return;
         }
         let Some(hit) = hit else { break };
         let w = weight * scene.opacity(prep, &hit);
         if w != DVec3::ZERO {
             let surface = scene.surface(prep, &hit, d);
-            half.emission += surface.emissive * w;
-            half.albedo += surface.albedo * w;
-            px.guide.add(luma(w), surface.ns, surface.p, rays.footprint(hit.t));
+            sample.emission += surface.emissive * w;
+            sample.albedo += scene.albedo_through(prep, &surface, d).unwrap_or(surface.albedo) * w;
+            let sun = scene.sun_visibility(prep, surface.p, surface.ng, &mut rng);
+            guide.add(luma(w), surface.ns, surface.p, rays.footprint(hit.t), sun);
             let light = scene.path(prep, surface, -d, bounces, false, &mut rng);
             // Una muestra rota (NaN) no estropea el píxel.
             if light.is_finite() {
-                half.radiance += light * w;
+                sample.radiance += light * w;
             }
         }
         weight *= scene.pass(prep, &hit, d, false);
@@ -1270,12 +1396,12 @@ fn sample_pixel(scene: &TraceScene, prep: &Prepared, rays: &Rays, bounces: u32, 
         }
         travelled = hit.t + scene.eps;
     }
-    half.radiance += bg * weight;
-    half.albedo += bg * weight;
+    sample.radiance += bg * weight;
+    sample.albedo += bg * weight;
 }
 
 /// La imagen final: color medio, sin ruido si se pide, con la curva de tono.
-fn finish(pixels: &[Pixel], rays: &Rays, denoise: bool) -> Canvas {
+fn finish(pixels: &[Pixel], rays: &Rays, denoise: bool, sun_share: f64) -> Canvas {
     let mut canvas = Canvas::new(rays.width, rays.height, [0.0; 3]);
     let n = pixels.len();
     let mut color = vec![DVec3::ZERO; n];
@@ -1284,25 +1410,31 @@ fn finish(pixels: &[Pixel], rays: &Rays, denoise: bool) -> Canvas {
     let mut variance = vec![0.0; n];
     let mut guide = vec![Guide::default(); n];
     for (i, px) in pixels.iter().enumerate() {
-        let all = px.half[0].add(px.half[1]);
+        let all = px.sum;
         albedo[i] = all.albedo();
         color[i] = all.color() / albedo[i];
         emission[i] = all.emission / all.n.max(1) as f64;
         let g = &px.guide;
         if g.hits > 1e-3 {
-            let [a, b] = px.half.map(|h| luma(h.color() / h.albedo()));
-            // Varianza de la media: (A - B)² / 4 con A y B las medias de cada mitad.
-            variance[i] = if px.half[0].n > 0 && px.half[1].n > 0 { (a - b).powi(2) / 4.0 } else { 0.0 };
+            // Varianza de la media por los momentos de las muestras.
+            let k = all.n as f64;
+            variance[i] = if all.n > 1 {
+                let mean = px.moments[0] / k;
+                (px.moments[1] / k - mean * mean).max(0.0) / (k - 1.0)
+            } else {
+                0.0
+            };
             guide[i] = Guide {
                 valid: true,
                 normal: g.normal.normalize_or_zero(),
                 pos: g.pos / g.hits,
                 footprint: g.footprint / g.hits,
+                sun: g.sun / g.hits,
             };
         }
     }
     if denoise {
-        color = atrous(rays.width as usize, &color, &variance, &guide);
+        color = atrous(rays.width as usize, &color, &variance, &guide, sun_share);
     }
     for i in 0..n {
         let c = color[i] * albedo[i] + emission[i];
@@ -1321,57 +1453,72 @@ struct Guide {
     normal: DVec3,
     pos: DVec3,
     footprint: f64,
+    /// Visibilidad media de la luz dominante.
+    sun: f64,
 }
 
 /// Pasadas del filtro (separación 1, 2, 4, 8 y 16 píxeles).
 const ATROUS_PASSES: u32 = 5;
 /// Cuántas desviaciones típicas de luminancia se mezclan.
-const SIGMA_LUMA: f64 = 4.0;
+const SIGMA_LUMA: f64 = 2.0;
+/// Diferencia de visibilidad de la luz dominante que reduce el peso a 1/e
+/// (cuando esa luz es toda la que llega).
+const SIGMA_SUN: f64 = 0.1;
+const KERNEL: [f64; 3] = [3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
 
-/// Filtro à-trous guiado (SVGF sin parte temporal) sobre la luz dividida
-/// por el albedo. Solo mezcla píxeles con superficie.
-fn atrous(width: usize, color: &[DVec3], variance: &[f64], guide: &[Guide]) -> Vec<DVec3> {
-    const KERNEL: [f64; 3] = [3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
-    let height = color.len() / width.max(1);
-    let at = |x: usize, y: usize| y * width + x;
-    // La varianza de un píxel suelto es muy ruidosa: se suaviza con sus vecinos.
-    let mut var = vec![0.0; color.len()];
-    par_rows(&mut var, width, |y, row| {
+/// Suaviza `values` con sus vecinos de 3×3 de la misma superficie (con superficie y normal parecida).
+fn blur3(width: usize, values: &[f64], guide: &[Guide]) -> Vec<f64> {
+    let height = values.len() / width.max(1);
+    let mut out = values.to_vec();
+    par_rows(&mut out, width, |y, row| {
         for (x, out) in row.iter_mut().enumerate() {
+            let g = &guide[y * width + x];
+            if !g.valid {
+                continue;
+            }
             let (mut sum, mut weight) = (0.0, 0.0);
-            for dy in -1i64..=1 {
-                for dx in -1i64..=1 {
-                    let (qx, qy) = (x as i64 + dx, y as i64 + dy);
-                    if qx < 0 || qy < 0 || qx >= width as i64 || qy >= height as i64 {
-                        continue;
+            for qy in y.saturating_sub(1)..=(y + 1).min(height - 1) {
+                for qx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
+                    let q = qy * width + qx;
+                    if guide[q].valid && g.normal.dot(guide[q].normal) >= 0.9 {
+                        let w = KERNEL[qx.abs_diff(x)] * KERNEL[qy.abs_diff(y)];
+                        sum += values[q] * w;
+                        weight += w;
                     }
-                    let q = at(qx as usize, qy as usize);
-                    if !guide[q].valid {
-                        continue;
-                    }
-                    let w = KERNEL[dx.unsigned_abs() as usize] * KERNEL[dy.unsigned_abs() as usize];
-                    sum += variance[q] * w;
-                    weight += w;
                 }
             }
-            *out = if weight > 0.0 { sum / weight } else { 0.0 };
+            *out = sum / weight;
         }
     });
+    out
+}
+
+/// Filtro à-trous guiado (SVGF sin parte temporal) sobre la luz dividida
+/// por el albedo. Solo mezcla píxeles con superficie. Además de normal,
+/// plano y luminancia, separa lo que ve la luz dominante de lo que está a su
+/// sombra (`sun_share`: su parte de la luz; 0 sin ella): con pocas muestras
+/// la luminancia sola no distingue un borde de sombra del ruido.
+fn atrous(width: usize, color: &[DVec3], variance: &[f64], guide: &[Guide], sun_share: f64) -> Vec<DVec3> {
+    let height = color.len() / width.max(1);
+    let sun_k = sun_share / SIGMA_SUN;
+    // La varianza de un píxel suelto es muy ruidosa: se suaviza con sus vecinos.
+    let var = blur3(width, variance, guide);
     let mut current: Vec<(DVec3, f64)> = color.iter().copied().zip(var).collect();
     for pass in 0..ATROUS_PASSES {
         let step = 1i64 << pass;
         let src = &current;
+        // Las luminancias se comparan suavizadas: un píxel ruidoso no se
+        // queda aislado (y extendido por las pasadas siguientes, en manchas).
+        let lum = blur3(width, &src.iter().map(|(c, _)| luma(*c)).collect::<Vec<_>>(), guide);
         let mut next = current.clone();
         par_rows(&mut next, width, |y, row| {
             for (x, out) in row.iter_mut().enumerate() {
-                let p = at(x, y);
+                let p = y * width + x;
                 let g = &guide[p];
                 if !g.valid {
                     continue;
                 }
-                let (cp, vp) = src[p];
-                let lp = luma(cp);
-                let sigma = SIGMA_LUMA * vp.max(0.0).sqrt() + 1e-4;
+                let sigma = SIGMA_LUMA * src[p].1.max(0.0).sqrt() + 1e-4;
                 let (mut sum, mut weight, mut var_sum) = (DVec3::ZERO, 0.0, 0.0);
                 for dy in -2i64..=2 {
                     for dx in -2i64..=2 {
@@ -1379,7 +1526,7 @@ fn atrous(width: usize, color: &[DVec3], variance: &[f64], guide: &[Guide]) -> V
                         if qx < 0 || qy < 0 || qx >= width as i64 || qy >= height as i64 {
                             continue;
                         }
-                        let q = at(qx as usize, qy as usize);
+                        let q = qy as usize * width + qx as usize;
                         let h = &guide[q];
                         if !h.valid {
                             continue;
@@ -1391,8 +1538,9 @@ fn atrous(width: usize, color: &[DVec3], variance: &[f64], guide: &[Guide]) -> V
                         let reach = g.footprint * ((dx * dx + dy * dy) as f64).sqrt().max(1.0) * step as f64;
                         let plane = g.normal.dot(h.pos - g.pos).abs();
                         let wz = (-plane / (reach + 1e-12)).exp();
-                        let wl = (-(lp - luma(cq)).abs() / sigma).exp();
-                        let w = k * wn * wz * wl;
+                        let wl = (-(lum[p] - lum[q]).abs() / sigma).exp();
+                        let wv = (-(g.sun - h.sun).abs() * sun_k).exp();
+                        let w = k * wn * wz * wl * wv;
                         sum += cq * w;
                         var_sum += vq * w * w;
                         weight += w;
@@ -1471,7 +1619,7 @@ mod tests {
         let mut sum = DVec3::ZERO;
         for y in 12..20 {
             for x in 12..20 {
-                let all = pixels[y * 32 + x].half[0].add(pixels[y * 32 + x].half[1]);
+                let all = pixels[y * 32 + x].sum;
                 sum += all.color();
             }
         }
@@ -1601,13 +1749,78 @@ mod tests {
         assert!(far > 0.95 && far <= 1.0 + 1e-9, "{far}");
     }
 
+    #[test]
+    fn the_filter_sees_the_suns_shadow() {
+        let (doc, ev) = scene(
+            r##"{"name": "t", "environment": {"preset": "sky"},
+            "objects": [{"name": "caja", "ops": [{"op": "cube", "size": [1, 1, 1], "center": [0, 0.5, 0]}]}]}"##,
+        );
+        let prep = prepare(&doc, &ev, &PreviewOptions::default());
+        let scene = TraceScene::new(&doc, &prep, false);
+        let sun = scene.sun.unwrap();
+        assert!(sun.share > 0.3 && sun.share <= 1.0, "{}", sun.share);
+        // El punto del suelo cuyo rayo al sol pasa por el centro de la caja.
+        let shade = DVec3::new(0.0, 0.5, 0.0) - sun.dir * (0.5 / sun.dir.y);
+        let mut rng = Rng::new(5);
+        let mut seen = |p: DVec3| (0..64).map(|_| scene.sun_visibility(&prep, p, DVec3::Y, &mut rng)).sum::<f64>() / 64.0;
+        assert_eq!(seen(shade), 0.0);
+        assert_eq!(seen(DVec3::new(3.0, 0.0, 3.0)), 1.0);
+
+        // Un suelo con ruido: la mitad izquierda a la sombra (0.2) y la derecha
+        // al sol (1). Con la guía del sol el borde queda; sin ella se emborrona.
+        let (w, h) = (32, 8);
+        let mut rng = Rng::new(9);
+        let mut color = Vec::new();
+        let mut guide = Vec::new();
+        for i in 0..w * h {
+            let lit = i % w >= w / 2;
+            let base = if lit { 1.0 } else { 0.2 };
+            color.push(DVec3::splat(base * (0.4 + 1.2 * rng.next())));
+            let pos = DVec3::new((i % w) as f64 * 0.01, 0.0, (i / w) as f64 * 0.01);
+            guide.push(Guide { valid: true, normal: DVec3::Y, pos, footprint: 0.01, sun: lit as u8 as f64 });
+        }
+        let variance = vec![0.12; w * h];
+        let edge = |out: &[DVec3]| {
+            let column = |x: usize| (0..h).map(|y| luma(out[y * w + x])).sum::<f64>() / h as f64;
+            (column(w / 2 - 1), column(w / 2))
+        };
+        let (dark, bright) = edge(&atrous(w, &color, &variance, &guide, 1.0));
+        assert!(dark < 0.3 && bright > 0.8, "{dark} {bright}");
+        let (dark, bright) = edge(&atrous(w, &color, &variance, &guide, 0.0));
+        assert!(dark > 0.3 || bright < 0.8, "{dark} {bright}");
+    }
+
+    #[test]
+    fn behind_polished_glass_the_filter_takes_its_albedo() {
+        // Una bola de vidrio delante de una pared roja: el albedo para el
+        // filtro es el de la pared (más el reflejo de la primera cara).
+        let (doc, ev) = scene(
+            r##"{"name": "t", "materials": [
+              {"name": "vidrio", "color": "#ffffff", "roughness": 0, "transmission": 1},
+              {"name": "rojo", "color": "#ff0000"}],
+            "objects": [
+              {"name": "bola", "material": "vidrio", "ops": [{"op": "sphere", "radius": 0.5, "segments": 48, "rings": 24, "center": [0, 1, 0]}]},
+              {"name": "pared", "material": "rojo", "ops": [{"op": "cube", "size": [4, 4, 0.1], "center": [0, 1, -2]}]}]}"##,
+        );
+        let prep = prepare(&doc, &ev, &PreviewOptions::default());
+        let scene = TraceScene::new(&doc, &prep, false);
+        let (o, d) = (DVec3::new(0.0, 1.0, 5.0), -DVec3::Z);
+        let hit = scene.bvh.closest(o, d, f64::INFINITY).unwrap();
+        let surface = scene.surface(&prep, &hit, d);
+        let albedo = scene.albedo_through(&prep, &surface, d).unwrap();
+        assert!(albedo.x > 0.95 && albedo.y < 0.1 && (albedo.y - albedo.z).abs() < 1e-9, "{albedo}");
+        // Una superficie rugosa no se sigue.
+        let hit = scene.bvh.closest(DVec3::new(1.5, 1.0, 5.0), d, f64::INFINITY).unwrap();
+        assert!(scene.albedo_through(&prep, &scene.surface(&prep, &hit, d), d).is_none());
+    }
+
     /// Luminancia media de las filas `ys` del centro de la vista.
     fn rows_mean(pixels: &[Pixel], ys: std::ops::Range<usize>) -> f64 {
         let mut sum = 0.0;
         let mut n = 0.0;
         for y in ys {
             for x in 13..19 {
-                let all = pixels[y * 32 + x].half[0].add(pixels[y * 32 + x].half[1]);
+                let all = pixels[y * 32 + x].sum;
                 sum += luma(all.color());
                 n += 1.0;
             }
@@ -1745,6 +1958,82 @@ mod tests {
         assert_eq!(render(4, true).pixels, render(4, true).pixels);
     }
 
+    /// Banco del eliminador de ruido: `draft` filtrado frente a una referencia
+    /// de muchas muestras. `MODELEASY_BENCH=carpeta cargo test --release -p
+    /// modeleasy-render denoise_bench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn denoise_bench() {
+        let Ok(dir) = std::env::var("MODELEASY_BENCH") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
+        let samples: u32 = std::env::var("MODELEASY_BENCH_SAMPLES").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let mut salon: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(root.join("salon.json")).unwrap()).unwrap();
+        salon["environment"] = serde_json::json!({"preset": "sky", "rotation": 120, "background": true});
+        salon["cameras"] = serde_json::json!([{"name": "c", "position": [1.2, 1.3, 2.4], "target": [0, 0.5, 0], "fov": 40}]);
+        let scenes = [
+            ("salon", salon.to_string()),
+            ("juego", std::fs::read_to_string(root.join("juego.json")).unwrap()),
+            ("vidrio", std::fs::read_to_string(root.join("vidrio.json")).unwrap()),
+        ];
+        let (mut total_rmse, mut total_blotch) = (0.0, 0.0);
+        for (name, json) in scenes {
+            let mut doc = Document::from_json(&json).unwrap();
+            doc.base_dir = Some(root.clone());
+            let ev = modeleasy_geom::evaluate(&doc).unwrap();
+            let cam = doc.cameras[0].clone();
+            let size = 240;
+            let reference_path = dir.join(format!("{name}_ref.bin"));
+            let reference: Vec<[f32; 3]> = match std::fs::read(&reference_path) {
+                Ok(bytes) => bytes.chunks(12).map(|c| std::array::from_fn(|k| f32::from_le_bytes(c[k * 4..k * 4 + 4].try_into().unwrap()))).collect(),
+                Err(_) => {
+                    let opts = TraceOptions { samples: 2048, denoise: false, ..TraceOptions::default() };
+                    let img = crate::preview::trace_camera(&doc, &ev, &cam, size, &opts, &mut |_, _| true).0;
+                    let bytes: Vec<u8> = img.pixels.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+                    std::fs::write(&reference_path, bytes).unwrap();
+                    img.pixels
+                }
+            };
+            let start = Instant::now();
+            let opts = TraceOptions { samples, ..TraceOptions::default() };
+            let img = crate::preview::trace_camera(&doc, &ev, &cam, size, &opts, &mut |_, _| true).0;
+            let seconds = start.elapsed().as_secs_f64();
+            let (w, h) = (img.width as usize, img.height as usize);
+            let g = |c: [f32; 3]| luma(rgb(c)).max(0.0).powf(1.0 / 2.2);
+            let diff: Vec<f64> = img.pixels.iter().zip(&reference).map(|(a, b)| g(*a) - g(*b)).collect();
+            let rmse = (diff.iter().map(|d| d * d).sum::<f64>() / diff.len() as f64).sqrt();
+            // Error de baja frecuencia (manchas): la diferencia media en ventanas de 9×9.
+            let r = 4i64;
+            let mut blotch = 0.0;
+            for y in 0..h as i64 {
+                for x in 0..w as i64 {
+                    let (mut s, mut n) = (0.0, 0.0);
+                    for qy in (y - r).max(0)..=(y + r).min(h as i64 - 1) {
+                        for qx in (x - r).max(0)..=(x + r).min(w as i64 - 1) {
+                            s += diff[qy as usize * w + qx as usize];
+                            n += 1.0;
+                        }
+                    }
+                    blotch += (s / n).powi(2);
+                }
+            }
+            let blotch = (blotch / diff.len() as f64).sqrt();
+            total_rmse += rmse;
+            total_blotch += blotch;
+            println!("{name}: rmse {:.4}, manchas {:.4}, {seconds:.2} s", rmse, blotch);
+            // Lado a lado y al doble: filtrada | referencia.
+            let mut pair = Canvas::new(img.width * 4, img.height * 2, [0.0; 3]);
+            for y in 0..h * 2 {
+                for x in 0..w * 4 {
+                    let src = if x < w * 2 { &img.pixels } else { &reference };
+                    pair.pixels[y * w * 4 + x] = src[(y / 2) * w + (x % (w * 2)) / 2];
+                }
+            }
+            std::fs::write(dir.join(format!("{name}_{samples}_pair.png")), crate::encode_png(&pair)).unwrap();
+        }
+        println!("total: rmse {total_rmse:.4}, manchas {total_blotch:.4}");
+    }
+
     #[test]
     fn env_sampling_matches_its_density() {
         let light = SceneLight {
@@ -1767,6 +2056,14 @@ mod tests {
             estimate += luma(rgb(light.sky(d.as_vec3()))) / pdf;
         }
         assert!(mismatched < n / 200, "{mismatched}");
+        // La densidad cubre el cielo interpolado: junto al sol ninguna
+        // dirección tiene más luz que probabilidad (si no, puntos sueltos).
+        let worst = (0..n)
+            .map(|_| {
+                let d = uv_to_dir(rng.next(), rng.next().acos() / PI);
+                luma(rgb(light.sky(d.as_vec3()))) / env.pdf(d).max(1e-300)
+            })
+            .fold(0.0, f64::max);
         let estimate = estimate / n as f64;
         let map = &light.lighting.background;
         let (w, h) = (map.width, map.height);
@@ -1777,5 +2074,6 @@ mod tests {
             })
             .sum();
         assert!((estimate - exact).abs() < exact * 0.05, "{estimate} {exact}");
+        assert!(worst < exact * 10.0, "{worst} {exact}");
     }
 }

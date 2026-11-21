@@ -13,3 +13,6 @@ glam.workspace = true
 modeleasy-core.workspace = true
 modeleasy-geom.workspace = true
 png.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

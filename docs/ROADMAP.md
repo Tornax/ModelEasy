@@ -1,12 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: el suelo del trazado como plano difuso en los
-rebotes (9.5). Tapa el cielo de debajo del horizonte (`ground_t`), su albedo
-sale del cielo en esa dirección entre la irradiancia libre (`open_irradiance`)
-y recoge la luz que rebota en los objetos (`ground_bounce`, un rayo por muestra).
+**2026-11-21.** Última tarea: el filtro del trazado con `draft` (9.5). Guía
+nueva, la visibilidad de la luz dominante (un rayo de sombra por muestra),
+que guarda los bordes de sombra; luminancias suavizadas, varianza por
+momentos, albedo de lo que se ve a través del vidrio pulido y muestreo del
+entorno sin puntos sueltos junto al sol. Banco: `denoise_bench` (ignorado).
 
-**Siguiente:** filtro à-trous guiado por albedo, normal y profundidad (9.5).
+**Siguiente:** tests opcionales que importan el `.glb` de verdad (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -40,7 +41,8 @@ diario completo que había aquí).
 - **Fase 9.5 (parte):** vidrio (`transmission`, `ior`, volumen) en el trazado y
   en el `.glb`; sombras de la luz dominante del entorno, SSAO y suelo en vistas
   rápidas y visor, y el sol en el `.glb`; el suelo del trazado, difuso en los
-  rebotes y con la luz rebotada de los objetos.
+  rebotes y con la luz rebotada de los objetos; filtro guiado por la sombra
+  del sol y entorno sin puntos sueltos.
 
 ## Pendiente
 
@@ -49,11 +51,14 @@ diario completo que había aquí).
 - [ ] Plugins
 
 **9.5 Render y exportación**
-- [ ] Filtro à-trous guiado por albedo, normal y profundidad (manchas con `draft`)
 - [ ] Tests opcionales (por variable de entorno) que importan de verdad: Godot sin
   interfaz, three.js `GLTFLoader` en Node y `gltf-validator` de Khronos
 
 ## Decisiones que no conviene repetir
+- Filtro del trazado: inflar la varianza en cada pasada (por la correlación
+  entre vecinos), recortar valores atípicos antes de filtrar o tomar normal y
+  plano de lo que se ve a través del vidrio no mejoraba (más borroso o más
+  ruido); sí la visibilidad del sol como guía y solo el albedo de detrás.
 - Vidrio con volumen: si la luz directa solo llega por los caminos refractados
   (lo exacto), sus sombras salen negras (las cáusticas del sol no se encuentran
   muestreando la BSDF); y contar los cruces como rebotes dejaba negra el agua
@@ -169,8 +174,9 @@ diario completo que había aquí).
   refleja) y su albedo es el que hace que lejos de todo se vea como el cielo
   de debajo del horizonte, como mucho 1: si ese cielo brilla más que lo que
   recibiría un suelo blanco, la luz rebotada en él se queda corta.
-  Con `draft` (16 muestras) el filtro puede dejar manchas suaves en sombras
-  complejas.
+  Con `draft` (16 muestras) el filtro guarda los bordes de la sombra del sol
+  (no las de los emisivos ni las que deja el vidrio, que la luz cruza), pero
+  aún deja algo moteadas las zonas lisas.
 - Esqueletos: skinning lineal (giros muy fuertes de un hueso sobre su eje
   estrechan la malla, «caramelo», salvo con `twist_segments`; estos reparten
   el giro entre -180° y 180°, así que la mano girada más de media vuelta lo
