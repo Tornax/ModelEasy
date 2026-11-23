@@ -601,6 +601,7 @@ impl ModelEasyApp {
         let bbox = self.scene.as_ref().and_then(|s| s.get(&name)).and_then(|o| o.mesh.bbox());
         let report = self.scene.as_ref().and_then(|s| modeleasy_geom::report::skin_report(doc, s, &name));
         let mut rename: Option<(String, String)> = None;
+        let from_file = modeleasy_geom::import::imported_bones(doc, index);
         egui::CollapsingHeader::new(title)
             .id_salt(id)
             .default_open(obj.skeleton.is_some())
@@ -652,6 +653,12 @@ impl ModelEasyApp {
                             )
                         },
                     );
+                    if !from_file.is_empty() {
+                        ui.weak(format!(
+                            "{} huesos vienen del import: se rehacen con la op (sus cambios a mano se pierden)",
+                            from_file.len()
+                        ));
+                    }
                     let names: Vec<String> = sk.bones.iter().map(|b| b.name.clone()).collect();
                     let mut remove = None;
                     for (k, bone) in sk.bones.iter_mut().enumerate() {

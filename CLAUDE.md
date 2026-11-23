@@ -53,6 +53,13 @@ MODELEASY_SCREENSHOT=/tmp/gui.png target/release/modeleasy-gui examples/casa.jso
   las ops import nuevas y debe llamarse en cada sitio que edita la escena (MCP
   `edit`, GUI `SceneFile::change`, CLI). Un lector nuevo devuelve polígonos a
   `import::Builder`, que suelda y junta los coplanarios.
+- Huesos y animaciones de `import` (`import/sync.rs`): los huesos del archivo se
+  rehacen desde la op y las pistas `clip` se resuelven en `Animation::resolved`
+  (no se guardan) con `import::refresh`, que `adopt` llama; llámalo también al
+  cargar una escena (MCP `load`, GUI, CLI, escenas de la biblioteca). Quien
+  recorra pistas usa `Animation::all_tracks` (o `track`/`sample`).
+  Un archivo trae su rig como `FileRig` (glTF: pieles y nodos animados;
+  escenas: `scene_rig`, poses muestreadas).
 - Biblioteca de assets (`import/scene.rs`): `import` de una escena `.json` con
   `object`. La versión de un archivo importado es `import::file_stamp` (incluye
   lo que importa la otra escena); los ciclos se cortan con la pila `OPEN` por

@@ -997,7 +997,7 @@ fn scene_shape_keys_come_with_the_asset() {
 
     let mut doc = importer(&dir, r#"{"op":"import","path":"lib/caras.json","object":"cabeza"}"#);
     let notes = adopt(&mut doc, None);
-    for want in ["2 formas clave", "animaciones de formas: hablar", "sin animaciones de objetos", "varios objetos animan"]
+    for want in ["2 formas clave", "animaciones de formas: hablar", "claves del propio objeto", "varios objetos animan"]
     {
         assert!(notes[0].contains(want), "falta «{want}»: {notes:?}");
     }

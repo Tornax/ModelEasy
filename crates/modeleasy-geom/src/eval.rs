@@ -669,7 +669,10 @@ fn evaluate_with(
     needed: Option<&[bool]>,
 ) -> Result<EvaluatedScene, String> {
     let wanted = |i: usize| needed.is_none_or(|n| n[i]);
-    let problems = doc.validate();
+    let mut problems = doc.validate();
+    if problems.is_empty() && needed.is_none() {
+        problems = crate::import::clip_problems(doc);
+    }
     if !problems.is_empty() {
         return Err(problems.join("\n"));
     }

@@ -390,3 +390,187 @@ fn shape_keys_and_their_animations_come_back_from_glb() {
     let err = evaluate(&weighted).unwrap_err();
     assert!(err.contains("no tiene la forma clave 'nada'") && err.contains("boca_abierta"), "{err}");
 }
+
+/// El brazo de `skeletons_animations_and_cameras_come_back_from_glb`,
+/// exportado e importado.
+fn imported_arm(name: &str) -> (Document, Document, PathBuf) {
+    let doc = Document::from_json(
+        r#"{"name": "x",
+            "objects": [
+                {"name": "brazo", "position": [1, 0.5, 0], "rotation": [0, 30, 0],
+                 "ops": [{"op": "cylinder", "radius": 0.1, "height": 2, "segments": 8, "rotation": [0, 0, 90]},
+                    {"op": "bisect", "normal": [1, 0, 0]}],
+                 "skeleton": {"bones": [
+                    {"name": "a", "head": [-1, 0, 0], "tail": [0, 0, 0], "roll": 90},
+                    {"name": "b", "parent": "a", "head": [0, 0, 0], "tail": [1, 0, 0]}]}}],
+            "animations": [{"name": "doblar", "tracks": [
+                {"object": "brazo", "bone": "b", "rotation": [[0, [0, 0, 0]], [1, [20, 0, 90]]],
+                 "position": [[0, [0, 0, 0]], [1, [0.1, 0, 0]]]}]}]}"#,
+    )
+    .unwrap();
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir(name);
+    modeleasy_io::export(&doc, &scene, &dir.join("brazo.glb")).unwrap();
+    let back = importing(&dir, "brazo.glb");
+    (doc, back, dir)
+}
+
+#[test]
+fn imported_skeleton_and_clips_follow_the_op() {
+    let (_, back, _) = imported_arm("esqueleto-escala");
+    // La animación es un clip: no guarda las claves de los huesos.
+    let anim = back.animation("doblar").unwrap();
+    assert_eq!(anim.tracks.len(), 1);
+    assert_eq!(anim.tracks[0].clip.as_deref(), Some("doblar"));
+    assert!(anim.resolved.iter().any(|t| t.bone.as_deref() == Some("b")));
+    assert!(!back.to_json().contains("\"bone\""), "{}", back.to_json());
+    assert!((anim.duration() - 1.0).abs() < 1e-6);
+
+    // Al doblar la escala de la op, huesos y claves la siguen.
+    let mut big = back.clone();
+    let Op::Import { scale, .. } = &mut big.objects[0].ops[0] else { panic!() };
+    *scale = 2.0;
+    modeleasy_geom::import::adopt(&mut big, Some(&back));
+    let (a, b) = (back.objects[0].skeleton.as_ref().unwrap(), big.objects[0].skeleton.as_ref().unwrap());
+    for (x, y) in a.bones.iter().zip(&b.bones) {
+        let (hx, hy) = (glam::DVec3::from(x.head), glam::DVec3::from(y.head));
+        assert!((hx * 2.0 - hy).length() < 1e-5, "{}: {hx} → {hy}", x.name);
+    }
+    for t in [0.0, 0.5, 1.0] {
+        let (a0, c0, lo0, hi0) = posed_surface(&back, "doblar", t);
+        let (a1, c1, lo1, hi1) = posed_surface(&big, "doblar", t);
+        assert!((a1 - 4.0 * a0).abs() / a1 < 1e-5, "t={t}: área {a0} → {a1}");
+        let err = (c0 * 2.0).distance(c1).max((lo0 * 2.0).distance(lo1)).max((hi0 * 2.0).distance(hi1));
+        assert!(err < 1e-4, "t={t}: {c0} → {c1}");
+    }
+
+    // Los clips van al .glb con sus claves: otra vuelta da lo mismo.
+    let dir = temp_dir("esqueleto-escala-2");
+    modeleasy_io::export(&big, &evaluate(&big).unwrap(), &dir.join("grande.glb")).unwrap();
+    let again = importing(&dir, "grande.glb");
+    for t in [0.0, 0.5, 1.0] {
+        let (a0, c0, ..) = posed_surface(&big, "doblar", t);
+        let (a1, c1, ..) = posed_surface(&again, "doblar", t);
+        assert!((a0 - a1).abs() / a0 < 1e-5 && c0.distance(c1) < 1e-4, "t={t}: {c0} → {c1}");
+    }
+
+    // Una pista propia de un hueso manda sobre la del clip.
+    let mut own = back.clone();
+    let mut track = modeleasy_core::Track::new("modelo", Some("b".into()));
+    track.rotation = vec![(0.0, [0.0; 3])];
+    own.animations[0].tracks.push(track);
+    modeleasy_geom::import::refresh(&mut own, None);
+    assert!(own.animations[0].resolved.iter().all(|t| t.bone.as_deref() != Some("b")));
+    let (_, c_own, ..) = posed_surface(&own, "doblar", 1.0);
+    let (_, c_rest, ..) = posed_surface(&own, "doblar", 0.0);
+    let (_, c_clip, ..) = posed_surface(&back, "doblar", 1.0);
+    assert!(c_own.distance(c_clip) > 1e-3 && c_own.distance(c_rest) < 0.06, "{c_own} {c_rest} {c_clip}");
+
+    // Un clip que el archivo no tiene no se acepta.
+    let mut bad = back.clone();
+    bad.animations[0].tracks[0].clip = Some("correr".into());
+    let err = evaluate(&bad).unwrap_err();
+    assert!(err.contains("no existe el clip 'correr'; clips: doblar"), "{err}");
+}
+
+#[test]
+fn rigid_animated_pieces_come_back_from_glb() {
+    // Una base quieta, unas aspas que giran y una punta que se desliza sobre ellas.
+    let doc = Document::from_json(
+        r#"{"name": "molino",
+            "objects": [
+                {"name": "base", "ops": [{"op": "cube", "size": [1, 1, 1], "center": [0, 0.5, 0]}]},
+                {"name": "aspas", "position": [0, 2, 0.6], "ops": [{"op": "cube", "size": [2, 0.2, 0.1]}]},
+                {"name": "punta", "parent": "aspas", "position": [1, 0, 0],
+                 "ops": [{"op": "cube", "size": [0.2, 0.2, 0.2]}]}],
+            "animations": [{"name": "girar", "loop": true, "tracks": [
+                {"object": "aspas", "rotation": [[0, [0, 0, 0]], [1, [0, 0, 90]], [2, [0, 0, 180]]]},
+                {"object": "punta", "position": [[0, [1, 0, 0]], [2, [1.5, 0, 0]]]}]}]}"#,
+    )
+    .unwrap();
+    let scene = evaluate(&doc).unwrap();
+    let dir = temp_dir("piezas-rigidas");
+    modeleasy_io::export(&doc, &scene, &dir.join("molino.glb")).unwrap();
+
+    let mut back = Document::new("importada");
+    back.base_dir = Some(dir.clone());
+    let mut o = Object::new("modelo");
+    o.ops.push(serde_json::from_str(r#"{"op":"import","path":"molino.glb"}"#).unwrap());
+    back.objects.push(o);
+    let notes = modeleasy_geom::import::adopt(&mut back, None);
+    assert!(!notes[0].contains("no se importan"), "{notes:?}");
+    let sk = back.objects[0].skeleton.as_ref().expect("esqueleto");
+    let mut names: Vec<&str> = sk.bones.iter().map(|b| b.name.as_str()).collect();
+    names.sort();
+    assert_eq!(names, ["aspas", "punta", "raiz"]);
+    assert!(back.animation("girar").unwrap().looping);
+    for t in [0.0, 0.3, 1.0, 1.5, 1.9] {
+        let (a0, c0, lo0, hi0) = posed_surface(&doc, "girar", t);
+        let (a1, c1, lo1, hi1) = posed_surface(&back, "girar", t);
+        assert!((a0 - a1).abs() / a0 < 1e-5, "t={t}: área {a0} → {a1}");
+        let err = c0.distance(c1).max(lo0.distance(lo1)).max(hi0.distance(hi1));
+        assert!(err < 1e-4, "t={t}: centro {c0} → {c1}, caja {lo0}..{hi0} → {lo1}..{hi1}");
+    }
+}
+
+#[test]
+fn library_assets_bring_their_rig_and_animations() {
+    let dir = temp_dir("biblioteca-rig");
+    std::fs::create_dir_all(dir.join("lib")).unwrap();
+    let lib_json = |angle: &str| {
+        format!(
+            r#"{{"name": "lib",
+            "objects": [
+                {{"name": "robot", "position": [3, 0, 1], "rotation": [0, 40, 0],
+                 "ops": [{{"op": "cylinder", "radius": 0.1, "height": 2, "segments": 8, "rotation": [0, 0, 90]}},
+                    {{"op": "bisect", "normal": [1, 0, 0]}}],
+                 "skeleton": {{"bones": [
+                    {{"name": "a", "head": [-1, 0, 0], "tail": [0, 0, 0]}},
+                    {{"name": "b", "parent": "a", "head": [0, 0, 0], "tail": [1, 0, 0], "roll": 30}}]}}}},
+                {{"name": "mano", "parent": "robot", "bone": "b", "position": [1.1, 0, 0],
+                 "ops": [{{"op": "cube", "size": [0.2, 0.2, 0.2]}}]}},
+                {{"name": "antena", "parent": "robot", "position": [0, 0.3, 0],
+                 "ops": [{{"op": "cube", "size": [0.05, 0.3, 0.05]}}]}}],
+            "animations": [{{"name": "saludar", "loop": true, "tracks": [
+                {{"object": "robot", "bone": "b", "rotation": [[0, [0, 0, 0]], [1, [0, 0, {angle}]]]}},
+                {{"object": "antena", "interpolation": "smooth", "rotation": [[0, [0, 0, 0]], [1, [30, 0, 0]]]}},
+                {{"object": "robot", "position": [[0, [3, 0, 1]], [1, [4, 0, 1]]]}}]}}]}}"#
+        )
+    };
+    std::fs::write(dir.join("lib/robot.json"), lib_json("60")).unwrap();
+    let mut doc = Document::new("nivel");
+    doc.base_dir = Some(dir.clone());
+    let mut o = Object::new("cosa");
+    o.position = [3.0, 0.0, 1.0];
+    o.rotation = [0.0, 40.0, 0.0];
+    o.ops.push(serde_json::from_str(r#"{"op":"import","path":"lib/robot.json","object":"robot"}"#).unwrap());
+    doc.objects.push(o);
+    let notes = modeleasy_geom::import::adopt(&mut doc, None);
+    assert!(notes[0].contains("claves del propio objeto"), "{notes:?}");
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    let sk = doc.objects[0].skeleton.as_ref().expect("esqueleto");
+    let names: Vec<&str> = sk.bones.iter().map(|b| b.name.as_str()).collect();
+    for want in ["robot", "antena", "a", "b"] {
+        assert!(names.contains(&want), "{names:?}");
+    }
+    assert_eq!(doc.animation("saludar").unwrap().tracks[0].clip.as_deref(), Some("saludar"));
+
+    // Se mueve como en la biblioteca (sin las claves del propio robot).
+    let mut lib = Document::load(dir.join("lib/robot.json")).unwrap();
+    lib.animations[0].tracks.retain(|t| !(t.object == "robot" && t.bone.is_none()));
+    // (en bucle de 1 s: el segundo 1 es el 0)
+    for t in [0.0, 0.25, 0.5, 0.9] {
+        let (a0, c0, lo0, hi0) = posed_surface(&lib, "saludar", t);
+        let (a1, c1, lo1, hi1) = posed_surface(&doc, "saludar", t);
+        assert!((a0 - a1).abs() / a0 < 1e-5, "t={t}: área {a0} → {a1}");
+        let err = c0.distance(c1).max(lo0.distance(lo1)).max(hi0.distance(hi1));
+        assert!(err < 2e-3, "t={t}: centro {c0} → {c1}, caja {lo0}..{hi0} → {lo1}..{hi1}");
+    }
+
+    // Si cambia la biblioteca, la escena la sigue al cargarla.
+    let (_, before, ..) = posed_surface(&doc, "saludar", 0.5);
+    std::fs::write(dir.join("lib/robot.json"), lib_json("120.5")).unwrap();
+    modeleasy_geom::import::refresh(&mut doc, None);
+    let (_, after, ..) = posed_surface(&doc, "saludar", 0.5);
+    assert!(before.distance(after) > 1e-3, "{before} → {after}");
+}

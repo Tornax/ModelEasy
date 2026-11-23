@@ -277,6 +277,8 @@ pub fn track_line(t: &modeleasy_core::Track) -> String {
     if t.rotation_mode == modeleasy_core::RotationMode::Quat {
         interp.push_str(" (quat)");
     }
+    let clip = t.clip.as_ref().map(|c| format!("clip {c}")).into_iter();
+    let channels: Vec<String> = clip.chain(channels).collect();
     format!("{}: {}{interp}", t.target(), channels.join(", "))
 }
 

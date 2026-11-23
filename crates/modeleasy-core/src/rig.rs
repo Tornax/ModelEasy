@@ -563,6 +563,11 @@ pub struct Track {
     /// Pesos de las formas clave del objeto: `{"sonrisa": [[t, peso], ...]}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shapes: BTreeMap<String, Vec<(f64, f64)>>,
+    /// Animación del archivo de las ops import del objeto (pista del objeto):
+    /// mueve sus huesos con las claves del archivo, colocadas como la op. Los
+    /// huesos con pista propia en la animación usan la suya.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip: Option<String>,
 }
 
 impl Track {
@@ -576,6 +581,7 @@ impl Track {
             rotation: Vec::new(),
             scale: Vec::new(),
             shapes: BTreeMap::new(),
+            clip: None,
         }
     }
 
@@ -596,7 +602,9 @@ impl Track {
     }
 
     pub fn is_empty(&self) -> bool {
-        Channel::ALL.iter().all(|c| self.keys(*c).is_empty()) && self.shapes.values().all(Vec::is_empty)
+        Channel::ALL.iter().all(|c| self.keys(*c).is_empty())
+            && self.shapes.values().all(Vec::is_empty)
+            && self.clip.is_none()
     }
 
     /// «personaje» o «personaje/brazo.L».
@@ -623,10 +631,17 @@ impl Track {
 
     pub fn validate(&self) -> Result<(), String> {
         if self.is_empty() {
-            return Err("sin claves (position, rotation, scale o shapes)".into());
+            return Err("sin claves (position, rotation, scale o shapes) ni clip".into());
         }
         if self.bone.is_some() && !self.shapes.is_empty() {
             return Err("shapes va en la pista del objeto, no en la de un hueso".into());
+        }
+        match &self.clip {
+            Some(_) if self.bone.is_some() => {
+                return Err("clip va en la pista del objeto, no en la de un hueso".into())
+            }
+            Some(c) if c.trim().is_empty() => return Err("clip está vacío".into()),
+            _ => {}
         }
         for (name, keys) in &self.shapes {
             let mut last = f64::NEG_INFINITY;
@@ -764,12 +779,15 @@ impl Track {
 }
 
 impl Animation {
-    /// La pista del objeto (o de su hueso), creándola vacía si no existe.
+    /// La pista del objeto (o de su hueso), creándola si no existe: vacía o,
+    /// si un clip ya lo anima, con sus claves (desde ahí son propias).
     pub fn track_mut(&mut self, object: &str, bone: Option<&str>) -> &mut Track {
-        let i = match self.tracks.iter().position(|t| t.object == object && t.bone.as_deref() == bone) {
+        let same = |t: &Track| t.object == object && t.bone.as_deref() == bone;
+        let i = match self.tracks.iter().position(same) {
             Some(i) => i,
             None => {
-                self.tracks.push(Track::new(object, bone.map(str::to_string)));
+                let from_clip = self.resolved.iter().position(same).map(|k| self.resolved.remove(k));
+                self.tracks.push(from_clip.unwrap_or_else(|| Track::new(object, bone.map(str::to_string))));
                 self.tracks.len() - 1
             }
         };
@@ -808,7 +826,7 @@ pub fn slerp_keys(keys: &[Key], interp: Interp, t: f64) -> DQuat {
 }
 
 /// Animación con nombre: un conjunto de pistas que suenan a la vez.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Animation {
     pub name: String,
@@ -818,16 +836,34 @@ pub struct Animation {
     pub looping: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracks: Vec<Track>,
+    /// Pistas de huesos que traen los `clip` (no se guardan: las calcula
+    /// `modeleasy_geom::import::refresh` del archivo importado). Valen como
+    /// las de `tracks`, que mandan si animan lo mismo.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub resolved: Vec<Track>,
+}
+
+/// Las pistas resueltas salen de las demás y de los archivos: no cuentan.
+impl PartialEq for Animation {
+    fn eq(&self, other: &Animation) -> bool {
+        self.name == other.name && self.looping == other.looping && self.tracks == other.tracks
+    }
 }
 
 impl Animation {
     pub fn new(name: impl Into<String>) -> Animation {
-        Animation { name: name.into(), looping: false, tracks: Vec::new() }
+        Animation { name: name.into(), looping: false, tracks: Vec::new(), resolved: Vec::new() }
     }
 
-    /// Duración en segundos (la última clave).
+    /// Las pistas guardadas y las que traen los clips.
+    pub fn all_tracks(&self) -> impl Iterator<Item = &Track> {
+        self.tracks.iter().chain(&self.resolved)
+    }
+
+    /// Duración en segundos (la última clave, también de los clips).
     pub fn duration(&self) -> f64 {
-        self.tracks.iter().map(Track::end).fold(0.0, f64::max)
+        self.all_tracks().map(Track::end).fold(0.0, f64::max)
     }
 
     /// El tiempo de la animación que corresponde a `t` segundos de reproducción:
@@ -844,7 +880,7 @@ impl Animation {
     }
 
     pub fn track(&self, object: &str, bone: Option<&str>) -> Option<&Track> {
-        self.tracks.iter().find(|t| t.object == object && t.bone.as_deref() == bone)
+        self.all_tracks().find(|t| t.object == object && t.bone.as_deref() == bone)
     }
 
     /// Peso de una forma clave de un objeto en el tiempo `t` (ya local).

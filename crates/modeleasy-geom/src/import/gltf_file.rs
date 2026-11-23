@@ -315,6 +315,64 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
             });
         }
     }
+    // Las piezas rígidas animadas (nodos con claves que no son articulaciones
+    // y llevan alguna malla debajo) también son huesos: su reposo, colocado
+    // como la articulación que tengan encima, y sus mallas pegadas a ellos.
+    let mut with_mesh = vec![false; count];
+    for n in file.nodes().filter(|n| n.mesh().is_some()) {
+        let (mut cur, mut steps) = (Some(n.index()), 0);
+        while let Some(i) = cur {
+            if std::mem::replace(&mut with_mesh[i], true) || steps > count {
+                break;
+            }
+            cur = parent_of[i];
+            steps += 1;
+        }
+    }
+    let depth = |node: usize| {
+        let (mut cur, mut d) = (parent_of[node], 0);
+        while let Some(p) = cur {
+            d += 1;
+            if d > count {
+                break;
+            }
+            cur = parent_of[p];
+        }
+        d
+    };
+    let mut animated: Vec<usize> = file
+        .animations()
+        .flat_map(|a| a.channels().collect::<Vec<_>>())
+        .filter(|c| c.target().property() != gltf::animation::Property::MorphTargetWeights)
+        .map(|c| c.target().node().index())
+        .filter(|&n| with_mesh[n] && !joint_of.contains_key(&n))
+        .collect();
+    animated.sort_by_key(|&n| (depth(n), n));
+    animated.dedup();
+    for node in animated {
+        let (mut cur, mut steps, mut above) = (parent_of[node], 0, None);
+        while let Some(i) = cur {
+            if let Some(&j) = joint_of.get(&i) {
+                above = Some(j);
+                break;
+            }
+            cur = parent_of[i];
+            steps += 1;
+            if steps > count {
+                break;
+            }
+        }
+        let bind = match above {
+            Some(j) => binds[j] * world[joint_nodes[j]].inverse() * world[node],
+            None => world[node],
+        };
+        joint_of.insert(node, joint_nodes.len());
+        joint_nodes.push(node);
+        binds.push(bind);
+    }
+    // Con huesos, lo que no cuelga de ninguno va a una raíz quieta (si no,
+    // los pesos lo repartirían entre los huesos cercanos).
+    let spare_root = (!joint_nodes.is_empty()).then_some(joint_nodes.len());
     // La articulación más cercana por encima de un nodo (él incluido).
     let joint_above = |node: usize| -> Option<usize> {
         let (mut cur, mut steps) = (Some(node), 0);
@@ -392,7 +450,7 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
             Some(j) => binds[j] * world[joint_nodes[j]].inverse() * world[node.index()],
             None => world[node.index()],
         };
-        let anchor = anchor.map(|j| j as u16);
+        let anchor = anchor.or(spare_root).map(|j| j as u16);
         let targets = mesh.primitives().map(|p| p.morph_targets().count()).max().unwrap_or(0);
         let ids: Vec<usize> = morph_ids(&mesh, &node, &part, targets, &mut morphs);
         if !ids.is_empty() {
@@ -579,9 +637,30 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
                     DVec3::from(s.map(f64::from)),
                 ),
                 deform: false,
+                tail: None,
             }
         })
         .collect();
+    if let Some(r) = spare_root {
+        if weights.iter().flatten().any(|&(j, x)| j as usize == r && x > 0.0) {
+            let mut name = "raiz".to_string();
+            for k in 2.. {
+                if !names.contains(&name) {
+                    break;
+                }
+                name = format!("raiz_{k}");
+            }
+            joints.push(FileJoint {
+                name,
+                parent: None,
+                bind: DMat4::IDENTITY,
+                base: DMat4::IDENTITY,
+                local: (DVec3::ZERO, DQuat::IDENTITY, DVec3::ONE),
+                deform: false,
+                tail: None,
+            });
+        }
+    }
     for w in &weights {
         for &(j, x) in w {
             if x > 0.0 {

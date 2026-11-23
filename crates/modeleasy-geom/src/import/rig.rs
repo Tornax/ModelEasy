@@ -33,6 +33,9 @@ pub struct FileJoint {
     pub local: (DVec3, DQuat, DVec3),
     /// Algún vértice lleva peso de ella.
     pub deform: bool,
+    /// Punta del hueso en el mundo del archivo, si la sabe (las escenas .json);
+    /// si no, se busca hacia el hijo que sigue su eje Y.
+    pub tail: Option<DVec3>,
 }
 
 /// Claves de un canal de una articulación (las cúbicas ya muestreadas).
@@ -144,8 +147,11 @@ impl FileRig {
                 .map(|d| (d.normalize().dot(axis), d))
                 .collect();
             let best = near.iter().copied().max_by(|a, b| a.0.total_cmp(&b.0));
-            let tail = match best {
-                Some((dot, d)) if dot > 0.7 || near.len() == 1 => h + d,
+            let tail = match (self.joints[i].tail, best) {
+                (Some(t), _) if (place.transform_point3(t) - h).length() > size * 1e-4 => {
+                    place.transform_point3(t)
+                }
+                (_, Some((dot, d))) if dot > 0.7 || near.len() == 1 => h + d,
                 _ => {
                     let len = match (near.is_empty(), self.joints[i].parent) {
                         (false, _) => near.iter().map(|e| e.1.length()).sum::<f64>() / near.len() as f64,

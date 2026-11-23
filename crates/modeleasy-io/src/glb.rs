@@ -1296,7 +1296,7 @@ fn bone_rest_rotations(doc: &Document, index: usize) -> Vec<glam::DQuat> {
         .iter()
         .map(|b| {
             let stretched = b.roll.is_none()
-                && doc.animations.iter().flat_map(|a| &a.tracks).any(|t| {
+                && doc.animations.iter().flat_map(|a| a.all_tracks()).any(|t| {
                     t.object == o.name
                         && t.bone.as_deref() == Some(b.name.as_str())
                         && t.scale.iter().any(|k| (k.1[0] - k.1[1]).abs() > 1e-9 || (k.1[0] - k.1[2]).abs() > 1e-9)
@@ -1364,7 +1364,7 @@ fn write_animations(
         let mut ik_bones: HashMap<usize, Vec<usize>> = HashMap::new();
         for (index, o) in doc.objects.iter().enumerate() {
             let Some(sk) = doc.skeleton_of(index) else { continue };
-            if !targets.joints.contains_key(&index) || !anim.tracks.iter().any(|t| t.object == o.name && t.bone.is_some()) {
+            if !targets.joints.contains_key(&index) || !anim.all_tracks().any(|t| t.object == o.name && t.bone.is_some()) {
                 continue;
             }
             let mut bones: Vec<usize> = sk.ik.iter().flat_map(|ik| sk.ik_chain(ik)).collect();
@@ -1375,7 +1375,7 @@ fn write_animations(
                 ik_bones.insert(index, bones);
             }
         }
-        for track in &anim.tracks {
+        for track in anim.all_tracks() {
             let Some(index) = doc.object_index(&track.object) else { continue };
             let step = track.interpolation == modeleasy_core::Interp::Step;
             // Pesos de las formas clave: todos los de la malla en cada clave
@@ -1514,8 +1514,7 @@ fn write_animations(
             };
             let name = &doc.objects[index].name;
             let mut times: Vec<f64> = anim
-                .tracks
-                .iter()
+                .all_tracks()
                 .filter(|t| t.object == *name)
                 .flat_map(|t| Channel::ALL.iter().flat_map(|c| t.keys(*c).iter().map(|k| k.0)))
                 .chain([0.0])

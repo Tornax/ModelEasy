@@ -71,7 +71,10 @@ impl SceneFile {
         let mut file = SceneFile::empty();
         file.disk = stamp(&path);
         match Document::load(&path) {
-            Ok(doc) => file.doc = Some(doc),
+            Ok(mut doc) => {
+                modeleasy_geom::import::refresh(&mut doc, None);
+                file.doc = Some(doc);
+            }
             Err(e) => file.load_error = Some(format!("{}: {e}", path.display())),
         }
         file.path = Some(path);
@@ -222,6 +225,10 @@ impl SceneFile {
         if changed.is_empty() {
             return None;
         }
+        // Los huesos y clips siguen al archivo.
+        if let Some(doc) = self.doc.as_mut() {
+            modeleasy_geom::import::refresh(doc, None);
+        }
         self.revision += 1;
         Some(format!("Recargado: cambió {}", changed.join(", ")))
     }
@@ -257,7 +264,8 @@ impl SceneFile {
             return Some(format!("{} ya no existe", path.display()));
         }
         match Document::load(&path) {
-            Ok(doc) => {
+            Ok(mut doc) => {
+                modeleasy_geom::import::refresh(&mut doc, None);
                 let had_error = self.load_error.take().is_some();
                 if self.doc.as_ref() == Some(&doc) {
                     self.dirty = false;

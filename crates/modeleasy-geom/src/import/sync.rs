@@ -1,0 +1,248 @@
+//! Lo que las ops import derivan en la escena, recalculado cada vez que se
+//! carga o se edita: el esqueleto del objeto (los huesos del archivo,
+//! colocados como la op en ese momento) y las pistas de huesos de cada
+//! `clip` (las animaciones del archivo con la misma colocación). Así, cambiar
+//! la escala o el giro de la op, o el archivo, mueve también los huesos y sus
+//! animaciones.
+//!
+//! Los huesos derivados se guardan en el `skeleton` del objeto (se ven y se
+//! nombran como los demás); los que no vienen del archivo, `weights`,
+//! `assign` e `ik` son del usuario y se conservan. Las pistas de los clips no
+//! se guardan (`Animation::resolved`).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use modeleasy_core::{Animation, Document, Op, Skeleton, WeightMode};
+
+use super::{file_stamp, load_shaped, placement, Shape, Stamp};
+
+/// El esqueleto y las animaciones de un archivo con una colocación (las
+/// pistas, sin objeto).
+pub(crate) struct Built {
+    pub skeleton: Skeleton,
+    pub animations: Vec<Animation>,
+}
+
+type BuildKey = (PathBuf, Option<String>, [u64; 9]);
+
+/// Esqueleto y animaciones de la op import `op`, si su archivo tiene huesos
+/// (guardados por versión del archivo y colocación: la interfaz lo pide en
+/// cada edición).
+pub(crate) fn built(doc: &Document, op: &Op) -> Option<Arc<Built>> {
+    let Op::Import { path, object, merge, quads, scale, center, rotation, .. } = op else {
+        return None;
+    };
+    let file = doc.asset_path(path);
+    let st: Stamp = file_stamp(&file)?;
+    let bits = [
+        *merge as u64,
+        quads.to_bits(),
+        scale.to_bits(),
+        center[0].to_bits(),
+        center[1].to_bits(),
+        center[2].to_bits(),
+        rotation[0].to_bits(),
+        rotation[1].to_bits(),
+        rotation[2].to_bits(),
+    ];
+    let key: BuildKey = (file.clone(), object.clone(), bits);
+    type Cache = Mutex<HashMap<BuildKey, (Stamp, Option<Arc<Built>>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((s, b)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if *s == st {
+            return b.clone();
+        }
+    }
+    let shape = Shape { merge: *merge, quads: *quads };
+    let data = load_shaped(&file, object.as_deref(), shape).ok()?;
+    let out = data.rig.as_ref().filter(|r| r.joints.len() <= modeleasy_core::rig::MAX_BONES).map(|rig| {
+        let (skeleton, animations) = rig.build(placement(*scale, *center, *rotation), "");
+        Arc::new(Built { skeleton, animations })
+    });
+    let mut c = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if c.len() >= 64 {
+        c.clear();
+    }
+    c.insert(key, (st, out.clone()));
+    out
+}
+
+/// Lo que derivan las ops import del objeto `i` (en su orden).
+fn builds_of(doc: &Document, i: usize) -> Vec<Arc<Built>> {
+    doc.objects[i].ops.iter().filter_map(|op| built(doc, op)).collect()
+}
+
+/// Nombres de los huesos que trae `builds` (sin repetir: el primero manda).
+fn bone_names(builds: &[Arc<Built>]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for b in builds {
+        for bone in &b.skeleton.bones {
+            if !out.contains(&bone.name) {
+                out.push(bone.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Pone al día lo que derivan las ops import: los huesos de cada objeto y las
+/// pistas de los clips. Con `before` (la escena antes de editarla) también
+/// quita los huesos que traía una versión anterior de la op y ya no.
+pub fn refresh(doc: &mut Document, before: Option<&Document>) {
+    let mut builds: HashMap<usize, Vec<Arc<Built>>> = HashMap::new();
+    for i in 0..doc.objects.len() {
+        if doc.objects[i].instance_of.is_some() {
+            continue;
+        }
+        let own = builds_of(doc, i);
+        // Huesos que derivaba la op antes del cambio.
+        let old: Vec<String> = before
+            .and_then(|b| {
+                let j = b.object_index(&doc.objects[i].name)?;
+                (b.objects[j].ops != doc.objects[i].ops).then(|| bone_names(&builds_of(b, j)))
+            })
+            .unwrap_or_default();
+        if own.is_empty() && old.is_empty() {
+            continue;
+        }
+        sync_skeleton(doc, i, &own, &old);
+        builds.insert(i, own);
+    }
+    resolve_clips(doc, &builds);
+}
+
+/// Los huesos del archivo delante; después, los del usuario (los que no
+/// vienen del archivo ni venían de la versión anterior de la op).
+fn sync_skeleton(doc: &mut Document, i: usize, builds: &[Arc<Built>], old: &[String]) {
+    let o = &mut doc.objects[i];
+    let mut bones: Vec<modeleasy_core::Bone> = Vec::new();
+    for b in builds {
+        for bone in &b.skeleton.bones {
+            if bones.iter().any(|x| x.name == bone.name) {
+                continue;
+            }
+            let mut bone = bone.clone();
+            // Los segmentos de giro los pone el usuario.
+            if let Some(prev) = o.skeleton.as_ref().and_then(|s| s.bone(&bone.name)) {
+                bone.twist_segments = prev.twist_segments;
+            }
+            bones.push(bone);
+        }
+    }
+    let derived = bones.len();
+    match &mut o.skeleton {
+        None if derived == 0 => {}
+        None => {
+            o.skeleton =
+                Some(Skeleton { bones, weights: WeightMode::Imported, assign: Vec::new(), ik: Vec::new() });
+        }
+        Some(sk) => {
+            let names: Vec<String> = bones.iter().map(|b| b.name.clone()).collect();
+            let user = sk.bones.iter().filter(|b| !names.contains(&b.name) && !old.contains(&b.name));
+            bones.extend(user.cloned());
+            if bones.is_empty() && sk.weights == WeightMode::Imported {
+                o.skeleton = None;
+            } else if sk.bones != bones {
+                sk.bones = bones;
+            }
+        }
+    }
+}
+
+/// El objeto cuya malla (y ops import) usa `i`: él o su original.
+fn source_of(doc: &Document, i: usize) -> usize {
+    match &doc.objects[i].instance_of {
+        Some(s) => doc.object_index(s).unwrap_or(i),
+        None => i,
+    }
+}
+
+/// Las pistas de huesos de cada clip (las que la animación no anima ya).
+fn resolve_clips(doc: &mut Document, builds: &HashMap<usize, Vec<Arc<Built>>>) {
+    let mut all: Vec<Vec<modeleasy_core::Track>> = Vec::with_capacity(doc.animations.len());
+    for a in &doc.animations {
+        let mut out: Vec<modeleasy_core::Track> = Vec::new();
+        for t in a.tracks.iter().filter(|t| t.bone.is_none()) {
+            let (Some(clip), Some(i)) = (&t.clip, doc.object_index(&t.object)) else {
+                continue;
+            };
+            let Some(list) = builds.get(&source_of(doc, i)) else { continue };
+            let sk = doc.skeleton_of(i);
+            for b in list {
+                let Some(fa) = b.animations.iter().find(|x| &x.name == clip) else { continue };
+                for tr in &fa.tracks {
+                    let bone = tr.bone.as_deref();
+                    let taken = |u: &modeleasy_core::Track| u.object == t.object && u.bone.as_deref() == bone;
+                    if a.tracks.iter().any(taken)
+                        || out.iter().any(taken)
+                        || bone.is_none_or(|n| sk.is_none_or(|s| s.bone(n).is_none()))
+                    {
+                        continue;
+                    }
+                    let mut tr = tr.clone();
+                    tr.object = t.object.clone();
+                    out.push(tr);
+                }
+            }
+        }
+        all.push(out);
+    }
+    for (a, out) in doc.animations.iter_mut().zip(all) {
+        a.resolved = out;
+    }
+}
+
+/// Huesos que traen las ops import del objeto `i` (o de su original).
+pub fn imported_bones(doc: &Document, i: usize) -> Vec<String> {
+    bone_names(&builds_of(doc, source_of(doc, i)))
+}
+
+/// Animaciones que ofrecen las ops import del objeto `i` (o de su original).
+pub fn clips_of(doc: &Document, i: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for b in builds_of(doc, source_of(doc, i)) {
+        for a in &b.animations {
+            if !out.contains(&a.name) {
+                out.push(a.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Los clips que no existen en los archivos de sus objetos. Un archivo que
+/// no se puede leer no se cuenta aquí (lo dice la evaluación de su malla).
+pub fn clip_problems(doc: &Document) -> Vec<String> {
+    let mut out = Vec::new();
+    for a in &doc.animations {
+        for t in &a.tracks {
+            let (Some(clip), Some(i)) = (&t.clip, doc.object_index(&t.object)) else {
+                continue;
+            };
+            let src = source_of(doc, i);
+            let imports: Vec<&Op> =
+                doc.objects[src].ops.iter().filter(|op| matches!(op, Op::Import { .. })).collect();
+            let readable = imports.iter().any(|op| match op {
+                Op::Import { path, .. } => file_stamp(&doc.asset_path(path)).is_some(),
+                _ => false,
+            });
+            let who = format!("animación '{}': pista de '{}'", a.name, t.object);
+            if imports.is_empty() {
+                out.push(format!("{who}: clip necesita una op import en el objeto"));
+            } else if readable {
+                let names = clips_of(doc, i);
+                if !names.contains(clip) {
+                    out.push(if names.is_empty() {
+                        format!("{who}: el archivo no tiene animaciones de huesos ni piezas ('{clip}')")
+                    } else {
+                        format!("{who}: no existe el clip '{clip}'; clips: {}", names.join(", "))
+                    });
+                }
+            }
+        }
+    }
+    out
+}

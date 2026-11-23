@@ -7,7 +7,8 @@
 //! las caras sin material reciben el de su objeto y los materiales llegan
 //! completos (con sus texturas procedurales). Las formas clave llegan como
 //! las de un glTF: la malla base, sus desplazamientos y las pistas `shapes`
-//! de las animaciones.
+//! de las animaciones; los esqueletos, los hijos animados y los objetos
+//! pegados a huesos, como un esqueleto del archivo (`scene_rig`).
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -37,10 +38,8 @@ impl Drop for Opened {
     }
 }
 
-/// Evalúa para importarlo el objeto `object` de la escena `doc`, leída de
-/// `path` (con sus hijos visibles; None = todo lo visible), cortando los
-/// ciclos de import.
-fn evaluated(path: &Path, doc: &Document, object: Option<&str>) -> Result<EvaluatedScene, String> {
+/// Hace `f` con la escena `path` abierta, cortando los ciclos de import.
+fn opened<T>(path: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if OPEN.with(|o| o.borrow().contains(&key)) {
         return Err("se importa a sí misma (ciclo de ops import entre escenas)".into());
@@ -50,13 +49,29 @@ fn evaluated(path: &Path, doc: &Document, object: Option<&str>) -> Result<Evalua
     }
     OPEN.with(|o| o.borrow_mut().push(key));
     let _open = Opened;
-    crate::eval::evaluate_meshes(doc, &included(doc, object)?)
+    f()
+}
+
+/// Lee una escena con lo que derivan sus import (huesos y clips) al día.
+fn load_scene(path: &Path) -> Result<Document, String> {
+    let mut doc = Document::load(path)?;
+    opened(path, || {
+        super::refresh(&mut doc, None);
+        Ok(())
+    })?;
+    Ok(doc)
+}
+
+/// Evalúa para importarlo el objeto `object` de la escena `doc`, leída de
+/// `path` (con sus hijos visibles; None = todo lo visible).
+fn evaluated(path: &Path, doc: &Document, object: Option<&str>) -> Result<EvaluatedScene, String> {
+    opened(path, || crate::eval::evaluate_meshes(doc, &included(doc, object)?))
 }
 
 pub(crate) fn read(path: &Path, object: Option<&str>) -> Result<Imported, String> {
-    let doc = Document::load(path)?;
+    let doc = load_scene(path)?;
     let scene = evaluated(path, &doc, object)?;
-    part(&doc, &scene, object)
+    opened(path, || part(&doc, &scene, object))
 }
 
 /// Los objetos que trae importar `object` (él, el primero, y sus hijos
@@ -90,6 +105,7 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
     let mut mesh = Mesh::new();
     let mut pieces = Vec::new();
     let mut notes = Vec::new();
+    let mut offsets = Vec::new();
     // Formas clave: las del mismo nombre en varios objetos son una sola.
     let mut morphs: Vec<FileMorph> = Vec::new();
     for e in &evaluated {
@@ -115,6 +131,7 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
         m.transform(to_import);
         m.shift_groups(&mesh);
         let offset = mesh.positions.len();
+        offsets.push(offset);
         mesh.append(&m);
         if let Some(shapes) = &e.shapes {
             for (k, name) in shapes.names.iter().enumerate() {
@@ -132,9 +149,6 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
         }
         pieces.push(piece);
         let src = &doc.objects[e.mesh_source];
-        if src.skeleton.is_some() {
-            notes.push("sin esqueleto (malla en reposo)".to_string());
-        }
         if src.bake.is_some() || src.lod.is_some() || src.collision.is_some() {
             notes.push("sin bake, lod ni collision (van en el objeto que importa)".to_string());
         }
@@ -144,13 +158,8 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
     }
     let names: Vec<&str> = evaluated.iter().map(|e| e.name.as_str()).collect();
     let morph_animations = shape_animations(doc, &names, &morphs, &mut notes);
-    let moves = doc.animations.iter().flat_map(|a| &a.tracks).any(|t| {
-        names.contains(&t.object.as_str())
-            && (t.bone.is_some() || !t.position.is_empty() || !t.rotation.is_empty() || !t.scale.is_empty())
-    });
-    if moves {
-        notes.push("sin animaciones de objetos ni huesos (solo los pesos de las formas clave)".to_string());
-    }
+    let root = object.map(|_| included[0]);
+    let rig = super::scene_rig::scene_rig(doc, &included, &evaluated, &offsets, root, &mut notes)?;
     let materials = mesh
         .material_names
         .iter()
@@ -161,7 +170,7 @@ pub fn part(doc: &Document, scene: &EvaluatedScene, object: Option<&str>) -> Res
     }
     notes.sort();
     notes.dedup();
-    Ok(Imported { mesh, materials, notes, pieces, morphs, morph_animations, ..Imported::default() })
+    Ok(Imported { mesh, materials, notes, pieces, morphs, morph_animations, rig, ..Imported::default() })
 }
 
 /// Las pistas `shapes` de los objetos `names` en cada animación de la
@@ -314,13 +323,16 @@ pub fn catalog(dir: &Path) -> Result<Vec<Asset>, String> {
             continue;
         }
         if scene.as_ref().is_none_or(|(f, _, _)| *f != file) {
-            scene = Some((file.clone(), st, Document::load(&file)));
+            scene = Some((file.clone(), st, load_scene(&file)));
         }
         let (_, st, doc) = scene.as_ref().expect("escena leída");
         let data = doc
             .as_ref()
             .map_err(String::clone)
-            .and_then(|d| part(d, &evaluated(&file, d, Some(&name))?, Some(&name)))
+            .and_then(|d| {
+                let scene = evaluated(&file, d, Some(&name))?;
+                opened(&file, || part(d, &scene, Some(&name)))
+            })
             .map(Arc::new)
             .map_err(|e| format!("{}: {e}", file.display()));
         if let (Ok(data), Some(st)) = (&data, st) {

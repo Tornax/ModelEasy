@@ -98,6 +98,14 @@ pub struct KeyDrag {
 }
 
 /// Una fila de la línea de tiempo: un objeto o uno de sus huesos.
+/// Nombre de la fila de una pista: «robot» o «robot · clip andar».
+fn track_label(t: &Track) -> String {
+    match &t.clip {
+        Some(c) => format!("{} · clip {c}", t.target()),
+        None => t.target(),
+    }
+}
+
 struct Row {
     object: String,
     bone: Option<String>,
@@ -366,9 +374,10 @@ impl ModelEasyApp {
         let doc = self.file.doc.as_ref();
         let selected = self.selected.as_deref().and_then(|n| Some((n, doc?.object_index(n)?)));
         let Some((name, index)) = selected else {
-            return a.tracks.iter().map(|t| row(&t.object, t.bone.as_deref(), t.target())).collect();
+            return a.tracks.iter().map(|t| row(&t.object, t.bone.as_deref(), track_label(t))).collect();
         };
-        let mut rows = vec![row(name, None, name.to_string())];
+        let own = a.tracks.iter().find(|t| t.object == name && t.bone.is_none());
+        let mut rows = vec![row(name, None, own.map_or_else(|| name.to_string(), track_label))];
         let picked = self.valid_bone();
         if let Some(sk) = doc.and_then(|d| d.skeleton_of(index)) {
             for i in sk.order() {

@@ -208,7 +208,10 @@ fn sample_times(anim: &modeleasy_core::Animation, n: usize) -> Vec<f64> {
 }
 
 fn load(path: &Path) -> Result<Document, String> {
-    Document::load(path).map_err(|e| format!("{}: {e}", path.display()))
+    let mut doc = Document::load(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Los huesos y clips de los import, al día con sus archivos.
+    modeleasy_geom::import::refresh(&mut doc, None);
+    Ok(doc)
 }
 
 /// Ruta de `target` para la escena de la carpeta `base`: relativa si está

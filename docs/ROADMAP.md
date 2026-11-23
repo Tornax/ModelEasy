@@ -1,13 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-23.** Última tarea: Fase 10 c), caras con agujeros (`Face::holes`,
-contornos interiores que se triangulan solo al pintar o exportar). `boolean`
-deja una sola cara agujereada (sin `max_aspect` ni `refine`), `bisect` tapa un
-tubo con un anillo y las ops que no entienden agujeros parten antes la cara.
+**2026-11-23.** Última tarea: Fase 10 d), `import` como sub-escena. Los huesos
+del archivo se derivan de la op en cada carga y edición (`import::refresh`) y
+sus animaciones son pistas `clip` que se resuelven sin guardar claves; las
+piezas rígidas animadas de glTF y los objetos de la biblioteca (esqueletos,
+hijos animados, objetos pegados a huesos) llegan como huesos.
 
-**Siguiente:** Fase 10 d), `import` como sub-escena. Siguen sin ejecutar los
-tests de motores (9.5).
+**Siguiente:** Fase 10 e), pila de restricciones en el rig. Siguen sin
+ejecutar los tests de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -49,6 +50,8 @@ diario completo que había aquí).
   `shade`, en el `import` de archivos y en la biblioteca.
 - **Fase 10 c):** caras con agujeros en `boolean`, `bisect` e `import`; fuera
   `max_aspect` y el refinado (se ignora al cargar escenas viejas).
+- **Fase 10 d):** esqueleto derivado de la op `import`, pistas `clip`, piezas
+  rígidas animadas de glTF y rig de la biblioteca.
 
 ## Pendiente
 
@@ -65,10 +68,7 @@ diario completo que había aquí).
 **Fase 10, reestructuración contra las limitaciones** (orden recomendado)
 - [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
   por vértice (deformar con caída, grafo de nodos) y `assign` como op que
-  marca caras (con d), en vez de selecciones en el esqueleto).
-- [ ] d) `import` como sub-escena (el archivo se expande en objetos propios):
-  animaciones de piezas rígidas, luces, esqueletos y animaciones de la
-  biblioteca, y el esqueleto derivado siempre de la op (no fijado al añadirla).
+  marca caras, en vez de selecciones en el esqueleto).
 - [ ] e) Pila de restricciones en el rig: IK con peso y límites que se puede
   apagar en una animación, copiar giro, mirar a un objeto; el gizmo en pose
   mueve el objetivo de la IK.
@@ -231,14 +231,17 @@ diario completo que había aquí).
   `.glb` se muestrean a 30 fps (con `rotation_mode: quat`, slerp y claves tal
   cual, salvo `smooth`, que se muestrea); con target godot, las animaciones en
   bucle cambian de nombre (`-loop`).
-- `import` no trae luces ni animaciones de nodos que no son huesos (las piezas
-  rígidas animadas sin esqueleto llegan quietas), ni cámaras ortográficas; una
-  cámara llega sin giro sobre su eje y mirando a un punto a la distancia del
-  centro del modelo. Las formas clave del glTF llegan como pesos `morphs` de la
-  op. El esqueleto se crea al añadir la op con su `scale`, `center` y
-  `rotation` de ese momento: cambiarlos después mueve la malla pero no los
-  huesos (vuelve a añadir la op), y un objeto que ya tiene esqueleto se queda
-  con el suyo. Los pesos `imported` van por nombre de hueso (renombrar un
+- `import` no trae luces (la escena no tiene más luz que el entorno) ni cámaras
+  ortográficas; una cámara llega sin giro sobre su eje y mirando a un punto a
+  la distancia del centro del modelo. Las formas clave del glTF llegan como
+  pesos `morphs` de la op. Los huesos del archivo (y las piezas rígidas
+  animadas, como huesos; lo que no cuelga de ninguno, de una `raiz` quieta) se
+  rehacen desde la op al cargar y al editar: sus cambios a mano se pierden
+  (salvo `twist_segments`) y renombrar uno lo duplica; los del usuario, `ik` y
+  `assign` se quedan. Cada animación del archivo es una pista `clip` del
+  objeto: empieza en 0 a su velocidad, y la pista propia de un hueso manda
+  (poner una clave a un hueso del clip copia sus claves a una pista propia).
+  Los pesos `imported` van por nombre de hueso (renombrar un
   hueso pasa sus vértices al calor) y con 4 huesos por vértice (JOINTS_0). La
   escala no uniforme animada es exacta en los ejes de la pose de enlace de cada
   articulación. El sombreado llega en las caras: grupos de suavizado donde
@@ -251,9 +254,12 @@ diario completo que había aquí).
   del archivo tal cual).
 - `import` de una escena `.json` (biblioteca) trae la malla en reposo con sus
   formas clave (las del mismo nombre en varios objetos se juntan, con un solo
-  peso y la pista del primero que la anime): sin esqueletos, animaciones de
-  objetos ni huesos, `bake`, `lod` ni `collision` del original (el sombreado
-  de cada objeto sí, en sus caras). Evalúa solo el objeto, sus hijos visibles y sus
+  peso y la pista del primero que la anime) y, como huesos, los de sus
+  esqueletos, los hijos con claves y lo pegado a huesos: sus animaciones se
+  muestrean a 30 fps con la pose completa (IK incluida; las claves a saltos se
+  suavizan entre muestras), sin las claves del propio objeto. Sin `bake`,
+  `lod` ni `collision` del original (el sombreado de cada objeto sí, en sus
+  caras). Evalúa solo el objeto, sus hijos visibles y sus
   herramientas. Las miniaturas y el catálogo de `library` evalúan cada objeto
   de la carpeta (la primera vez; después, de la caché).
 - Pesos `voxel`: vóxeles de 1/160 del lado mayor (fijo), así que dedos o

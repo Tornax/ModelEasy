@@ -149,6 +149,7 @@ pub fn isolate(doc: &Document, scene: &EvaluatedScene, name: &str) -> Result<(Do
     }
     for a in &mut out.animations {
         a.tracks.retain(|t| keep.contains(&t.object.as_str()));
+        a.resolved.retain(|t| keep.contains(&t.object.as_str()));
     }
     out.animations.retain(|a| !a.tracks.is_empty());
 

@@ -7,17 +7,21 @@
 //! triángulos coplanarios en polígonos y deduce de las normales del archivo
 //! el ángulo de suavizado. Los archivos leídos se guardan en una caché por
 //! fecha y tamaño (de la escena y de lo que ella importa), así que reevaluar
-//! la escena no los vuelve a leer.
+//! la escena no los vuelve a leer. Los huesos y las animaciones del archivo
+//! no se copian a la escena tal cual: se derivan de la op cada vez (`sync`).
 
 mod gltf_file;
 mod obj;
 mod rig;
 mod scene;
+mod scene_rig;
 mod stl;
+mod sync;
 
 pub use rig::{FileAnimation, FileCamera, FileChannel, FileJoint, FileRig};
 
 pub use scene::{assets_of, catalog, entries, part, Asset, EXTENSIONS};
+pub use sync::{clip_problems, clips_of, imported_bones, refresh};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
@@ -549,7 +553,7 @@ pub fn adopt(doc: &mut Document, before: Option<&Document>) -> Vec<String> {
             }
             let mut animations = Vec::new();
             if let Some(rig) = &data.rig {
-                text += &adopt_rig(doc, i, rig, place, &mut animations);
+                text += &adopt_clips(doc, i, rig, &mut animations);
             }
             if !data.morphs.is_empty() {
                 text += &adopt_morphs(doc, i, k, &data, &animations);
@@ -561,6 +565,7 @@ pub fn adopt(doc: &mut Document, before: Option<&Document>) -> Vec<String> {
             notes.push(text);
         }
     }
+    refresh(doc, before);
     notes
 }
 
@@ -582,20 +587,11 @@ fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     name
 }
 
-/// Pone al objeto `i` el esqueleto del archivo (con `weights: imported`) y
-/// añade sus animaciones (en `added`, el nombre en el archivo y en la
-/// escena); devuelve lo que añadir a la nota.
-fn adopt_rig(
-    doc: &mut Document,
-    i: usize,
-    rig: &FileRig,
-    place: DMat4,
-    names: &mut Vec<(String, String)>,
-) -> String {
-    if doc.objects[i].skeleton.is_some() {
-        return "; el objeto ya tiene esqueleto: no se importan los huesos ni las animaciones del archivo"
-            .into();
-    }
+/// Las animaciones del esqueleto del archivo (y de sus piezas animadas): una
+/// animación de la escena por cada una, con una pista `clip` del objeto `i`
+/// (en `names`, el nombre en el archivo y en la escena). Los huesos los pone
+/// `refresh`. Devuelve lo que añadir a la nota.
+fn adopt_clips(doc: &mut Document, i: usize, rig: &FileRig, names: &mut Vec<(String, String)>) -> String {
     if rig.joints.len() > modeleasy_core::rig::MAX_BONES {
         return format!(
             "; el esqueleto tiene {} huesos (más de {}): no se importa",
@@ -604,24 +600,29 @@ fn adopt_rig(
         );
     }
     let object = doc.objects[i].name.clone();
-    let (skeleton, animations) = rig.build(place, &object);
-    let mut text = format!("; esqueleto de {} huesos (weights imported)", skeleton.bones.len());
-    doc.objects[i].skeleton = Some(skeleton);
+    let mut text = match &doc.objects[i].skeleton {
+        Some(_) => format!("; {} huesos del archivo junto a los del objeto", rig.joints.len()),
+        None => format!("; esqueleto de {} huesos (weights imported)", rig.joints.len()),
+    };
     let mut added = Vec::new();
-    for mut a in animations {
-        let file_name = a.name.clone();
-        a.name = free_name(&a.name, |n| doc.animation(n).is_some());
-        names.push((file_name, a.name.clone()));
+    for fa in &rig.animations {
+        let mut a = modeleasy_core::Animation::new(free_name(&fa.name, |n| doc.animation(n).is_some()));
+        a.looping = fa.looping;
+        let mut track = modeleasy_core::Track::new(object.clone(), None);
+        track.clip = Some(fa.name.clone());
+        a.tracks.push(track);
+        names.push((fa.name.clone(), a.name.clone()));
+        let end = fa.channels.iter().filter_map(|c| c.times.last()).fold(0.0f64, |m, t| m.max(*t));
         added.push(format!(
             "{} ({} s{})",
             a.name,
-            crate::report::fmt_num(a.duration()),
+            crate::report::fmt_num((end * 1e3).round() / 1e3),
             if a.looping { ", bucle" } else { "" }
         ));
         doc.animations.push(a);
     }
     if !added.is_empty() {
-        text += &format!("; animaciones: {}", added.join(", "));
+        text += &format!("; animaciones (clip): {}", added.join(", "));
     }
     text
 }

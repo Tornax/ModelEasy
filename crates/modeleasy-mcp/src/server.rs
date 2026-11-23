@@ -34,7 +34,7 @@ añaden las etiquetas que pidas: selecciona por etiqueta, normal o caja, nunca p
 encajes, añade la pieza que hace de herramienta con una etiqueta y usa boolean. Para retocar un modelo hecho \
 fuera (.glb, .gltf, .obj, .stl), empieza con la op import: sus piezas llegan etiquetadas con su nombre. \
 BIBLIOTECA: los objetos de otras escenas .json se reutilizan con import (path y object; siguen los cambios \
-del original y traen sus materiales); library lista los de una carpeta con medidas y miniaturas.
+del original y traen sus materiales, huesos y animaciones); library lista los de una carpeta con medidas y miniaturas.
 
 Convenciones: metros, Y arriba, el frente del modelo mira a +Z. Apoya los objetos en y=0 y usa medidas reales \
 (una silla mide ~0.9 m, una puerta ~2 m).
@@ -102,8 +102,8 @@ arriba (con distinto número de puntos), smooth=false, segments=8, caps=true} un
 del mismo nombre: rename lo usa si es igual y si no crea roble_2; reuse, siempre el de la escena), morphs ({forma \
 del archivo: peso})} \
 malla editable con UV, colores y materiales (los de una escena, completos); cada pieza (nodo, objeto), etiquetada con su \
-nombre; sigue los cambios del archivo. Un .glb/.gltf con piel da al objeto su skeleton (weights imported) y sus \
-animaciones; sus morph targets (y las formas clave de una escena), shape_keys (params que cambian morphs) con sus animaciones; sus cámaras van a la escena. library lista los assets de una carpeta."),
+nombre; sigue los cambios del archivo. Sus huesos y piezas animadas (glTF o escena) dan al objeto su skeleton \
+(weights imported; se rehacen con la op) y cada animación, una con pista clip; sus morph targets (y las formas clave de una escena), shape_keys (params que cambian morphs) con sus animaciones; sus cámaras van a la escena. library lista los assets de una carpeta."),
     ("ediciones", "Actúan sobre select (por defecto todas las caras)."),
     ("translate", "{op: translate, offset, falloff (m: lo de alrededor se mueve en parte, con caída suave)}"),
     ("rotate", "{op: rotate, degrees: [x,y,z], pivot (centro de la selección), falloff}"),
@@ -302,7 +302,8 @@ fn tracks_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "array", "items": {"type": "object"}, "description": "{object, bone (sin él, el objeto), \
 interpolation=linear (step | smooth: curva que frena en las claves), rotation_mode=euler (quat: \
 camino más corto, claves directas al .glb), position, rotation (grados), scale: \
-[[t, [x,y,z]], ...], shapes: {forma clave: [[t, peso], ...]}} t en s, en aumento. Objeto: valores de su transformación. Hueso: se suman al reposo \
+[[t, [x,y,z]], ...], shapes: {forma clave: [[t, peso], ...]}, clip: animación del archivo de su op import \
+(mueve sus huesos; los que tengan pista propia usan la suya)} t en s, en aumento. Objeto: valores de su transformación. Hueso: se suman al reposo \
 (rotation gira sobre su head, en ejes del objeto; con roll, rotation y scale en los del hueso)."})
 }
 
@@ -758,7 +759,9 @@ impl ModelEasyServer {
 
     fn load(&self, path: &str) -> Result<(PathBuf, Document), String> {
         let path = self.resolve(path);
-        let doc = Document::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut doc = Document::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Los huesos y clips de los import, al día con sus archivos.
+        modeleasy_geom::import::refresh(&mut doc, None);
         Ok((path, doc))
     }
 
