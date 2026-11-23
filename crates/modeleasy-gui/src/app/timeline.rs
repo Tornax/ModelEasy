@@ -4,7 +4,7 @@
 
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use glam::{DMat4, DQuat, DVec3};
-use modeleasy_core::{Animation, Channel, Document, Interp, RotationMode, Track};
+use modeleasy_core::{Animation, Channel, Constraint, Document, Interp, RotationMode, Track};
 use modeleasy_geom::anim;
 
 use super::ModelEasyApp;
@@ -184,7 +184,8 @@ impl ModelEasyApp {
 
     /// Lo que mueve el gizmo. Sin animación, el objeto en reposo; en una
     /// animación, las claves del objeto si tiene pista (si no, su reposo) o
-    /// las del hueso seleccionado (no los de una cadena IK: mandan su objetivo).
+    /// las del hueso seleccionado. En un hueso de una cadena IK activa, las de
+    /// su objetivo; en uno que gira del todo otra restricción, nada.
     pub(super) fn gizmo_target(&self) -> Option<GizmoTarget> {
         let doc = self.file.doc.as_ref()?;
         let name = self.selected.as_deref()?;
@@ -192,19 +193,22 @@ impl ModelEasyApp {
         let o = &doc.objects[index];
         let anim = self.current_animation();
         let t = anim.map_or(0.0, |a| a.local_time(self.anim_time));
-        if let Some(bone) = self.valid_bone() {
+        if let Some(selected) = self.valid_bone() {
             let a = anim?;
             let sk = doc.skeleton_of(index)?;
+            let bone = match driver(sk, a, name, &selected, t) {
+                Some(Driver::Ik(target)) => target,
+                Some(Driver::Other(_)) => return None,
+                None => selected,
+            };
             let b = sk.bone_index(&bone)?;
-            if sk.ik.iter().any(|c| sk.ik_chain(c).contains(&b)) {
-                return None;
-            }
-            let globals = anim::bone_globals(sk, Some(a), name, t);
+            let pose = anim::ScenePose::new(doc, Some(a), t);
+            let globals = pose.globals[index].as_ref()?;
             let up = sk.parents()[b];
             let head = DVec3::from(sk.bones[b].head);
             let rest = up.map_or(head, |p| head - DVec3::from(sk.bones[p].head));
             let frame = sk.bones[b].key_frame();
-            let world = anim::posed_worlds(doc, Some(a), t)[index];
+            let world = pose.worlds[index];
             let parent = world
                 * up.map_or(DMat4::IDENTITY, |p| globals[p])
                 * DMat4::from_translation(rest)
@@ -299,6 +303,9 @@ impl ModelEasyApp {
         let shapes: Vec<(String, f64)> = track
             .map(|tr| tr.shapes.keys().filter_map(|s| Some((s.clone(), a.shape_weight(&object, s, t)?))).collect())
             .unwrap_or_default();
+        let weights: Vec<(String, f64)> = track
+            .map(|tr| tr.constraints.keys().filter_map(|c| Some((c.clone(), a.constraint_weight(&object, c, t)?))).collect())
+            .unwrap_or_default();
         let time = key_time(track, self.anim_time);
         let name = a.name.clone();
         let what: Vec<&str> = channels.iter().map(|&k| Channel::ALL[k].name()).collect();
@@ -315,6 +322,9 @@ impl ModelEasyApp {
             }
             for (s, w) in shapes {
                 tr.set_shape_key(&s, time, w);
+            }
+            for (c, w) in weights {
+                tr.set_constraint_key(&c, time, w);
             }
         });
     }
@@ -447,6 +457,7 @@ impl ModelEasyApp {
                     self.delete_key();
                 }
                 self.shape_weights(ui, a);
+                self.constraint_weights(ui, a);
             }
             if skeletons {
                 ui.separator();
@@ -469,11 +480,13 @@ impl ModelEasyApp {
         let index = doc.object_index(name)?;
         match (anim, self.valid_bone()) {
             (None, Some(_)) => Some("Elige una animación para posar el hueso".into()),
-            (Some(_), Some(b)) => {
+            (Some(a), Some(b)) => {
                 let sk = doc.skeleton_of(index)?;
-                let i = sk.bone_index(&b)?;
-                let ik = sk.ik.iter().find(|c| sk.ik_chain(c).contains(&i))?;
-                Some(format!("'{b}' lo mueve la IK: anima su objetivo '{}'", ik.target))
+                let t = a.local_time(self.anim_time);
+                match driver(sk, a, name, &b, t)? {
+                    Driver::Ik(target) => Some(format!("'{b}' lo mueve la IK: el gizmo mueve su objetivo '{target}'")),
+                    Driver::Other(kind) => Some(format!("'{b}' lo gira {kind}: baja su peso para posarlo")),
+                }
             }
             (Some(a), None) if a.track(name, None).is_none() => {
                 Some("Sin claves: el gizmo cambia el reposo (I pone la primera)".into())
@@ -574,6 +587,43 @@ impl ModelEasyApp {
                 self.file.edit(&format!("forma#{object}#{shape}#{time}"), |d| {
                     if let Some(a) = d.animations.iter_mut().find(|x| x.name == anim) {
                         a.track_mut(&object, None).set_shape_key(&shape, time, w);
+                    }
+                });
+            }
+        }
+    }
+
+    /// Pesos de las restricciones del esqueleto del objeto seleccionado (las
+    /// del hueso seleccionado, si hay uno) en este instante; cambiarlos pone
+    /// su clave (0 apaga la restricción).
+    fn constraint_weights(&mut self, ui: &mut Ui, a: &Animation) {
+        let Some(doc) = &self.file.doc else { return };
+        let Some((name, index)) = self.selected.clone().and_then(|n| Some((n.clone(), doc.object_index(&n)?))) else {
+            return;
+        };
+        let Some(sk) = doc.skeleton_of(index) else { return };
+        let bone = self.valid_bone().and_then(|b| sk.bone_index(&b));
+        let list: Vec<(String, f64)> = match bone {
+            Some(b) => sk.constraints_on(b).map(|c| (c.id().to_string(), c.weight())).collect(),
+            None => sk.constraints.iter().map(|c| (c.id().to_string(), c.weight())).collect(),
+        };
+        if list.is_empty() {
+            return;
+        }
+        ui.separator();
+        let t = a.local_time(self.anim_time);
+        let time = key_time(a.track(&name, None), self.anim_time);
+        for (id, rest) in list {
+            let mut w = a.constraint_weight(&name, &id, t).unwrap_or(rest);
+            ui.label(&id);
+            let r = ui
+                .add(egui::DragValue::new(&mut w).range(0.0..=1.0).speed(0.01).max_decimals(3))
+                .on_hover_text("Peso de la restricción en este instante (cambiarlo pone una clave; 0 la apaga)");
+            if r.changed() {
+                let (anim, object) = (a.name.clone(), name.clone());
+                self.file.edit(&format!("restriccion#{object}#{id}#{time}"), |d| {
+                    if let Some(a) = d.animations.iter_mut().find(|x| x.name == anim) {
+                        a.track_mut(&object, None).set_constraint_key(&id, time, w);
                     }
                 });
             }
@@ -795,6 +845,29 @@ impl KeyRef {
     }
 }
 
+/// Quién gira un hueso en la pose, si no son sus claves.
+enum Driver {
+    /// Una cadena IK con peso: el gizmo mueve este objetivo.
+    Ik(String),
+    /// Otra restricción con peso 1 (su tipo).
+    Other(&'static str),
+}
+
+/// La restricción que manda en el hueso `bone` del objeto en el instante `t`
+/// (la última de la pila con peso).
+fn driver(sk: &modeleasy_core::Skeleton, a: &Animation, object: &str, bone: &str, t: f64) -> Option<Driver> {
+    let b = sk.bone_index(bone)?;
+    let weight = |c: &Constraint| a.constraint_weight(object, c.id(), t).unwrap_or(c.weight());
+    sk.constraints_on(b).filter(|c| weight(c) > 0.0).last().and_then(|c| match c {
+        Constraint::Ik(ik) => Some(Driver::Ik(ik.target.clone())),
+        _ if weight(c) >= 1.0 => Some(Driver::Other(match c {
+            Constraint::LookAt(_) => "un look_at",
+            _ => "un copy_rotation",
+        })),
+        _ => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,7 +898,7 @@ mod tests {
         let sk = d.objects[index].skeleton.clone().unwrap();
         // Un hueso con roll (sus claves van en sus ejes) que no esté en una cadena IK.
         let b = (0..sk.bones.len())
-            .filter(|&b| !sk.ik.iter().any(|c| sk.ik_chain(c).contains(&b)))
+            .filter(|&b| !sk.constrained_bones().contains(&b))
             .max_by_key(|&b| sk.bones[b].roll.is_some_and(|r| r != 0.0) as u8)
             .unwrap();
         let bone = sk.bones[b].name.clone();
@@ -850,6 +923,33 @@ mod tests {
         // La matriz del hueso lleva además los ejes del hueso deshechos (frame⁻¹).
         let bone_m = globals[b] * DMat4::from_quat(frame);
         assert!(gizmo.abs_diff_eq(bone_m, 1e-6), "{gizmo:?}\n{bone_m:?}");
+    }
+
+    /// En una cadena IK activa el gizmo mueve su objetivo; con el peso
+    /// animado a 0, el propio hueso. Una mirada con peso parcial deja posarlo.
+    #[test]
+    fn ik_bones_hand_the_gizmo_to_their_target_while_active() {
+        let mut d = doc("agacharse.json");
+        let sk = d.objects[0].skeleton.clone().unwrap();
+        let a = d.animation("agacharse").unwrap().clone();
+        assert!(matches!(driver(&sk, &a, "personaje", "pierna.L", 0.5), Some(Driver::Ik(t)) if t == "pie_ik.L"));
+        assert!(matches!(driver(&sk, &a, "personaje", "muslo.R", 0.5), Some(Driver::Ik(t)) if t == "pie_ik.R"));
+        assert!(driver(&sk, &a, "personaje", "brazo.L", 0.5).is_none());
+        // La cabeza mira a la pelota con peso 0.8: se puede posar encima.
+        assert!(driver(&sk, &a, "personaje", "cabeza", 0.5).is_none());
+        let a = d.animations.iter_mut().find(|a| a.name == "agacharse").unwrap();
+        let tr = a.track_mut("personaje", None);
+        tr.set_constraint_key("pierna.L", 0.0, 1.0);
+        tr.set_constraint_key("pierna.L", 1.0, 0.0);
+        assert!(d.validate().is_empty(), "{:?}", d.validate());
+        let a = d.animation("agacharse").unwrap();
+        assert!(driver(&sk, a, "personaje", "pierna.L", 1.0).is_none());
+        assert!(matches!(driver(&sk, a, "personaje", "pierna.L", 0.5), Some(Driver::Ik(_))));
+        // Renombrar el hueso lleva el peso animado con él (la IK se llama como su hueso).
+        d.rename_bone("personaje", "pierna.L", "espinilla.L").unwrap();
+        let tr = d.animation("agacharse").unwrap().track("personaje", None).unwrap();
+        assert!(tr.constraints.contains_key("espinilla.L"));
+        assert!(d.validate().is_empty(), "{:?}", d.validate());
     }
 
     #[test]

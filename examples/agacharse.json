@@ -2,6 +2,7 @@
   "format": 1,
   "name": "agacharse",
   "materials": [
+    {"name": "pelota", "color": "#e8c33a", "roughness": 0.4},
     {"name": "piel", "color": "#e0ac85", "roughness": 0.7},
     {"name": "camisa", "color": "#3f7cc4", "roughness": 0.8},
     {"name": "pantalon", "color": "#3b3f4a", "roughness": 0.9},
@@ -63,7 +64,13 @@
           {"name": "cadera", "head": [0, 0.86, 0], "tail": [0, 1.0, 0]},
           {"name": "columna", "parent": "cadera", "head": [0, 1.0, 0], "tail": [0, 1.4, 0]},
           {"name": "cuello", "parent": "columna", "head": [0, 1.4, 0], "tail": [0, 1.52, 0]},
-          {"name": "cabeza", "parent": "cuello", "head": [0, 1.52, 0], "tail": [0, 1.74, 0]},
+          {
+            "name": "cabeza",
+            "parent": "cuello",
+            "head": [0, 1.52, 0],
+            "tail": [0, 1.74, 0],
+            "limits": {"min": [-30, -60, -20], "max": [50, 60, 20]}
+          },
           {"name": "brazo.L", "parent": "columna", "head": [0.24, 1.4, 0], "tail": [0.24, 1.08, 0]},
           {"name": "antebrazo.L", "parent": "brazo.L", "head": [0.24, 1.08, 0], "tail": [0.24, 0.72, 0]},
           {"name": "brazo.R", "parent": "columna", "head": [-0.24, 1.4, 0], "tail": [-0.24, 1.08, 0]},
@@ -91,9 +98,10 @@
             "deform": false
           }
         ],
-        "ik": [
-          {"bone": "pierna.L", "target": "pie_ik.L", "pole": "rodilla.L"},
-          {"bone": "pierna.R", "target": "pie_ik.R", "pole": "rodilla.R"}
+        "constraints": [
+          {"type": "ik", "bone": "pierna.L", "target": "pie_ik.L", "pole": "rodilla.L"},
+          {"type": "ik", "bone": "pierna.R", "target": "pie_ik.R", "pole": "rodilla.R"},
+          {"type": "look_at", "bone": "cabeza", "object": "pelota", "axis": [0, 0, 1], "weight": 0.8}
         ]
       }
     },
@@ -115,6 +123,12 @@
           "center": [0, 0.06, 0]
         }
       ]
+    },
+    {
+      "name": "pelota",
+      "position": [-0.7, 0.08, 0.7],
+      "material": "pelota",
+      "ops": [{"op": "sphere", "radius": 0.08, "segments": 16, "rings": 8}]
     }
   ],
   "animations": [
@@ -140,6 +154,12 @@
           "bone": "brazo.L",
           "interpolation": "smooth",
           "rotation": [[0, [0, 0, 0]], [0.8, [-80, 0, 0]], [1.6, [0, 0, 0]]]
+        },
+        {
+          "object": "pelota",
+          "interpolation": "smooth",
+          "position": [[0, [-0.7, 0.08, 0.7]], [0.8, [0.7, 0.08, 0.7]], [1.6, [-0.7, 0.08, 0.7]]],
+          "rotation": [[0, [0, 0, 0]], [0.8, [0, 0, -500]], [1.6, [0, 0, 0]]]
         },
         {
           "object": "personaje",

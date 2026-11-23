@@ -185,7 +185,7 @@ impl FileRig {
                 b.deform = true;
             }
         }
-        let skeleton = Skeleton { bones, weights: WeightMode::Imported, assign: Vec::new(), ik: Vec::new() };
+        let skeleton = Skeleton { bones, weights: WeightMode::Imported, assign: Vec::new(), constraints: Vec::new() };
 
         // Matrices de cada hueso: G = J·post y la local, pre·L·post.
         let post: Vec<DMat4> =

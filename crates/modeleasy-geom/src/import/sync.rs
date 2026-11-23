@@ -125,9 +125,10 @@ fn sync_skeleton(doc: &mut Document, i: usize, builds: &[Arc<Built>], old: &[Str
                 continue;
             }
             let mut bone = bone.clone();
-            // Los segmentos de giro los pone el usuario.
+            // Los segmentos de giro y los límites los pone el usuario.
             if let Some(prev) = o.skeleton.as_ref().and_then(|s| s.bone(&bone.name)) {
                 bone.twist_segments = prev.twist_segments;
+                bone.limits = prev.limits;
             }
             bones.push(bone);
         }
@@ -137,7 +138,7 @@ fn sync_skeleton(doc: &mut Document, i: usize, builds: &[Arc<Built>], old: &[Str
         None if derived == 0 => {}
         None => {
             o.skeleton =
-                Some(Skeleton { bones, weights: WeightMode::Imported, assign: Vec::new(), ik: Vec::new() });
+                Some(Skeleton { bones, weights: WeightMode::Imported, assign: Vec::new(), constraints: Vec::new() });
         }
         Some(sk) => {
             let names: Vec<String> = bones.iter().map(|b| b.name.clone()).collect();

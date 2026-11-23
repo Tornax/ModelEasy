@@ -166,7 +166,8 @@ pub(super) fn scene_rig(
 
     // Matriz de cada articulación en el espacio del import en un momento.
     let worlds = |anim: Option<&Animation>, t: f64| -> Vec<DMat4> {
-        let w = crate::anim::posed_worlds(doc, anim, t);
+        let pose = crate::anim::ScenePose::new(doc, anim, t);
+        let w = &pose.worlds;
         let base = root.map_or(DMat4::IDENTITY, |r| w[r].inverse());
         let mut skinning: Vec<Option<Vec<DMat4>>> = vec![None; n];
         joints
@@ -176,10 +177,7 @@ pub(super) fn scene_rig(
                 Kind::Object(i) => base * w[i],
                 Kind::Bone(i, b) => {
                     let sk = doc.skeleton_of(i).expect("tiene esqueleto");
-                    let mats = skinning[i].get_or_insert_with(|| {
-                        let name = &doc.objects[i].name;
-                        crate::anim::skinning(sk, &crate::anim::bone_globals(sk, anim, name, t))
-                    });
+                    let mats = skinning[i].get_or_insert_with(|| pose.skinning(doc, i).unwrap_or_default());
                     let rig = sk.rig();
                     let bone = &rig.bones[b];
                     let frame = DMat4::from_rotation_translation(bone.frame(), DVec3::from(bone.head));

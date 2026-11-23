@@ -18,6 +18,7 @@ pub mod boolean;
 pub mod bvh;
 pub mod cache;
 pub mod collision;
+pub mod constraints;
 pub mod curves;
 pub mod engine;
 pub mod environment;

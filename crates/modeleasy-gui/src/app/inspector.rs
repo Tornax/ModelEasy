@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use eframe::egui::{self, Id, RichText, Ui};
 use modeleasy_core::{
-    AlphaMode, Bake, BakeMap, Bone, Collision, CollisionShape, Color, Document, EnvPreset, Environment, Lod, Material, Object,
-    Op, Pattern, Pivot, PivotAnchor, Skeleton, Texture, UvTransform, WeightMode,
+    AlphaMode, Bake, BakeMap, Bone, Collision, Constraint, CollisionShape, Color, Document, EnvPreset, Environment, Lod, Material, Object,
+    Op, Pattern, Pivot, PivotAnchor, RotationLimits, Skeleton, Space, Texture, UvTransform, WeightMode,
 };
 
 use super::{fmt_num, Action, ModelEasyApp, ERROR, OK, SELECTED};
@@ -602,6 +602,10 @@ impl ModelEasyApp {
         let report = self.scene.as_ref().and_then(|s| modeleasy_geom::report::skin_report(doc, s, &name));
         let mut rename: Option<(String, String)> = None;
         let from_file = modeleasy_geom::import::imported_bones(doc, index);
+        // Objetos a los que puede mirar: ni él ni lo que cuelga de él.
+        let mine = doc.descendants(&name);
+        let watchable: Vec<String> =
+            doc.objects.iter().filter(|o| o.name != name && !mine.contains(&o.name.as_str())).map(|o| o.name.clone()).collect();
         egui::CollapsingHeader::new(title)
             .id_salt(id)
             .default_open(obj.skeleton.is_some())
@@ -624,7 +628,7 @@ impl ModelEasyApp {
                                         bones: vec![Bone::new("raiz", [c.x, lo.y, c.z], [c.x, hi.y, c.z])],
                                         weights: WeightMode::Heat,
                                         assign: Vec::new(),
-                                        ik: Vec::new(),
+                                        constraints: Vec::new(),
                                     }
                                 });
                                 ed.discrete();
@@ -714,6 +718,30 @@ impl ModelEasyApp {
                                 row(ui, "", "deform: false para huesos de control que no mueven vértices", |ui| {
                                     w::flag(ui, ed, &mut bone.deform, "Deforma la malla");
                                 });
+                                row(
+                                    ui,
+                                    "Límites",
+                                    "limits: grados X→Y→Z (en los ejes de sus claves) entre los que puede girar desde \
+                                     el reposo; claves, IK y restricciones no lo sacan de ellos (rodilla: solo X)",
+                                    |ui| {
+                                        let free = RotationLimits { min: [-180.0; 3], max: [180.0; 3] };
+                                        w::optional(ui, ed, &mut bone.limits, free, |ui, _, _| {
+                                            ui.weak("mín. / máx. abajo");
+                                        });
+                                    },
+                                );
+                                if let Some(l) = &mut bone.limits {
+                                    row(ui, "  mín.", "limits.min: grados en X, Y y Z", |ui| {
+                                        w::numbers(ui, ed, "limits", &mut l.min, 1.0);
+                                    });
+                                    row(ui, "  máx.", "limits.max: grados en X, Y y Z", |ui| {
+                                        w::numbers(ui, ed, "limits", &mut l.max, 1.0);
+                                    });
+                                    for k in 0..3 {
+                                        l.min[k] = l.min[k].clamp(-180.0, 180.0);
+                                        l.max[k] = l.max[k].clamp(l.min[k], 180.0);
+                                    }
+                                }
                                 if ui.small_button("Borrar hueso").clicked() {
                                     remove = Some(k);
                                 }
@@ -722,15 +750,13 @@ impl ModelEasyApp {
                     }
                     if let Some(k) = remove.filter(|_| sk.bones.len() > 1) {
                         let gone = sk.bones.remove(k);
-                        // Sus hijos pasan a su padre; las cadenas IK que lo nombran se van.
+                        // Sus hijos pasan a su padre; las restricciones que lo nombran se van.
                         for b in &mut sk.bones {
                             if b.parent.as_deref() == Some(gone.name.as_str()) {
                                 b.parent = gone.parent.clone();
                             }
                         }
-                        sk.ik.retain(|ik| {
-                            ![&ik.bone, &ik.target].into_iter().chain(&ik.pole).any(|n| *n == gone.name)
-                        });
+                        sk.constraints.retain(|c| !c.bone_refs().contains(&gone.name.as_str()));
                         ed.discrete();
                     }
                     if ui.button("Añadir hueso").on_hover_text("Hijo del último, a continuación de su punta").clicked() {
@@ -750,7 +776,7 @@ impl ModelEasyApp {
                         });
                         ed.discrete();
                     }
-                    Self::ik_rows(ui, ed, id, sk);
+                    Self::constraint_rows(ui, ed, id, sk, &watchable);
                     if let Some(text) = &report {
                         if text.contains('!') {
                             ui.colored_label(ERROR, text);
@@ -767,65 +793,186 @@ impl ModelEasyApp {
         }
     }
 
-    /// Cadenas de cinemática inversa del esqueleto.
-    fn ik_rows(ui: &mut Ui, ed: &mut Ed, id: Id, sk: &mut Skeleton) {
+    /// Pila de restricciones del esqueleto: IK, mirar y copiar giro.
+    fn constraint_rows(ui: &mut Ui, ed: &mut Ed, id: Id, sk: &mut Skeleton, objects: &[String]) {
         let names: Vec<String> = sk.bones.iter().map(|b| b.name.clone()).collect();
-        ui.label(RichText::new("Cinemática inversa").strong()).on_hover_text(
-            "ik: la punta de una cadena de huesos sigue a un hueso de control (el target, que se anima); \
-             en el .glb va horneada en claves",
+        ui.label(RichText::new("Restricciones").strong()).on_hover_text(
+            "constraints: se aplican en orden después de las claves, cada una con su peso (que se anima en la \
+             línea de tiempo); en el .glb van horneadas en claves",
         );
         let mut remove = None;
-        for (k, ik) in sk.ik.iter_mut().enumerate() {
+        let mut raise = None;
+        let count = sk.constraints.len();
+        for (k, c) in sk.constraints.iter_mut().enumerate() {
             if k > 0 {
                 ui.separator();
             }
-            let kid = id.with(("ik", k));
-            ed.scoped(&format!("ik{k}"), |ed| {
-                row(ui, "Cadena", "bone: el último hueso de la cadena (espinilla, antebrazo)", |ui| {
-                    let mut bone = Some(ik.bone.clone());
+            let kid = id.with(("restriccion", k));
+            ed.scoped(&format!("constraint{k}"), |ed| {
+                let title = match c {
+                    Constraint::Ik(_) => "IK",
+                    Constraint::LookAt(_) => "Mirar a",
+                    Constraint::CopyRotation(_) => "Copiar giro",
+                };
+                let hover = match c {
+                    Constraint::Ik(_) => "ik: los huesos de la cadena giran para que la punta del último llegue al objetivo",
+                    Constraint::LookAt(_) => "look_at: el hueso gira (sin torcerse) para que su punta apunte a un hueso u objeto",
+                    Constraint::CopyRotation(_) => "copy_rotation: el hueso gira como otro",
+                };
+                row(ui, title, hover, |ui| {
+                    let mut bone = Some(c.bone().to_string());
                     w::choose(ui, ed, kid.with("bone"), &mut bone, &names, None);
-                    ik.bone = bone.unwrap_or_default();
-                    if w::icon(ui, true, "×", "Quitar la cadena") {
+                    if let Some(b) = bone.filter(|b| b != c.bone()) {
+                        match c {
+                            Constraint::Ik(x) => x.bone = b,
+                            Constraint::LookAt(x) => x.bone = b,
+                            Constraint::CopyRotation(x) => x.bone = b,
+                        }
+                    }
+                    if w::icon(ui, k > 0, "↑", "Antes en la pila (se aplica antes)") {
+                        raise = Some(k);
+                    }
+                    if w::icon(ui, true, "×", "Quitar la restricción") {
                         remove = Some(k);
                     }
                 });
-                row(ui, "Huesos", "chain: huesos de la cadena contando el último (2: exacta; más: FABRIK; 1: apunta)", |ui| {
-                    let mut n = ik.chain as u32;
-                    w::integer(ui, ed, "chain", &mut n, 1);
-                    ik.chain = n.max(1) as usize;
+                row(ui, "Peso", "weight: cuánto manda (0 a 1) cuando la animación no lo cambia", |ui| {
+                    w::number_in(ui, ed, "weight", c.weight_mut(), 0.01, 0.0..=1.0);
                 });
-                row(ui, "Objetivo", "target: hueso de control a cuya cabeza llega la punta (hijo de la raíz, fuera de la cadena)", |ui| {
-                    let mut target = Some(ik.target.clone());
-                    w::choose(ui, ed, kid.with("target"), &mut target, &names, None);
-                    ik.target = target.unwrap_or_default();
+                row(ui, "Nombre", "name: con el que se anima su peso; sin él, el de su hueso", |ui| {
+                    w::opt_text(ui, ed, kid.with("name"), c.name_mut(), "como el hueso");
                 });
-                row(ui, "Pole", "pole: hueso hacia el que se dobla (rodilla, codo); sin él, hacia donde ya se dobla", |ui| {
-                    w::choose(ui, ed, kid.with("pole"), &mut ik.pole, &names, Some("ninguno"));
-                });
+                match c {
+                    Constraint::Ik(ik) => {
+                        row(ui, "Huesos", "chain: huesos de la cadena contando el último (2: exacta; más: FABRIK; 1: apunta)", |ui| {
+                            let mut n = ik.chain as u32;
+                            w::integer(ui, ed, "chain", &mut n, 1);
+                            ik.chain = n.max(1) as usize;
+                        });
+                        row(ui, "Objetivo", "target: hueso de control a cuya cabeza llega la punta (hijo de la raíz, fuera de la cadena)", |ui| {
+                            let mut target = Some(ik.target.clone());
+                            w::choose(ui, ed, kid.with("target"), &mut target, &names, None);
+                            ik.target = target.unwrap_or_default();
+                        });
+                        row(ui, "Pole", "pole: hueso hacia el que se dobla (rodilla, codo); sin él, hacia donde ya se dobla", |ui| {
+                            w::choose(ui, ed, kid.with("pole"), &mut ik.pole, &names, Some("ninguno"));
+                        });
+                    }
+                    Constraint::LookAt(la) => {
+                        row(ui, "Hueso", "target: hueso del esqueleto al que mira", |ui| {
+                            let before = la.target.clone();
+                            w::choose(ui, ed, kid.with("target"), &mut la.target, &names, Some("ninguno"));
+                            if la.target.is_some() && la.target != before {
+                                la.object = None;
+                            }
+                        });
+                        row(ui, "Objeto", "object: otro objeto de la escena al que mira (su origen)", |ui| {
+                            let before = la.object.clone();
+                            w::choose(ui, ed, kid.with("object"), &mut la.object, objects, Some("ninguno"));
+                            if la.object.is_some() && la.object != before {
+                                la.target = None;
+                            }
+                        });
+                        row(
+                            ui,
+                            "Eje",
+                            "axis: dirección del hueso en reposo (en la malla) que apunta al objetivo; sin ella, de la \
+                             cabeza a la punta (una cabeza que va hacia arriba mira con [0, 0, 1])",
+                            |ui| {
+                                w::optional(ui, ed, &mut la.axis, [0.0, 0.0, 1.0], |ui, ed, v| {
+                                    w::numbers(ui, ed, "axis", v, 0.05);
+                                });
+                            },
+                        );
+                    }
+                    Constraint::CopyRotation(cr) => {
+                        row(ui, "De", "from: hueso cuyo giro copia", |ui| {
+                            let mut from = Some(cr.from.clone());
+                            w::choose(ui, ed, kid.with("from"), &mut from, &names, None);
+                            cr.from = from.unwrap_or_default();
+                        });
+                        row(ui, "Ejes", "axes: los ángulos que copia (X→Y→Z en los ejes de sus claves)", |ui| {
+                            for axis in ["x", "y", "z"] {
+                                let mut on = cr.axes.contains(axis);
+                                if ui.checkbox(&mut on, axis.to_uppercase()).changed() {
+                                    let keep: String = ["x", "y", "z"]
+                                        .into_iter()
+                                        .filter(|a| if *a == axis { on } else { cr.axes.contains(a) })
+                                        .collect();
+                                    if !keep.is_empty() {
+                                        cr.axes = keep;
+                                        ed.discrete();
+                                    }
+                                }
+                            }
+                        });
+                        row(
+                            ui,
+                            "Espacio",
+                            "space: local copia lo que gira desde su reposo; world, su orientación final (con la de sus padres)",
+                            |ui| {
+                                w::choose_enum(
+                                    ui,
+                                    ed,
+                                    kid.with("space"),
+                                    &mut cr.space,
+                                    &[(Space::Local, "local"), (Space::World, "mundo")],
+                                );
+                                w::flag(ui, ed, &mut cr.add, "Sumar al suyo");
+                            },
+                        );
+                    }
+                }
             });
         }
         if let Some(k) = remove {
-            sk.ik.remove(k);
+            sk.constraints.remove(k);
             ed.discrete();
         }
-        if ui
-            .button("Añadir cadena IK")
-            .on_hover_text("Del penúltimo hueso al último hacia un hueso de control (elígelo en Objetivo)")
-            .clicked()
-        {
-            // Una cadena de dos que acaba en el último hueso con padre; el
-            // objetivo, el primer hueso que no cuelgue de ella.
-            let parents = sk.parents();
-            let end = (0..sk.bones.len()).rev().find(|&i| parents[i].is_some()).unwrap_or(0);
-            let mut ik = modeleasy_core::IkChain::new(names[end].clone(), names[0].clone());
-            ik.chain = if parents[end].is_some() { 2 } else { 1 };
-            let root = sk.ik_chain(&ik)[0];
-            if let Some(t) = (0..sk.bones.len()).find(|&i| !sk.is_under(i, root)) {
-                ik.target = names[t].clone();
+        if let Some(k) = raise.filter(|k| *k > 0 && *k < count) {
+            sk.constraints.swap(k - 1, k);
+            ed.discrete();
+        }
+        // Una nueva: del último hueso con padre hacia el primero que no cuelgue de él.
+        let parents = sk.parents();
+        let end = (0..sk.bones.len()).rev().find(|&i| parents[i].is_some()).unwrap_or(0);
+        let free = (0..sk.bones.len()).find(|&i| !sk.is_under(i, end)).unwrap_or(0);
+        ui.horizontal(|ui| {
+            ui.label("Añadir:");
+            if ui.button("IK").on_hover_text("Del penúltimo hueso al último hacia un hueso de control (elígelo en Objetivo)").clicked() {
+                let mut ik = modeleasy_core::IkChain::new(names[end].clone(), names[0].clone());
+                ik.chain = if parents[end].is_some() { 2 } else { 1 };
+                let root = sk.ik_chain(&ik)[0];
+                if let Some(t) = (0..sk.bones.len()).find(|&i| !sk.is_under(i, root)) {
+                    ik.target = names[t].clone();
+                }
+                sk.constraints.push(Constraint::Ik(ik));
+                ed.discrete();
             }
-            sk.ik.push(ik);
-            ed.discrete();
-        }
+            if ui.button("Mirar a").on_hover_text("El último hueso apunta a otro hueso o a un objeto").clicked() {
+                sk.constraints.push(Constraint::LookAt(modeleasy_core::LookAt {
+                    name: None,
+                    weight: 1.0,
+                    bone: names[end].clone(),
+                    target: objects.is_empty().then(|| names[free].clone()),
+                    object: objects.first().cloned(),
+                    axis: None,
+                }));
+                ed.discrete();
+            }
+            if ui.button("Copiar giro").on_hover_text("El último hueso gira como otro").clicked() {
+                sk.constraints.push(Constraint::CopyRotation(modeleasy_core::CopyRotation {
+                    name: None,
+                    weight: 1.0,
+                    bone: names[end].clone(),
+                    from: names[free].clone(),
+                    axes: "xyz".into(),
+                    space: Space::Local,
+                    add: false,
+                }));
+                ed.discrete();
+            }
+        });
     }
 
     /// Formas clave del objeto: peso en reposo, ediciones y cambios de parámetros.

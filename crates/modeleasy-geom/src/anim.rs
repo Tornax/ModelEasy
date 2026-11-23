@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use glam::{DMat4, DQuat, DVec3};
-use modeleasy_core::{euler_quat, Animation, Channel, Document, Skeleton};
+use modeleasy_core::{euler_quat, Animation, Channel, Constraint, Document, Skeleton};
 
 use crate::eval::EvaluatedScene;
 
@@ -19,8 +19,22 @@ pub struct BonePose {
 }
 
 /// Pose de cada hueso de `Skeleton::rig` en el tiempo `t` de la animación:
-/// las claves, después las cadenas IK y, al final, los segmentos de giro.
+/// las claves, después la pila de restricciones y, al final, los segmentos
+/// de giro. Las restricciones que miran a otro objeto no hacen nada (para
+/// ellas, `ScenePose` o `bone_poses_with`).
 pub fn bone_poses(sk: &Skeleton, anim: Option<&Animation>, object: &str, t: f64) -> Vec<BonePose> {
+    bone_poses_with(sk, anim, object, t, &|_| None)
+}
+
+/// Como `bone_poses`; `objects` da la posición de un objeto de la escena en
+/// el espacio de la malla (para `look_at` con `object`).
+pub fn bone_poses_with(
+    sk: &Skeleton,
+    anim: Option<&Animation>,
+    object: &str,
+    t: f64,
+    objects: &dyn Fn(&str) -> Option<DVec3>,
+) -> Vec<BonePose> {
     let mut poses: Vec<BonePose> = sk
         .bones
         .iter()
@@ -35,7 +49,8 @@ pub fn bone_poses(sk: &Skeleton, anim: Option<&Animation>, object: &str, t: f64)
             }
         })
         .collect();
-    crate::ik::solve(sk, &mut poses);
+    let weight = |c: &Constraint| anim.and_then(|a| a.constraint_weight(object, c.id(), t)).unwrap_or(c.weight());
+    crate::constraints::solve(sk, &mut poses, &weight, objects);
     twist_poses(sk, &mut poses);
     poses
 }
@@ -136,65 +151,134 @@ pub fn object_trs(doc: &Document, index: usize, anim: Option<&Animation>, t: f64
     ]
 }
 
+/// La escena posada en un instante: matrices de objetos y huesos. Las
+/// restricciones `look_at` que miran a otro objeto necesitan dónde está, y
+/// los objetos pegados a un hueso, la pose de su esqueleto: se resuelven en
+/// el orden en que se puede (un ciclo deja sin objetivo a la restricción).
+pub struct ScenePose {
+    /// Matriz del mundo de cada objeto.
+    pub worlds: Vec<DMat4>,
+    /// Matriz del padre de cada objeto, con el hueso al que va pegado (la
+    /// identidad en los de la raíz): la del mundo es esta por la local.
+    pub parents: Vec<DMat4>,
+    /// Pose de los huesos de `Skeleton::rig` de cada objeto con esqueleto.
+    pub poses: Vec<Option<Vec<BonePose>>>,
+    /// Sus matrices (`pose_globals`).
+    pub globals: Vec<Option<Vec<DMat4>>>,
+}
+
+impl ScenePose {
+    /// `t` es tiempo de la animación (ya local).
+    pub fn new(doc: &Document, anim: Option<&Animation>, t: f64) -> ScenePose {
+        let n = doc.objects.len();
+        let locals: Vec<DMat4> = (0..n)
+            .map(|i| {
+                let [p, r, s] = object_trs(doc, i, anim, t);
+                modeleasy_core::trs_matrix(p, r, s)
+            })
+            .collect();
+        let parent_of: Vec<Option<usize>> =
+            doc.objects.iter().map(|o| o.parent.as_deref().and_then(|p| doc.object_index(p))).collect();
+        let mut parents: Vec<Option<DMat4>> = vec![None; n];
+        let mut worlds: Vec<Option<DMat4>> = vec![None; n];
+        let mut poses: Vec<Option<Vec<BonePose>>> = vec![None; n];
+        let mut globals: Vec<Option<Vec<DMat4>>> = vec![None; n];
+        let pose_of = |i: usize, worlds: &[Option<DMat4>]| -> Vec<BonePose> {
+            let sk = doc.skeleton_of(i).expect("con esqueleto");
+            let inverse = worlds[i].map(|w| w.inverse());
+            let objects = |name: &str| -> Option<DVec3> {
+                let w = worlds[doc.object_index(name)?]?;
+                Some(inverse?.transform_point3(w.transform_point3(DVec3::ZERO)))
+            };
+            bone_poses_with(sk, anim, &doc.objects[i].name, t, &objects)
+        };
+        let mut forced = false;
+        loop {
+            let mut progress = false;
+            for i in 0..n {
+                if poses[i].is_none() {
+                    if let Some(sk) = doc.skeleton_of(i) {
+                        let refs: Vec<&str> = sk.constraints.iter().filter_map(Constraint::object_ref).collect();
+                        let ready = refs.is_empty()
+                            || (worlds[i].is_some() && refs.iter().all(|r| doc.object_index(r).is_none_or(|j| worlds[j].is_some())));
+                        if ready || forced {
+                            let p = pose_of(i, &worlds);
+                            globals[i] = Some(pose_globals(&sk.rig(), &p));
+                            poses[i] = Some(p);
+                            progress = true;
+                            forced = false;
+                        }
+                    }
+                }
+                if parents[i].is_none() {
+                    let m = match parent_of[i] {
+                        None => Some(DMat4::IDENTITY),
+                        Some(p) => worlds[p].and_then(|pw| match (&doc.objects[i].bone, doc.skeleton_of(p)) {
+                            (Some(bone), Some(sk)) => {
+                                let g = globals[p].as_ref()?;
+                                let attach = sk.bone_index(bone).map_or(DMat4::IDENTITY, |b| {
+                                    g[b] * DMat4::from_translation(-DVec3::from(sk.bones[b].head))
+                                });
+                                Some(pw * attach)
+                            }
+                            _ => Some(pw),
+                        }),
+                    };
+                    if let Some(m) = m {
+                        parents[i] = Some(m);
+                        worlds[i] = Some(m * locals[i]);
+                        progress = true;
+                    }
+                }
+            }
+            if parents.iter().all(Option::is_some)
+                && (0..n).all(|i| poses[i].is_some() || doc.skeleton_of(i).is_none())
+            {
+                break;
+            }
+            if !progress {
+                if forced {
+                    // Un ciclo en la jerarquía (validate lo rechaza).
+                    break;
+                }
+                // Un ciclo de miradas: el primero que falta se posa sin los objetivos que no se saben.
+                forced = true;
+            }
+        }
+        ScenePose {
+            worlds: worlds.into_iter().map(|m| m.unwrap_or(DMat4::IDENTITY)).collect(),
+            parents: parents.into_iter().map(|m| m.unwrap_or(DMat4::IDENTITY)).collect(),
+            poses,
+            globals,
+        }
+    }
+
+    /// Matrices de skinning del objeto `i` (si tiene esqueleto).
+    pub fn skinning(&self, doc: &Document, i: usize) -> Option<Vec<DMat4>> {
+        Some(skinning(doc.skeleton_of(i)?, self.globals[i].as_ref()?))
+    }
+}
+
+/// Pose de los huesos de un objeto de la escena en el tiempo `t` (ya local),
+/// con los objetos a los que miran sus restricciones.
+pub fn object_bone_poses(doc: &Document, index: usize, anim: Option<&Animation>, t: f64) -> Vec<BonePose> {
+    let Some(sk) = doc.skeleton_of(index) else { return Vec::new() };
+    if sk.constraints.iter().all(|c| c.object_ref().is_none()) {
+        return bone_poses(sk, anim, &doc.objects[index].name, t);
+    }
+    ScenePose::new(doc, anim, t).poses[index].take().unwrap_or_default()
+}
+
 /// Matriz del mundo de cada objeto en la pose (con sus padres y los huesos a
 /// los que van pegados).
 pub fn posed_worlds(doc: &Document, anim: Option<&Animation>, t: f64) -> Vec<DMat4> {
-    posed_parents(doc, anim, t)
-        .into_iter()
-        .enumerate()
-        .map(|(i, parent)| {
-            let [p, r, s] = object_trs(doc, i, anim, t);
-            parent * modeleasy_core::trs_matrix(p, r, s)
-        })
-        .collect()
+    ScenePose::new(doc, anim, t).worlds
 }
 
 /// Matriz del padre de cada objeto en la pose, con el hueso al que va pegado
 /// (la identidad en los de la raíz): la del mundo es esta por la local.
 pub fn posed_parents(doc: &Document, anim: Option<&Animation>, t: f64) -> Vec<DMat4> {
-    let n = doc.objects.len();
-    let locals: Vec<DMat4> = (0..n)
-        .map(|i| {
-            let [p, r, s] = object_trs(doc, i, anim, t);
-            modeleasy_core::trs_matrix(p, r, s)
-        })
-        .collect();
-    let mut bones: Vec<Option<Vec<DMat4>>> = vec![None; n];
-    let mut parents: Vec<Option<DMat4>> = vec![None; n];
-    // Cada objeto en cuanto su padre está hecho (la jerarquía está validada:
-    // como mucho n vueltas; un ciclo deja la identidad).
-    for _ in 0..=n {
-        let mut progress = false;
-        for i in 0..n {
-            if parents[i].is_some() {
-                continue;
-            }
-            let o = &doc.objects[i];
-            let parent = o.parent.as_deref().and_then(|p| doc.object_index(p));
-            let m = match parent {
-                None => DMat4::IDENTITY,
-                Some(p) => {
-                    let Some(pp) = parents[p] else { continue };
-                    let attach = match (&o.bone, doc.skeleton_of(p)) {
-                        (Some(bone), Some(sk)) => {
-                            let mats = bones[p].get_or_insert_with(|| {
-                                skinning(sk, &bone_globals(sk, anim, &doc.objects[p].name, t))
-                            });
-                            sk.bone_index(bone).map_or(DMat4::IDENTITY, |b| mats[b])
-                        }
-                        _ => DMat4::IDENTITY,
-                    };
-                    pp * locals[p] * attach
-                }
-            };
-            parents[i] = Some(m);
-            progress = true;
-        }
-        if !progress {
-            break;
-        }
-    }
-    parents.into_iter().map(|m| m.unwrap_or(DMat4::IDENTITY)).collect()
+    ScenePose::new(doc, anim, t).parents
 }
 
 /// La escena en el segundo `time` de reproducción de la animación (que se
@@ -208,10 +292,10 @@ pub fn pose_scene(
     time: f64,
 ) -> EvaluatedScene {
     let t = anim.map_or(0.0, |a| a.local_time(time));
-    let worlds = posed_worlds(doc, anim, t);
+    let pose = ScenePose::new(doc, anim, t);
     let mut out = scene.clone();
     for o in &mut out.objects {
-        o.world = worlds[o.index];
+        o.world = pose.worlds[o.index];
         // Formas clave con pesos animados (antes que los huesos, como en glTF).
         if let (Some(shapes), Some(anim)) = (&o.shapes, anim) {
             let weights: Vec<f64> = shapes
@@ -225,10 +309,9 @@ pub fn pose_scene(
             }
         }
         // Las instancias usan el esqueleto del original con sus propias pistas.
-        let (Some(skin), Some(sk)) = (&o.skin, doc.skeleton_of(o.index)) else {
+        let (Some(skin), Some(mats)) = (&o.skin, pose.skinning(doc, o.index)) else {
             continue;
         };
-        let mats = skinning(sk, &bone_globals(sk, anim, &o.name, t));
         if mats.iter().all(|m| m.abs_diff_eq(DMat4::IDENTITY, 1e-12)) {
             continue;
         }
@@ -257,13 +340,13 @@ pub fn bone_lines(
     time: f64,
 ) -> Vec<BoneLine> {
     let t = anim.map_or(0.0, |a| a.local_time(time));
+    let pose = ScenePose::new(doc, anim, t);
     let mut out = Vec::new();
     for o in scene.objects.iter().filter(|o| o.visible) {
-        let Some(sk) = doc.skeleton_of(o.index) else {
+        let (Some(sk), Some(globals)) = (doc.skeleton_of(o.index), &pose.globals[o.index]) else {
             continue;
         };
-        let globals = bone_globals(sk, anim, &o.name, t);
-        for (b, g) in sk.bones.iter().zip(&globals) {
+        for (b, g) in sk.bones.iter().zip(globals) {
             let tail = DVec3::from(b.tail) - DVec3::from(b.head);
             out.push(BoneLine {
                 object: o.name.clone(),

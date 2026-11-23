@@ -806,6 +806,11 @@ impl Object {
         Some(b)
     }
 
+    /// Objetos que usan las restricciones de su esqueleto (al posarse).
+    pub fn pose_refs(&self) -> Vec<&str> {
+        self.skeleton.iter().flat_map(|sk| sk.constraints.iter().filter_map(|c| c.object_ref())).collect()
+    }
+
     /// Objetos que usa (como herramienta de sus ops o para hornear).
     pub fn object_refs(&self) -> Vec<&str> {
         let mut out: Vec<&str> = self.ops.iter().flat_map(Op::object_refs).collect();
@@ -1172,6 +1177,11 @@ impl Document {
             for op in &mut o.ops {
                 op.rename_object(old, new);
             }
+            for c in o.skeleton.iter_mut().flat_map(|sk| sk.constraints.iter_mut()) {
+                if let Some(target) = c.object_ref_mut().filter(|t| *t == old) {
+                    *target = new.to_string();
+                }
+            }
             if let Some(bake) = &mut o.bake {
                 let cage = bake.cage_object().is_some();
                 for f in bake.from.iter_mut().chain(cage.then_some(&mut bake.cage)) {
@@ -1248,8 +1258,10 @@ impl Document {
                 a.bone = new.to_string();
             }
         }
-        for ik in &mut sk.ik {
-            for name in [&mut ik.bone, &mut ik.target].into_iter().chain(ik.pole.as_mut()) {
+        // Las restricciones sin name se llaman como su hueso: sus pesos animados lo siguen.
+        let renamed_id = sk.constraints.iter().any(|c| c.named_by_bone() && c.bone() == old);
+        for c in &mut sk.constraints {
+            for name in c.bone_refs_mut() {
                 if name == old {
                     *name = new.to_string();
                 }
@@ -1271,6 +1283,11 @@ impl Document {
         for t in self.animations.iter_mut().flat_map(|a| a.tracks.iter_mut()) {
             if uses(&t.object) && t.bone.as_deref() == Some(old) {
                 t.bone = Some(new.to_string());
+            }
+            if uses(&t.object) && renamed_id {
+                if let Some(keys) = t.constraints.remove(old) {
+                    t.constraints.insert(new.to_string(), keys);
+                }
             }
         }
         Ok(())
@@ -1400,6 +1417,15 @@ impl Document {
         if !cutters.is_empty() {
             return Err(format!("lo usan otros objetos (boolean, ao o bake): {}", cutters.join(", ")));
         }
+        let watchers: Vec<&str> = self
+            .objects
+            .iter()
+            .filter(|o| !doomed.contains(&o.name) && o.pose_refs().iter().any(|t| doomed.iter().any(|d| d == t)))
+            .map(|o| o.name.as_str())
+            .collect();
+        if !watchers.is_empty() {
+            return Err(format!("lo miran restricciones look_at de: {}", watchers.join(", ")));
+        }
         self.objects.retain(|o| !doomed.contains(&o.name));
         // Sus pistas de animación se van con ellos.
         for a in &mut self.animations {
@@ -1478,6 +1504,20 @@ impl Document {
             k += 1;
         }
         out.remove(0);
+        out
+    }
+
+    /// Padres de un objeto, del más cercano a la raíz (corta en un ciclo).
+    pub fn ancestors(&self, name: &str) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        let mut cur = self.object(name).and_then(|o| o.parent.as_deref());
+        while let Some(p) = cur {
+            if out.contains(&p) || out.len() > self.objects.len() {
+                break;
+            }
+            out.push(p);
+            cur = self.object(p).and_then(|o| o.parent.as_deref());
+        }
         out
     }
 
@@ -1640,6 +1680,19 @@ impl Document {
                 if o.instance_of.is_some() {
                     problems.push(format!("{who}: skeleton va en el objeto original, no en una instancia"));
                 }
+                for target in o.pose_refs() {
+                    // Uno que cuelga de él (o de una instancia suya) se movería con la pose que decide.
+                    let users = |n: &str| {
+                        n == o.name || by_name.get(n).is_some_and(|u| u.instance_of.as_deref() == Some(o.name.as_str()))
+                    };
+                    if !by_name.contains_key(target) {
+                        problems.push(format!("{who}: look_at: no existe el objeto '{target}'"));
+                    } else if users(target) || self.ancestors(target).into_iter().any(users) {
+                        problems.push(format!(
+                            "{who}: look_at: '{target}' no puede ser el propio objeto ni colgar de él (ni de sus instancias)"
+                        ));
+                    }
+                }
             }
             let mut keys = HashSet::new();
             for k in &o.shape_keys {
@@ -1746,6 +1799,20 @@ impl Document {
                         Some(_) => {}
                     },
                     (Some(_), None) => {}
+                }
+                if let Some(i) = self.object_index(&t.object).filter(|_| !t.constraints.is_empty()) {
+                    match self.skeleton_of(i) {
+                        None => problems.push(format!("{what}: constraints: '{}' no tiene skeleton", t.object)),
+                        Some(sk) => {
+                            for name in t.constraints.keys().filter(|n| sk.constraint(n).is_none()) {
+                                problems.push(format!(
+                                    "{what}: '{}' no tiene la restricción '{name}'; restricciones: {}",
+                                    t.object,
+                                    sk.constraint_names()
+                                ));
+                            }
+                        }
+                    }
                 }
                 if let Some(i) = self.object_index(&t.object) {
                     let keys = self.shape_keys_of(i);

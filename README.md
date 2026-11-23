@@ -606,8 +606,8 @@ se calculan solos:
   o retorcer el antebrazo, la malla no se estrangula («efecto caramelo» del
   skinning lineal). El peso del hueso se reparte entre sus segmentos según la
   posición a lo largo de él; en el `.glb` son huesos normales con su giro
-  horneado en claves (los motores no necesitan nada especial). Las claves, la
-  IK y los objetos pegados siguen usando el hueso original. Ejemplo:
+  horneado en claves (los motores no necesitan nada especial). Las claves, las
+  restricciones y los objetos pegados siguen usando el hueso original. Ejemplo:
   `examples/muneca.json` (el mismo giro sin y con segmentos).
 - `weights`: `heat` (por defecto) difunde el peso por la superficie desde los
   huesos que ve cada vértice, como los «pesos automáticos» de Blender: las
@@ -627,18 +627,39 @@ se calculan solos:
 - `bone` en otro objeto (hijo del que tiene el esqueleto) lo pega a un hueso: un
   sombrero a la cabeza, una espada a la mano. Su posición sigue siendo la de
   siempre respecto al padre.
-- `ik` hace que una cadena de huesos siga a un hueso de control (cinemática
-  inversa): `{"bone": "pierna.L", "target": "pie_ik.L", "pole": "rodilla.L"}`
-  gira `pierna.L` y su padre (`chain`, 2 por defecto) para que la punta de
-  `pierna.L` llegue a la cabeza de `pie_ik.L`, doblándose hacia `rodilla.L`
-  (sin `pole`, hacia donde ya se dobla; recta, hacia delante). Con dos huesos
-  la solución es exacta; con más, FABRIK; con uno, el hueso apunta al objetivo.
-  El objetivo y el pole son huesos `deform: false` fuera de la cadena (de la
-  raíz o de la cadera) y se animan con claves; colgar el pie del objetivo lo
-  deja plano en el suelo. En reposo pon el objetivo en la punta (`analyze`
-  avisa si no). Se resuelve después de las claves, en orden, y el `.glb` lleva
-  los giros de la cadena horneados en claves (los motores no necesitan IK).
-  Ejemplo: `examples/agacharse.json` (la cadera baja y los pies no se mueven).
+- `constraints` es la pila de restricciones del esqueleto: se aplican en
+  orden después de las claves y cada una gira un hueso (`bone`) con un peso
+  (`weight`, de 0 a 1). El peso se anima en la pista del objeto con
+  `"constraints": {"pierna.L": [[0, 1], [1, 0]]}` (0 la apaga; el nombre es
+  su `name` o, sin él, el de su hueso). Tres tipos:
+  - `ik` (cinemática inversa): `{"type": "ik", "bone": "pierna.L", "target":
+    "pie_ik.L", "pole": "rodilla.L"}` gira `pierna.L` y su padre (`chain`, 2
+    por defecto) para que la punta de `pierna.L` llegue a la cabeza de
+    `pie_ik.L`, doblándose hacia `rodilla.L` (sin `pole`, hacia donde ya se
+    dobla; recta, hacia delante). Con dos huesos la solución es exacta; con
+    más, FABRIK; con uno, el hueso apunta al objetivo. El objetivo y el pole
+    son huesos `deform: false` fuera de la cadena (de la raíz o de la cadera)
+    y se animan con claves; colgar el pie del objetivo lo deja plano en el
+    suelo. En reposo pon el objetivo en la punta (`analyze` avisa si no).
+  - `look_at`: el hueso gira lo justo para que su punta (o `axis`, una
+    dirección del hueso en reposo: la cara de una cabeza, `[0, 0, 1]`) apunte
+    a otro hueso (`target`) o a otro objeto de la escena (`object`, que no
+    puede colgar de este).
+  - `copy_rotation`: el hueso gira como `from`, en `space` `local` (lo que
+    gira `from` desde su reposo) o `world` (su orientación final), solo en
+    los ejes `axes` (`"xyz"`) y sumado al suyo con `add`.
+
+  `limits` en un hueso (`{"min": [x, y, z], "max": [...]}`, grados en los
+  ejes de sus claves) lo deja girar solo entre ellos: claves, IK y
+  restricciones (una rodilla: solo X). La IK los tiene en cuenta y, si no
+  llega, se queda lo más cerca que puede. El `.glb` lleva los giros de los
+  huesos que mueven las restricciones horneados en claves (los motores no
+  necesitan nada). En la interfaz, el gizmo sobre un hueso de una cadena IK
+  activa mueve su objetivo, y la línea de tiempo enseña los pesos del objeto
+  (o del hueso) seleccionado: cambiarlos pone una clave. Las escenas con el
+  campo `ik` de antes se leen como restricciones `ik` al principio de la
+  pila. Ejemplo: `examples/agacharse.json` (la cadera baja, los pies no se
+  mueven y la cabeza sigue a una pelota dentro de sus límites).
 - Un objeto con esqueleto se puede instanciar (`instance_of`): la copia comparte
   malla, huesos y pesos, y se anima con sus propias pistas (`"object": "copia"`),
   así que varios personajes iguales no repiten el cálculo de pesos ni la malla del

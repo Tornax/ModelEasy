@@ -56,8 +56,8 @@ piezas que se atraviesan); con upto, el estado antes de una op.
 de un objeto alto (oculto) a uno de pocos polígonos (normal map y oclusión), lod añade niveles de detalle con \
 presupuesto de triángulos, collision mallas de colisión y pivot el origen (base: lo que se apoya). Con target \
 (godot, unity, unreal, threejs), export elige las opciones de ese motor y, como analyze, avisa de lo que no admite.
-7. Animación: skeleton en el objeto (huesos dentro de la malla: los pesos salen solos; ik para piernas y brazos: \
-op_doc ik), bone pega otro objeto a un hueso, shape_keys guarda formas clave (morph targets: op_doc shape_keys), set_animation guarda claves (y \
+7. Animación: skeleton en el objeto (huesos dentro de la malla: los pesos salen solos; constraints: ik para \
+piernas y brazos, mirar a un objeto, copiar giros, y limits en los huesos: op_doc constraints), bone pega otro objeto a un hueso, shape_keys guarda formas clave (morph targets: op_doc shape_keys), set_animation guarda claves (y \
 pesos de formas) y render_views con animation (y bones) muestra las poses; el .glb lleva esqueletos, formas y \
 animaciones.
 
@@ -155,10 +155,17 @@ nombre; las demás, lo que no está en ningún grupo; piezas cercanas no se mezc
     ("shape_keys", "campo del objeto: [{name, weight=0 (peso en reposo; la escena se ve con él), params: [{op: índice, \
 set: {campo: valor}}] (cambia ops del objeto), ops: [...] (ediciones al final: translate con falloff, smooth)}] \
 formas clave (morph targets del .glb): misma topología, solo mueven vértices. Se animan con shapes en las pistas."),
-    ("ik", "campo ik del skeleton: [{bone (último de la cadena), target (hueso de control, hijo de la raíz: \
-la punta de bone va a su cabeza), pole (hueso hacia el que se dobla rodilla o codo; sin él, hacia donde ya se dobla), \
-chain=2 (huesos contando bone; 2 exacta, más FABRIK, 1 apunta)}]. Anima el target (y el pole); en reposo pon el \
-target en la punta. Hijos de la cadena la siguen; el pie suele colgar del target. El .glb lleva los giros horneados."),
+    ("constraints", "campo constraints del skeleton: pila que se resuelve en orden tras las claves. Todas: {type, \
+bone (el que gira), weight=1 (0-1; se anima con constraints en la pista del objeto: {name: [[t, peso]]}, 0 la apaga), \
+name (=bone; distinto si dos giran el mismo hueso)}. ik: {bone (último de la cadena), target (hueso de control, hijo \
+de la raíz: la punta de bone va a su cabeza), pole (hueso hacia el que se dobla rodilla o codo; sin él, hacia donde ya \
+se dobla), chain=2 (huesos contando bone; 2 exacta, más FABRIK, 1 apunta)}: anima el target (y el pole); en reposo pon \
+el target en la punta; el pie suele colgar del target. look_at: {target (hueso) u object (otro objeto, no uno que \
+cuelgue de este), axis (dirección en reposo que apunta; sin ella, la del hueso; cabeza: [0,0,1])}: gira lo justo \
+para apuntar ahí (cabeza, ojos, cañón). copy_rotation: {from (hueso), axes=\"xyz\" \
+(los que copia), space=local (lo que gira from desde su reposo) | world (su orientación final), add=false (suma al \
+suyo)}. En un hueso, limits: {min: [x,y,z], max} grados en los ejes de sus claves: claves y restricciones no lo giran \
+fuera (la IK llega lo más cerca que le dejan; rodilla: solo X). El .glb lleva los giros horneados."),
     ("select", "una etiqueta (\"top\") o {tags: [...] (alguna), not_tags, normal: [x,y,z], angle=30 (grados), \
 min: [x,y,z], max: [x,y,z] (caja que contiene el centro de la cara; null deja libre un eje), material}; \
 todas las condiciones a la vez."),
@@ -302,7 +309,7 @@ fn tracks_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "array", "items": {"type": "object"}, "description": "{object, bone (sin él, el objeto), \
 interpolation=linear (step | smooth: curva que frena en las claves), rotation_mode=euler (quat: \
 camino más corto, claves directas al .glb), position, rotation (grados), scale: \
-[[t, [x,y,z]], ...], shapes: {forma clave: [[t, peso], ...]}, clip: animación del archivo de su op import \
+[[t, [x,y,z]], ...], shapes: {forma clave: [[t, peso], ...]}, constraints: {restricción: [[t, peso]]}, clip: animación del archivo de su op import \
 (mueve sus huesos; los que tengan pista propia usan la suya)} t en s, en aumento. Objeto: valores de su transformación. Hueso: se suman al reposo \
 (rotation gira sobre su head, en ejes del objeto; con roll, rotation y scale en los del hueso)."})
 }
@@ -491,8 +498,8 @@ pub struct AddObjectArgs {
     pub pivot: Option<Value>,
     /// Esqueleto: {bones: [{name, parent, head: [x,y,z] (articulación), tail, deform=true, roll (grados: ejes
     /// propios como Blender, +Y a la punta; sus claves giran y escalan en ellos), twist_segments (2-8: reparte el giro
-    /// sobre su eje y el del hijo de la punta: antebrazo)}] en la malla; weights=heat (suave: personajes) | rigid (cada pieza suelta con un hueso: máquinas) | voxel (por volumen: piezas que se atraviesan, ropa) | imported (los del .glb de import); assign:
-    /// [{bone, select}] fija caras; ik: cadenas que siguen a un hueso de control (op_doc ik)}.
+    /// sobre su eje y el del hijo de la punta: antebrazo), limits}] en la malla; weights=heat (suave: personajes) | rigid (cada pieza suelta con un hueso: máquinas) | voxel (por volumen: piezas que se atraviesan, ropa) | imported (los del .glb de import); assign:
+    /// [{bone, select}] fija caras; constraints: ik, look_at, copy_rotation (op_doc constraints)}.
     #[serde(default)]
     #[schemars(schema_with = "object_schema")]
     pub skeleton: Option<Value>,
@@ -1997,6 +2004,8 @@ mod tests {
         let mut terms = Vec::new();
         schema_terms(&schemars::schema_for!(Op).to_value(), &mut terms);
         schema_terms(&schemars::schema_for!(Selection).to_value(), &mut terms);
+        schema_terms(&schemars::schema_for!(modeleasy_core::Constraint).to_value(), &mut terms);
+        schema_terms(&schemars::schema_for!(modeleasy_core::RotationLimits).to_value(), &mut terms);
         assert!(terms.len() > 40, "{terms:?}");
         let all = op_doc(&[]).unwrap();
         for term in terms {

@@ -1359,15 +1359,22 @@ fn write_animations(
                 "interpolation": if step { "STEP" } else { "LINEAR" }}));
             channels.push(json!({"sampler": samplers.len() - 1, "target": {"node": node, "path": path}}));
         };
-        // Huesos que mueven la IK y los segmentos de giro en los objetos que
-        // anima: su giro va horneado (los segmentos van detrás en `rig`).
+        // Huesos que mueven las restricciones (o tienen límites) y los
+        // segmentos de giro en los objetos que anima: su giro va horneado (los
+        // segmentos van detrás en `rig`). Si miran a otros objetos, también
+        // cuando se mueven ellos.
         let mut ik_bones: HashMap<usize, Vec<usize>> = HashMap::new();
         for (index, o) in doc.objects.iter().enumerate() {
             let Some(sk) = doc.skeleton_of(index) else { continue };
-            if !targets.joints.contains_key(&index) || !anim.all_tracks().any(|t| t.object == o.name && t.bone.is_some()) {
+            let watches = sk.constraints.iter().any(|c| c.object_ref().is_some());
+            let animated = anim.all_tracks().any(|t| {
+                (t.object == o.name && (t.bone.is_some() || !t.constraints.is_empty())) || (watches && t.object != o.name)
+            });
+            if !targets.joints.contains_key(&index) || !animated {
                 continue;
             }
-            let mut bones: Vec<usize> = sk.ik.iter().flat_map(|ik| sk.ik_chain(ik)).collect();
+            let mut bones: Vec<usize> = sk.constrained_bones();
+            bones.extend((0..sk.bones.len()).filter(|&b| sk.bones[b].limits.is_some()));
             bones.sort_unstable();
             bones.dedup();
             bones.extend(sk.bones.len()..sk.rig().bones.len());
@@ -1513,20 +1520,31 @@ fn write_animations(
                 continue;
             };
             let name = &doc.objects[index].name;
+            let watches = sk.constraints.iter().any(|c| c.object_ref().is_some());
             let mut times: Vec<f64> = anim
                 .all_tracks()
-                .filter(|t| t.object == *name)
-                .flat_map(|t| Channel::ALL.iter().flat_map(|c| t.keys(*c).iter().map(|k| k.0)))
+                .filter(|t| t.object == *name || watches)
+                .flat_map(|t| t.key_times())
                 .chain([0.0])
                 .collect();
             times.sort_by(f64::total_cmp);
             times.dedup();
             let parents = sk.rig().parents();
+            // La pose de cada instante, una vez para todos los huesos.
+            let posed = std::cell::RefCell::new(HashMap::<u64, Vec<modeleasy_geom::anim::BonePose>>::new());
+            let pose_at = |t: f64, i: usize| -> glam::DQuat {
+                posed
+                    .borrow_mut()
+                    .entry(t.to_bits())
+                    .or_insert_with(|| modeleasy_geom::anim::object_bone_poses(doc, index, Some(anim), t))
+                    .get(i)
+                    .map_or(glam::DQuat::IDENTITY, |p| p.rotation)
+            };
             for &i in bones {
                 let parent_rot = parents[i].map_or(glam::DQuat::IDENTITY, |p| rots[p]).inverse();
                 let own = rots[i];
                 let (times, values) = sample_curve(&times, ANIMATION_FPS, true, 1e-4, |t| {
-                    let r = modeleasy_geom::anim::bone_poses(sk, Some(anim), name, t)[i].rotation;
+                    let r = pose_at(t, i);
                     let q = parent_rot * r * own;
                     [q.x, q.y, q.z, q.w]
                 });
@@ -2431,6 +2449,54 @@ mod tests {
             assert!((foot - control).length() < 1e-9, "t={t}: {foot} {control}");
             assert!((origins["pie"].as_dvec3() - foot - glam::DVec3::new(0.0, 0.0, 0.1)).length() < 0.2);
         }
+    }
+
+    #[test]
+    fn constraint_stack_is_baked_like_the_views() {
+        // Un cuello que mira a una pelota que se mueve (sin claves de huesos),
+        // un brazo cuya IK se apaga a mitad y una mano que copia el giro del
+        // control con límites.
+        let doc = Document::from_json(
+            r#"{"name": "x", "objects": [
+                {"name": "cuerpo", "ops": [
+                    {"op": "cube", "size": [0.12, 0.6, 0.12], "segments": [1, 6, 1], "center": [0, 1.3, 0]},
+                    {"op": "cube", "size": [0.8, 0.1, 0.1], "segments": [8, 1, 1], "center": [0.4, 1.0, 0]}],
+                 "skeleton": {"bones": [
+                    {"name": "raiz", "head": [0, 0.9, 0], "tail": [0, 1.0, 0], "deform": false},
+                    {"name": "cuello", "parent": "raiz", "head": [0, 1.0, 0], "tail": [0, 1.6, 0]},
+                    {"name": "brazo", "parent": "raiz", "head": [0.05, 1.0, 0], "tail": [0.4, 1.0, -0.02]},
+                    {"name": "antebrazo", "parent": "brazo", "head": [0.4, 1.0, -0.02], "tail": [0.75, 1.0, 0]},
+                    {"name": "mano", "parent": "antebrazo", "head": [0.75, 1.0, 0], "tail": [0.8, 1.0, 0],
+                     "limits": {"min": [-20, -20, -20], "max": [20, 20, 20]}},
+                    {"name": "control", "parent": "raiz", "head": [0.75, 1.0, 0], "tail": [0.75, 1.1, 0], "deform": false}],
+                  "constraints": [
+                    {"type": "look_at", "bone": "cuello", "object": "pelota"},
+                    {"type": "ik", "bone": "antebrazo", "target": "control"},
+                    {"type": "copy_rotation", "bone": "mano", "from": "control", "space": "world"}]}},
+                {"name": "pelota", "position": [0, 3, 0], "ops": [{"op": "sphere", "radius": 0.1, "segments": 8, "rings": 4}]}],
+             "animations": [{"name": "a", "tracks": [
+                {"object": "pelota", "position": [[0, [0, 3, 0]], [1, [2, 2, 1]]]},
+                {"object": "cuerpo", "constraints": {"antebrazo": [[0, 1], [0.5, 1], [1, 0]]}},
+                {"object": "cuerpo", "bone": "control", "position": [[0, [0, 0, 0]], [1, [-0.2, 0.2, 0.1]]],
+                 "rotation": [[0, [0, 0, 0]], [1, [0, 0, 60]]]}]}]}"#,
+        )
+        .unwrap();
+        assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+        let scene = evaluate(&doc).unwrap();
+        let (bytes, _) = write_glb_with(&doc, &scene, GlbOptions::default()).unwrap();
+        let anim = doc.animation("a");
+        for t in [0.0f32, 0.3, 0.5, 0.75, 1.0] {
+            let (boxes, _) = play_glb(&bytes, "a", t);
+            let posed = modeleasy_geom::anim::pose_scene(&doc, &scene, anim, t as f64);
+            let (lo, hi) = modeleasy_geom::report::world_bbox(&posed, "cuerpo").unwrap();
+            let (glo, ghi) = boxes["cuerpo_malla"];
+            let err = (glo.as_dvec3() - lo).abs().max((ghi.as_dvec3() - hi).abs()).max_element();
+            assert!(err < 2e-3, "t={t}: glb {glo}..{ghi}, vista {lo}..{hi}");
+        }
+        // El cuello sigue a la pelota: al final, inclinado hacia ella.
+        let end = modeleasy_geom::anim::pose_scene(&doc, &scene, anim, 1.0);
+        let (_, hi) = modeleasy_geom::report::world_bbox(&end, "cuerpo").unwrap();
+        assert!(hi.z > 0.1, "{hi}");
     }
 
     #[test]

@@ -1,14 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-23.** Última tarea: Fase 10 d), `import` como sub-escena. Los huesos
-del archivo se derivan de la op en cada carga y edición (`import::refresh`) y
-sus animaciones son pistas `clip` que se resuelven sin guardar claves; las
-piezas rígidas animadas de glTF y los objetos de la biblioteca (esqueletos,
-hijos animados, objetos pegados a huesos) llegan como huesos.
+**2026-11-23.** Última tarea: Fase 10 e), pila de restricciones en el rig.
+`constraints` en el esqueleto (`ik`, `look_at` a un hueso u objeto con `axis`,
+`copy_rotation`) con peso animable en la pista del objeto, `limits` por hueso
+que respetan claves, IK y restricciones, y el gizmo sobre una cadena IK mueve
+su objetivo. El campo `ik` de antes se sigue leyendo.
 
-**Siguiente:** Fase 10 e), pila de restricciones en el rig. Siguen sin
-ejecutar los tests de motores (9.5).
+**Siguiente:** Fase 10 f), ediciones a mano proyectadas sobre la superficie.
+Siguen sin ejecutar los tests de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -52,6 +52,8 @@ diario completo que había aquí).
   `max_aspect` y el refinado (se ignora al cargar escenas viejas).
 - **Fase 10 d):** esqueleto derivado de la op `import`, pistas `clip`, piezas
   rígidas animadas de glTF y rig de la biblioteca.
+- **Fase 10 e):** pila de restricciones (`ik`, `look_at`, `copy_rotation`) con
+  pesos animables, límites de giro por hueso y gizmo que mueve el objetivo IK.
 
 ## Pendiente
 
@@ -69,9 +71,6 @@ diario completo que había aquí).
 - [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
   por vértice (deformar con caída, grafo de nodos) y `assign` como op que
   marca caras, en vez de selecciones en el esqueleto).
-- [ ] e) Pila de restricciones en el rig: IK con peso y límites que se puede
-  apagar en una animación, copiar giro, mirar a un objeto; el gizmo en pose
-  mueve el objetivo de la IK.
 - [ ] f) Ediciones a mano que sobreviven a la lista de ops, guardadas
   proyectadas sobre la superficie (punto más cercano), no por índice: formas
   clave esculpidas, pesos pintados, jaula de `bake` editable. (Identidad
@@ -216,12 +215,20 @@ diario completo que había aquí).
 - Esqueletos: skinning lineal (giros muy fuertes de un hueso sobre su eje
   estrechan la malla, «caramelo», salvo con `twist_segments`; estos reparten
   el giro entre -180° y 180°, así que la mano girada más de media vuelta lo
-  reparte por el otro lado). La IK (`ik`) no tiene peso ni límites de giro por
-  articulación y no se puede apagar en una animación; no hay otras
-  restricciones (copiar giro, mirar a un objeto). Un hueso sin `roll` gira y
+  reparte por el otro lado). Un hueso sin `roll` gira y
   escala en los ejes del objeto: en el `.glb` su +Y va hacia la punta por el
   giro más corto, y si tiene escala no uniforme en alguna animación se queda
   sin giro (glTF escala en los ejes del nodo); con `roll` no hay esa diferencia.
+- Restricciones: los `limits` recortan cada ángulo de Euler X→Y→Z por
+  separado (cerca de ±90° en Y la descomposición cambia de rama). La IK con
+  límites se ajusta hueso a hueso desde la solución sin ellos y llega tan cerca
+  como encuentra (no sigue el pole en ese ajuste). `look_at` gira lo justo
+  (no fija hacia dónde queda «arriba»), mira al origen de un objeto (no a uno
+  de sus huesos) y `copy_rotation` copia de huesos, no de objetos. Las
+  restricciones también actúan sin animación: si en reposo no se cumplen, la
+  vista de reposo no es la malla en reposo del `.glb` (`analyze` lo avisa con
+  objetivos que son huesos). Miradas en ciclo entre objetos dejan sin
+  objetivo a la primera que no se puede resolver.
 - Pesos `heat`: el calor pasa entre piezas sueltas solo donde se tocan (a
   menos de media arista) y los dos lados reciben calor del mismo hueso; una
   pieza que no ve ningún hueso ni toca otra con calor toma el más cercano, y los vértices tapados por otra pieza solo
@@ -237,8 +244,8 @@ diario completo que había aquí).
   pesos `morphs` de la op. Los huesos del archivo (y las piezas rígidas
   animadas, como huesos; lo que no cuelga de ninguno, de una `raiz` quieta) se
   rehacen desde la op al cargar y al editar: sus cambios a mano se pierden
-  (salvo `twist_segments`) y renombrar uno lo duplica; los del usuario, `ik` y
-  `assign` se quedan. Cada animación del archivo es una pista `clip` del
+  (salvo `twist_segments` y `limits`) y renombrar uno lo duplica; los del
+  usuario, las restricciones y `assign` se quedan. Cada animación del archivo es una pista `clip` del
   objeto: empieza en 0 a su velocidad, y la pista propia de un hueso manda
   (poner una clave a un hueso del clip copia sus claves a una pista propia).
   Los pesos `imported` van por nombre de hueso (renombrar un
@@ -274,5 +281,6 @@ diario completo que había aquí).
   otras medidas). El `.glb` no lleva tangentes en los morph targets (los mapas
   de normales usan las de la base). En la interfaz, el LOD de un objeto en pose
   no lleva las formas animadas (sí las de reposo).
-- En la interfaz, el gizmo sobre la pose no mueve un hueso de una cadena IK
-  (lo dice la barra de estado).
+- En la interfaz, el gizmo sobre la pose de un hueso de una cadena IK activa
+  mueve su objetivo, y uno que gira del todo un `look_at` o `copy_rotation` no
+  se posa (lo dice la barra de estado: baja su peso).

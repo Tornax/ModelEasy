@@ -1,5 +1,5 @@
-//! Cinemática inversa: gira los huesos de cada cadena (`Skeleton::ik`) para
-//! que su punta llegue al objetivo.
+//! Cinemática inversa: gira los huesos de una cadena (`IkChain`, en la pila
+//! de restricciones del esqueleto) para que su punta llegue al objetivo.
 //!
 //! Se resuelve sobre la pose de las claves, cadena a cadena y en el espacio
 //! de la malla:
@@ -17,65 +17,137 @@
 //! hijos de la cadena (el pie) la siguen y el `.glb` lo exporta como claves.
 
 use glam::{DMat3, DMat4, DQuat, DVec3};
-use modeleasy_core::Skeleton;
+use modeleasy_core::{euler_quat, quat_to_euler, Bone, IkChain, Skeleton};
 
 use crate::anim::{pose_globals, BonePose};
 
 /// Vueltas de FABRIK como mucho.
 const FABRIK_ITERATIONS: usize = 64;
 
-/// Resuelve las cadenas IK del esqueleto sobre `poses` (las de las claves).
-pub fn solve(sk: &Skeleton, poses: &mut [BonePose]) {
-    if sk.ik.is_empty() || poses.len() != sk.bones.len() {
+/// Vueltas del ajuste dentro de los límites como mucho.
+const LIMITED_ITERATIONS: usize = 32;
+
+/// Resuelve una cadena IK sobre `poses` (las de las claves y las restricciones
+/// anteriores) con peso `weight` (0 a 1): mezcla el giro de cada hueso con
+/// el de antes. Los huesos con `limits` se quedan dentro de ellos.
+pub fn solve_chain(sk: &Skeleton, ik: &IkChain, poses: &mut [BonePose], weight: f64) {
+    let parents = sk.parents();
+    let chain = sk.ik_chain(ik);
+    let (Some(target), Some(&end)) = (sk.bone_index(&ik.target), chain.last()) else {
+        return;
+    };
+    if chain.len() != ik.chain || poses.len() != sk.bones.len() {
         return;
     }
-    let parents = sk.parents();
-    for ik in &sk.ik {
-        let chain = sk.ik_chain(ik);
-        let (Some(target), Some(&end)) = (sk.bone_index(&ik.target), chain.last()) else {
-            continue;
-        };
-        if chain.len() != ik.chain {
+    let before: Vec<DQuat> = chain.iter().map(|&b| poses[b].rotation).collect();
+    let globals = pose_globals(sk, poses);
+    let head = |g: &[DMat4], i: usize| g[i].transform_point3(DVec3::ZERO);
+    let tail_offset = DVec3::from(sk.bones[end].tail) - DVec3::from(sk.bones[end].head);
+    let joints = |g: &[DMat4]| -> Vec<DVec3> {
+        let mut p: Vec<DVec3> = chain.iter().map(|&i| head(g, i)).collect();
+        p.push(g[end].transform_point3(tail_offset));
+        p
+    };
+    let start = joints(&globals);
+    let goal = head(&globals, target);
+    let pole = ik.pole.as_deref().and_then(|p| sk.bone_index(p)).map(|p| head(&globals, p));
+    let Some((turn, solved)) = place(&start, goal, pole) else {
+        return;
+    };
+    // Cada hueso, de la raíz a la punta, hacia su nueva dirección.
+    let normal = (solved[1] - solved[0]).cross(solved[solved.len() - 1] - solved[0]);
+    for (k, &bone) in chain.iter().enumerate() {
+        let g = pose_globals(sk, poses);
+        let now = joints(&g);
+        let mut from = now[k + 1] - now[k];
+        let mut delta = DQuat::IDENTITY;
+        if k == 0 {
+            delta = turn;
+            from = turn * from;
+        }
+        delta = arc(from, solved[k + 1] - solved[k], normal) * delta;
+        if delta.xyz().length() < 1e-14 {
             continue;
         }
-        let globals = pose_globals(sk, poses);
-        let head = |g: &[DMat4], i: usize| g[i].transform_point3(DVec3::ZERO);
-        let tail_offset = DVec3::from(sk.bones[end].tail) - DVec3::from(sk.bones[end].head);
-        let joints = |g: &[DMat4]| -> Vec<DVec3> {
-            let mut p: Vec<DVec3> = chain.iter().map(|&i| head(g, i)).collect();
-            p.push(g[end].transform_point3(tail_offset));
-            p
-        };
-        let start = joints(&globals);
-        let goal = head(&globals, target);
-        let pole = ik.pole.as_deref().and_then(|p| sk.bone_index(p)).map(|p| head(&globals, p));
-        let Some((turn, solved)) = place(&start, goal, pole) else {
-            continue;
-        };
-        // Cada hueso, de la raíz a la punta, hacia su nueva dirección.
-        let normal = (solved[1] - solved[0]).cross(solved[solved.len() - 1] - solved[0]);
-        for (k, &bone) in chain.iter().enumerate() {
-            let g = pose_globals(sk, poses);
-            let now = joints(&g);
-            let mut from = now[k + 1] - now[k];
-            let mut delta = DQuat::IDENTITY;
-            if k == 0 {
-                delta = turn;
-                from = turn * from;
-            }
-            delta = arc(from, solved[k + 1] - solved[k], normal) * delta;
-            if delta.xyz().length() < 1e-14 {
-                continue;
-            }
-            // En los ejes del padre: R' = Qp⁻¹ · Δ · Qp · R.
-            let parent = parents[bone].map_or(DQuat::IDENTITY, |p| g[p].to_scale_rotation_translation().1);
-            poses[bone].rotation = (parent.inverse() * delta * parent * poses[bone].rotation).normalize();
+        turn_bone(&parents, &g, poses, bone, delta);
+    }
+    if chain.iter().any(|&b| sk.bones[b].limits.is_some()) {
+        for &b in &chain {
+            poses[b].rotation = limit(&sk.bones[b], poses[b].rotation);
+        }
+        within_limits(sk, &parents, &chain, tail_offset, goal, poses);
+    }
+    if weight < 1.0 {
+        for (k, &b) in chain.iter().enumerate() {
+            poses[b].rotation = limit(&sk.bones[b], before[k].slerp(poses[b].rotation, weight).normalize());
         }
     }
 }
 
+/// Gira el hueso `bone` con `delta` (en los ejes de la malla, sobre su
+/// cabeza) dadas las matrices `g` de la pose: en los ejes del padre,
+/// R' = Qp⁻¹ · Δ · Qp · R.
+pub(crate) fn turn_bone(parents: &[Option<usize>], g: &[DMat4], poses: &mut [BonePose], bone: usize, delta: DQuat) {
+    let parent = parents[bone].map_or(DQuat::IDENTITY, |p| g[p].to_scale_rotation_translation().1);
+    poses[bone].rotation = (parent.inverse() * delta * parent * poses[bone].rotation).normalize();
+}
+
+/// El giro `rotation` (en los ejes del objeto, respecto al padre) dentro de
+/// los límites del hueso, que van en los ejes de sus claves.
+pub fn limit(bone: &Bone, rotation: DQuat) -> DQuat {
+    let Some(limits) = &bone.limits else {
+        return rotation;
+    };
+    let frame = bone.key_frame();
+    let euler = quat_to_euler(frame.inverse() * rotation * frame);
+    let clamped = limits.clamp(euler);
+    if clamped == euler {
+        return rotation;
+    }
+    (frame * euler_quat(clamped) * frame.inverse()).normalize()
+}
+
+/// Acerca la punta de la cadena a `goal` girando un hueso cada vez (de la
+/// punta a la raíz) dentro de sus límites: llega si los límites lo dejan y,
+/// si no, se queda lo más cerca que encuentra.
+fn within_limits(
+    sk: &Skeleton,
+    parents: &[Option<usize>],
+    chain: &[usize],
+    tail_offset: DVec3,
+    goal: DVec3,
+    poses: &mut [BonePose],
+) {
+    let end = *chain.last().expect("cadena con huesos");
+    let tip = |poses: &[BonePose]| pose_globals(sk, poses)[end].transform_point3(tail_offset);
+    let total: f64 = chain.iter().map(|&b| (DVec3::from(sk.bones[b].tail) - DVec3::from(sk.bones[b].head)).length()).sum();
+    let tol = 1e-7 * total.max(1e-9);
+    let mut best = (tip(poses) - goal).length();
+    for _ in 0..LIMITED_ITERATIONS {
+        if best < tol {
+            break;
+        }
+        for &bone in chain.iter().rev() {
+            let g = pose_globals(sk, poses);
+            let head = g[bone].transform_point3(DVec3::ZERO);
+            let now = g[end].transform_point3(tail_offset);
+            let delta = arc(now - head, goal - head, DVec3::ZERO);
+            if delta.xyz().length() < 1e-14 {
+                continue;
+            }
+            turn_bone(parents, &g, poses, bone, delta);
+            poses[bone].rotation = limit(&sk.bones[bone], poses[bone].rotation);
+        }
+        let gap = (tip(poses) - goal).length();
+        if gap > best - tol {
+            break;
+        }
+        best = gap;
+    }
+}
+
 /// Giro más corto de `from` a `to`; media vuelta sobre `normal` si son opuestos.
-fn arc(from: DVec3, to: DVec3, normal: DVec3) -> DQuat {
+pub(crate) fn arc(from: DVec3, to: DVec3, normal: DVec3) -> DQuat {
     let (a, b) = (from.normalize_or_zero(), to.normalize_or_zero());
     if a == DVec3::ZERO || b == DVec3::ZERO {
         return DQuat::IDENTITY;
@@ -323,7 +395,7 @@ mod tests {
         for (old, new) in [("espinilla", "tibia"), ("control", "pie_ik"), ("rodilla", "polo")] {
             doc.rename_bone("o", old, new).unwrap();
         }
-        let ik = &doc.objects[0].skeleton.as_ref().unwrap().ik[0];
+        let ik = &doc.objects[0].skeleton.as_ref().unwrap().ik_chains().next().unwrap();
         assert_eq!(
             (ik.bone.as_str(), ik.target.as_str(), ik.pole.as_deref()),
             ("tibia", "pie_ik", Some("polo"))
@@ -337,6 +409,35 @@ mod tests {
         let lines = crate::anim::bone_lines(&doc, &posed, doc.animation("a"), 0.0);
         let tibia = lines.iter().find(|l| l.bone == "tibia").unwrap();
         assert!((tibia.tail - DVec3::new(0.0, 0.3, 0.1)).length() < 1e-9, "{:?}", tibia.tail);
+    }
+
+    #[test]
+    fn weight_mixes_and_limits_hold_the_knee() {
+        let mut sk = leg(r#"{"bone": "espinilla", "target": "control", "pole": "rodilla", "weight": 0.5}"#);
+        assert!(sk.validate().is_ok(), "{:?}", sk.validate());
+        let a = anim(r#"{"object": "o", "bone": "control", "position": [[0, [0, 0.1, 0.1]]]}"#);
+        let tip = |sk: &Skeleton, a: &Animation| {
+            let g = bone_globals(sk, Some(a), "o", 0.0);
+            point(&g, sk, "espinilla", true)
+        };
+        // A medias, la punta no llega pero se acerca.
+        let half = tip(&sk, &a);
+        let goal = DVec3::new(0.0, 0.1, 0.1);
+        assert!((half - goal).length() > 0.01 && (half - goal).length() < goal.length() * 0.75, "{half}");
+        // La rodilla solo se dobla hasta 60° (en X, hacia atrás): si llega, llega igual.
+        *sk.constraints[0].weight_mut() = 1.0;
+        sk.bones[2].limits = Some(modeleasy_core::RotationLimits { min: [0.0, 0.0, 0.0], max: [60.0, 0.0, 0.0] });
+        assert!((tip(&sk, &a) - goal).length() < 1e-6, "{}", tip(&sk, &a));
+        // Si hace falta doblarla más, se queda en 60° lo más cerca que puede.
+        let a = anim(r#"{"object": "o", "bone": "control", "position": [[0, [0, 0.6, 0.1]]]}"#);
+        let poses = bone_poses(&sk, Some(&a), "o", 0.0);
+        let knee = modeleasy_core::quat_to_euler(poses[2].rotation);
+        assert!(knee[0] <= 60.0 + 1e-6 && knee[1].abs() < 1e-6 && knee[2].abs() < 1e-6, "{knee:?}");
+        assert!((knee[0] - 60.0).abs() < 1e-3, "{knee:?}");
+        let free = leg(r#"{"bone": "espinilla", "target": "control", "pole": "rodilla"}"#);
+        let goal = DVec3::new(0.0, 0.6, 0.1);
+        let (limited, unlimited) = ((tip(&sk, &a) - goal).length(), (tip(&free, &a) - goal).length());
+        assert!(unlimited < 1e-6 && limited > 0.05 && limited < 0.6, "{limited} {unlimited}");
     }
 
     #[test]

@@ -52,6 +52,39 @@ pub struct Bone {
     /// en su lugar y van en el `.glb` como huesos normales.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub twist_segments: usize,
+    /// Cuánto puede girar desde el reposo: el giro final (claves, IK y
+    /// restricciones) no sale de ellos y la IK los tiene en cuenta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<RotationLimits>,
+}
+
+/// Límites del giro de un hueso respecto a su padre, en grados X→Y→Z en los
+/// ejes de sus claves (los suyos si tiene `roll`; si no, los del objeto).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotationLimits {
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+impl RotationLimits {
+    /// Los ángulos dentro de los límites.
+    pub fn clamp(&self, e: [f64; 3]) -> [f64; 3] {
+        std::array::from_fn(|k| e[k].clamp(self.min[k], self.max[k]))
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        for k in 0..3 {
+            let (lo, hi) = (self.min[k], self.max[k]);
+            if !(lo.is_finite() && hi.is_finite() && (-180.0..=180.0).contains(&lo) && (-180.0..=180.0).contains(&hi)) {
+                return Err("limits: min y max van de -180 a 180 grados".into());
+            }
+            if lo > hi {
+                return Err(format!("limits: min mayor que max en {}", ["x", "y", "z"][k]));
+            }
+        }
+        Ok(())
+    }
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -89,7 +122,7 @@ pub fn twist_name(bone: &str, index: usize) -> String {
 
 impl Bone {
     pub fn new(name: impl Into<String>, head: [f64; 3], tail: [f64; 3]) -> Bone {
-        Bone { name: name.into(), parent: None, head, tail, deform: true, roll: None, twist_segments: 0 }
+        Bone { name: name.into(), parent: None, head, tail, deform: true, roll: None, twist_segments: 0, limits: None }
     }
 
     /// Ejes del hueso en la malla, como los construye Blender: +Y de la
@@ -163,7 +196,7 @@ pub struct BoneAssign {
 
 /// Esqueleto de un objeto: huesos y cómo se calculan los pesos de los vértices.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "SkeletonFile")]
 pub struct Skeleton {
     pub bones: Vec<Bone>,
     #[serde(default, skip_serializing_if = "is_heat")]
@@ -171,9 +204,35 @@ pub struct Skeleton {
     /// Asignaciones a mano, en orden (la última manda).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assign: Vec<BoneAssign>,
-    /// Cadenas de cinemática inversa, resueltas en orden en cada pose.
+    /// Pila de restricciones: se resuelven en orden en cada pose, después de
+    /// las claves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ik: Vec<IkChain>,
+    pub constraints: Vec<Constraint>,
+}
+
+/// El esqueleto como se lee: las escenas de antes guardaban las cadenas IK
+/// en `ik` (van delante de la pila, que entonces no existía).
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SkeletonFile {
+    bones: Vec<Bone>,
+    #[serde(default)]
+    weights: WeightMode,
+    #[serde(default)]
+    assign: Vec<BoneAssign>,
+    #[serde(default)]
+    #[schemars(skip)]
+    ik: Vec<IkChain>,
+    #[serde(default)]
+    constraints: Vec<Constraint>,
+}
+
+impl From<SkeletonFile> for Skeleton {
+    fn from(f: SkeletonFile) -> Skeleton {
+        let mut constraints: Vec<Constraint> = f.ik.into_iter().map(Constraint::Ik).collect();
+        constraints.extend(f.constraints);
+        Skeleton { bones: f.bones, weights: f.weights, assign: f.assign, constraints }
+    }
 }
 
 fn two() -> usize {
@@ -184,14 +243,31 @@ fn is_two(n: &usize) -> bool {
     *n == 2
 }
 
+fn one() -> f64 {
+    1.0
+}
+
+fn is_one(x: &f64) -> bool {
+    *x == 1.0
+}
+
 /// Cinemática inversa: los `chain` huesos que acaban en `bone` (él y sus
 /// padres) giran para que la punta de `bone` llegue a la cabeza de `target`.
-/// Con dos huesos (pierna, brazo) la solución es exacta; con más, FABRIK.
-/// Se resuelve después de las claves (las de giro de la cadena solo cuentan
-/// para el plano en que se dobla) y en el `.glb` va horneada en claves.
+/// Con dos huesos (pierna, brazo) la solución es exacta; con más, FABRIK; si
+/// algún hueso de la cadena tiene `limits`, se ajusta girándolos de uno en
+/// uno dentro de ellos (llega tan cerca como le dejan).
+/// Las claves de giro de la cadena solo cuentan para el plano en que se
+/// dobla (con `weight` 1); en el `.glb` va horneada en claves.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct IkChain {
+    /// Nombre con el que se anima su peso (sin él, el de `bone`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Cuánto manda sobre las claves (0 a 1); se anima con `constraints` en
+    /// la pista del objeto.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub weight: f64,
     /// Último hueso de la cadena (espinilla, antebrazo).
     pub bone: String,
     /// Hueso de control (normalmente `deform: false`, fuera de la cadena) a
@@ -208,7 +284,193 @@ pub struct IkChain {
 
 impl IkChain {
     pub fn new(bone: impl Into<String>, target: impl Into<String>) -> IkChain {
-        IkChain { bone: bone.into(), target: target.into(), pole: None, chain: 2 }
+        IkChain { name: None, weight: 1.0, bone: bone.into(), target: target.into(), pole: None, chain: 2 }
+    }
+}
+
+/// En qué espacio copia el giro `copy_rotation`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Space {
+    /// Lo que gira `from` desde su reposo respecto a su padre (sus claves).
+    #[default]
+    Local,
+    /// La orientación final de `from` con la de sus padres: `bone` queda
+    /// orientado igual, gire lo que gire su padre.
+    World,
+}
+
+fn is_local(s: &Space) -> bool {
+    *s == Space::Local
+}
+
+fn xyz() -> String {
+    "xyz".into()
+}
+
+fn is_xyz(s: &String) -> bool {
+    s == "xyz"
+}
+
+/// Copia el giro de otro hueso (ojos que miran juntos, dedos que siguen a
+/// un control).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CopyRotation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub weight: f64,
+    /// Hueso que gira.
+    pub bone: String,
+    /// Hueso cuyo giro copia (no puede colgar de `bone`).
+    pub from: String,
+    /// Ejes que copia (de los ángulos X→Y→Z en los ejes de las claves de `bone`).
+    #[serde(default = "xyz", skip_serializing_if = "is_xyz")]
+    pub axes: String,
+    #[serde(default, skip_serializing_if = "is_local")]
+    pub space: Space,
+    /// Suma el giro copiado al suyo en vez de sustituirlo.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub add: bool,
+}
+
+/// Gira un hueso (por el camino más corto) para que su punta (o `axis`)
+/// apunte a la cabeza de otro hueso o al origen de un objeto.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LookAt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub weight: f64,
+    pub bone: String,
+    /// Hueso del mismo esqueleto al que mira (no puede colgar de `bone`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Otro objeto de la escena al que mira (no el propio ni uno que cuelgue de él).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object: Option<String>,
+    /// Dirección del hueso en reposo, en la malla, que apunta al objetivo
+    /// (la cara de una cabeza que va hacia arriba: [0, 0, 1]); sin ella, de
+    /// la cabeza a la punta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<[f64; 3]>,
+}
+
+impl LookAt {
+    /// La dirección que apunta, en la malla en reposo (unitaria).
+    pub fn rest_axis(&self, bone: &Bone) -> DVec3 {
+        self.axis.map_or(DVec3::from(bone.tail) - DVec3::from(bone.head), DVec3::from).normalize_or_zero()
+    }
+}
+
+/// Una restricción de la pila del esqueleto.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Constraint {
+    Ik(IkChain),
+    CopyRotation(CopyRotation),
+    LookAt(LookAt),
+}
+
+impl Constraint {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Constraint::Ik(_) => "ik",
+            Constraint::CopyRotation(_) => "copy_rotation",
+            Constraint::LookAt(_) => "look_at",
+        }
+    }
+
+    /// Hueso que gira (el último de la cadena en la IK).
+    pub fn bone(&self) -> &str {
+        match self {
+            Constraint::Ik(c) => &c.bone,
+            Constraint::CopyRotation(c) => &c.bone,
+            Constraint::LookAt(c) => &c.bone,
+        }
+    }
+
+    fn name_field(&self) -> &Option<String> {
+        match self {
+            Constraint::Ik(c) => &c.name,
+            Constraint::CopyRotation(c) => &c.name,
+            Constraint::LookAt(c) => &c.name,
+        }
+    }
+
+    /// Nombre con que se anima su peso: `name` o, sin él, el de su hueso.
+    pub fn id(&self) -> &str {
+        self.name_field().as_deref().unwrap_or(self.bone())
+    }
+
+    /// ¿Se llama como su hueso (sin `name`)? Renombrar el hueso la renombra.
+    pub fn named_by_bone(&self) -> bool {
+        self.name_field().is_none()
+    }
+
+    pub fn weight(&self) -> f64 {
+        match self {
+            Constraint::Ik(c) => c.weight,
+            Constraint::CopyRotation(c) => c.weight,
+            Constraint::LookAt(c) => c.weight,
+        }
+    }
+
+    pub fn weight_mut(&mut self) -> &mut f64 {
+        match self {
+            Constraint::Ik(c) => &mut c.weight,
+            Constraint::CopyRotation(c) => &mut c.weight,
+            Constraint::LookAt(c) => &mut c.weight,
+        }
+    }
+
+    pub fn name_mut(&mut self) -> &mut Option<String> {
+        match self {
+            Constraint::Ik(c) => &mut c.name,
+            Constraint::CopyRotation(c) => &mut c.name,
+            Constraint::LookAt(c) => &mut c.name,
+        }
+    }
+
+    pub fn as_ik(&self) -> Option<&IkChain> {
+        match self {
+            Constraint::Ik(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Los huesos que nombra (para renombrar y borrar).
+    pub fn bone_refs_mut(&mut self) -> Vec<&mut String> {
+        match self {
+            Constraint::Ik(c) => [&mut c.bone, &mut c.target].into_iter().chain(c.pole.as_mut()).collect(),
+            Constraint::CopyRotation(c) => vec![&mut c.bone, &mut c.from],
+            Constraint::LookAt(c) => std::iter::once(&mut c.bone).chain(c.target.as_mut()).collect(),
+        }
+    }
+
+    pub fn bone_refs(&self) -> Vec<&str> {
+        match self {
+            Constraint::Ik(c) => [c.bone.as_str(), &c.target].into_iter().chain(c.pole.as_deref()).collect(),
+            Constraint::CopyRotation(c) => vec![&c.bone, &c.from],
+            Constraint::LookAt(c) => std::iter::once(c.bone.as_str()).chain(c.target.as_deref()).collect(),
+        }
+    }
+
+    /// Objeto de la escena que usa (el de `look_at`).
+    pub fn object_ref(&self) -> Option<&str> {
+        match self {
+            Constraint::LookAt(c) => c.object.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn object_ref_mut(&mut self) -> Option<&mut String> {
+        match self {
+            Constraint::LookAt(c) => c.object.as_mut(),
+            _ => None,
+        }
     }
 }
 
@@ -246,6 +508,48 @@ impl Skeleton {
             }
         }
         out
+    }
+
+    /// Las cadenas IK de la pila, en orden.
+    pub fn ik_chains(&self) -> impl Iterator<Item = &IkChain> {
+        self.constraints.iter().filter_map(Constraint::as_ik)
+    }
+
+    /// La restricción que se anima con este nombre.
+    pub fn constraint(&self, id: &str) -> Option<&Constraint> {
+        self.constraints.iter().find(|c| c.id() == id)
+    }
+
+    /// Nombres de las restricciones para los mensajes de error.
+    pub fn constraint_names(&self) -> String {
+        let names: Vec<&str> = self.constraints.iter().map(Constraint::id).collect();
+        if names.is_empty() {
+            "ninguna".into()
+        } else {
+            names.join(", ")
+        }
+    }
+
+    /// Huesos que gira una restricción (sus claves de giro no son lo que se ve).
+    pub fn constrained_bones(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for c in &self.constraints {
+            match c {
+                Constraint::Ik(ik) => out.extend(self.ik_chain(ik)),
+                _ => out.extend(self.bone_index(c.bone())),
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Las restricciones que giran el hueso `bone`.
+    pub fn constraints_on(&self, bone: usize) -> impl Iterator<Item = &Constraint> {
+        self.constraints.iter().filter(move |c| match c {
+            Constraint::Ik(ik) => self.ik_chain(ik).contains(&bone),
+            _ => self.bone_index(c.bone()) == Some(bone),
+        })
     }
 
     /// Huesos de una cadena IK, de la raíz a `bone` (más corta si no hay
@@ -338,9 +642,12 @@ impl Skeleton {
         std::borrow::Cow::Owned(rig)
     }
 
-    /// Lo que decide los pesos: todo menos las cadenas IK.
+    /// Lo que decide los pesos: todo menos las restricciones (y los límites).
     pub fn same_weights(&self, other: &Skeleton) -> bool {
-        self.bones == other.bones && self.weights == other.weights && self.assign == other.assign
+        self.weights == other.weights
+            && self.assign == other.assign
+            && self.bones.len() == other.bones.len()
+            && self.bones.iter().zip(&other.bones).all(|(a, b)| Bone { limits: None, ..a.clone() } == Bone { limits: None, ..b.clone() })
     }
 
     /// Nombres de los huesos para los mensajes de error.
@@ -423,41 +730,89 @@ impl Skeleton {
                 Some(_) => {}
             }
         }
-        for (k, ik) in self.ik.iter().enumerate() {
-            let who = format!("ik {k} ({})", ik.bone);
+        for b in &self.bones {
+            if let Some(l) = &b.limits {
+                l.validate().map_err(|e| format!("hueso '{}': {e}", b.name))?;
+            }
+        }
+        let mut ids = HashSet::new();
+        for (k, c) in self.constraints.iter().enumerate() {
+            let who = format!("constraints {k} ({} {})", c.kind(), c.bone());
+            if !ids.insert(c.id()) {
+                return Err(format!(
+                    "{who}: ya hay otra restricción llamada '{}' (ponles name distintos para animar su peso)",
+                    c.id()
+                ));
+            }
+            if c.name_field().as_ref().is_some_and(|n| n.trim().is_empty()) {
+                return Err(format!("{who}: name está vacío"));
+            }
+            if !(0.0..=1.0).contains(&c.weight()) {
+                return Err(format!("{who}: weight va de 0 a 1"));
+            }
             let find = |field: &str, name: &str| {
                 self.bone_index(name)
                     .ok_or_else(|| format!("{who}: {field}: no existe el hueso '{name}'; huesos: {}", self.names()))
             };
-            find("bone", &ik.bone)?;
-            let target = find("target", &ik.target)?;
-            if ik.chain == 0 {
-                return Err(format!("{who}: chain cuenta los huesos de la cadena (1 o más)"));
-            }
-            let chain = self.ik_chain(ik);
-            if chain.len() < ik.chain {
-                return Err(format!(
-                    "{who}: chain {} pero '{}' solo tiene {} huesos contando sus padres",
-                    ik.chain,
-                    ik.bone,
-                    chain.len()
-                ));
-            }
-            // Un control que cuelga de la cadena se movería al resolverla.
-            if self.is_under(target, chain[0]) {
-                return Err(format!(
-                    "{who}: target '{}' no puede ser de la cadena ni colgar de ella (hazlo hijo de la raíz)",
-                    ik.target
-                ));
-            }
-            if let Some(pole) = &ik.pole {
-                let pole_i = find("pole", pole)?;
-                if ik.chain < 2 {
-                    return Err(format!("{who}: pole necesita una cadena de 2 huesos o más"));
+            let bone = find("bone", c.bone())?;
+            match c {
+                Constraint::Ik(ik) => {
+                    let target = find("target", &ik.target)?;
+                    if ik.chain == 0 {
+                        return Err(format!("{who}: chain cuenta los huesos de la cadena (1 o más)"));
+                    }
+                    let chain = self.ik_chain(ik);
+                    if chain.len() < ik.chain {
+                        return Err(format!(
+                            "{who}: chain {} pero '{}' solo tiene {} huesos contando sus padres",
+                            ik.chain,
+                            ik.bone,
+                            chain.len()
+                        ));
+                    }
+                    // Un control que cuelga de la cadena se movería al resolverla.
+                    if self.is_under(target, chain[0]) {
+                        return Err(format!(
+                            "{who}: target '{}' no puede ser de la cadena ni colgar de ella (hazlo hijo de la raíz)",
+                            ik.target
+                        ));
+                    }
+                    if let Some(pole) = &ik.pole {
+                        let pole_i = find("pole", pole)?;
+                        if ik.chain < 2 {
+                            return Err(format!("{who}: pole necesita una cadena de 2 huesos o más"));
+                        }
+                        if self.is_under(pole_i, chain[0]) {
+                            return Err(format!("{who}: pole '{pole}' no puede ser de la cadena ni colgar de ella"));
+                        }
+                    }
                 }
-                if self.is_under(pole_i, chain[0]) {
-                    return Err(format!("{who}: pole '{pole}' no puede ser de la cadena ni colgar de ella"));
+                Constraint::CopyRotation(cr) => {
+                    let from = find("from", &cr.from)?;
+                    if self.is_under(from, bone) {
+                        return Err(format!("{who}: from '{}' no puede ser el propio hueso ni colgar de él", cr.from));
+                    }
+                    let mut axes: Vec<char> = cr.axes.chars().collect();
+                    axes.sort_unstable();
+                    axes.dedup();
+                    if axes.is_empty() || axes.len() != cr.axes.len() || axes.iter().any(|a| !"xyz".contains(*a)) {
+                        return Err(format!("{who}: axes son los ejes que copia, como \"xyz\" o \"x\""));
+                    }
                 }
+                Constraint::LookAt(la) if la.axis.is_some_and(|a| !a.iter().all(|x| x.is_finite()) || DVec3::from(a).length() < 1e-9) => {
+                    return Err(format!("{who}: axis es una dirección (no nula)"));
+                }
+                Constraint::LookAt(la) => match (&la.target, &la.object) {
+                    (Some(t), None) => {
+                        let target = find("target", t)?;
+                        if self.is_under(target, bone) {
+                            return Err(format!("{who}: target '{t}' no puede ser el propio hueso ni colgar de él"));
+                        }
+                    }
+                    (None, Some(o)) if o.trim().is_empty() => return Err(format!("{who}: object está vacío")),
+                    (None, Some(_)) => {}
+                    _ => return Err(format!("{who}: mira a un hueso (target) o a un objeto (object), uno de los dos")),
+                },
             }
         }
         Ok(())
@@ -563,6 +918,10 @@ pub struct Track {
     /// Pesos de las formas clave del objeto: `{"sonrisa": [[t, peso], ...]}`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shapes: BTreeMap<String, Vec<(f64, f64)>>,
+    /// Pesos de las restricciones del esqueleto del objeto, por su nombre
+    /// (`name` o su hueso): `{"pierna_ik": [[t, peso], ...]}`; 0 la apaga.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub constraints: BTreeMap<String, Vec<(f64, f64)>>,
     /// Animación del archivo de las ops import del objeto (pista del objeto):
     /// mueve sus huesos con las claves del archivo, colocadas como la op. Los
     /// huesos con pista propia en la animación usan la suya.
@@ -581,8 +940,18 @@ impl Track {
             rotation: Vec::new(),
             scale: Vec::new(),
             shapes: BTreeMap::new(),
+            constraints: BTreeMap::new(),
             clip: None,
         }
+    }
+
+    /// Las claves de pesos: las de las formas y las de las restricciones.
+    fn weight_keys(&self) -> impl Iterator<Item = &Vec<(f64, f64)>> {
+        self.shapes.values().chain(self.constraints.values())
+    }
+
+    fn weight_keys_mut(&mut self) -> impl Iterator<Item = &mut Vec<(f64, f64)>> {
+        self.shapes.values_mut().chain(self.constraints.values_mut())
     }
 
     pub fn keys(&self, channel: Channel) -> &[Key] {
@@ -603,7 +972,7 @@ impl Track {
 
     pub fn is_empty(&self) -> bool {
         Channel::ALL.iter().all(|c| self.keys(*c).is_empty())
-            && self.shapes.values().all(Vec::is_empty)
+            && self.weight_keys().all(|k| k.is_empty())
             && self.clip.is_none()
     }
 
@@ -625,16 +994,24 @@ impl Track {
         Channel::ALL
             .iter()
             .filter_map(|c| self.keys(*c).last().map(|k| k.0))
-            .chain(self.shapes.values().filter_map(|k| k.last().map(|k| k.0)))
+            .chain(self.weight_keys().filter_map(|k| k.last().map(|k| k.0)))
             .fold(0.0, f64::max)
     }
 
     pub fn validate(&self) -> Result<(), String> {
         if self.is_empty() {
-            return Err("sin claves (position, rotation, scale o shapes) ni clip".into());
+            return Err("sin claves (position, rotation, scale, shapes o constraints) ni clip".into());
         }
         if self.bone.is_some() && !self.shapes.is_empty() {
             return Err("shapes va en la pista del objeto, no en la de un hueso".into());
+        }
+        if self.bone.is_some() && !self.constraints.is_empty() {
+            return Err("constraints va en la pista del objeto, no en la de un hueso".into());
+        }
+        for (name, keys) in &self.constraints {
+            if keys.iter().any(|(_, w)| !(0.0..=1.0).contains(w)) {
+                return Err(format!("constraints '{name}': los pesos van de 0 a 1"));
+            }
         }
         match &self.clip {
             Some(_) if self.bone.is_some() => {
@@ -643,14 +1020,15 @@ impl Track {
             Some(c) if c.trim().is_empty() => return Err("clip está vacío".into()),
             _ => {}
         }
-        for (name, keys) in &self.shapes {
+        let weights = self.shapes.iter().map(|k| ("shapes", k)).chain(self.constraints.iter().map(|k| ("constraints", k)));
+        for (field, (name, keys)) in weights {
             let mut last = f64::NEG_INFINITY;
             for (t, w) in keys {
                 if !(t.is_finite() && *t >= 0.0 && w.is_finite()) {
-                    return Err(format!("shapes '{name}': tiempos y pesos finitos, tiempos desde 0"));
+                    return Err(format!("{field} '{name}': tiempos y pesos finitos, tiempos desde 0"));
                 }
                 if *t <= last {
-                    return Err(format!("shapes '{name}': los tiempos de las claves deben ir en aumento"));
+                    return Err(format!("{field} '{name}': los tiempos de las claves deben ir en aumento"));
                 }
                 last = *t;
             }
@@ -690,7 +1068,18 @@ impl Track {
 impl Track {
     /// Peso de la forma clave `name` en el tiempo `t` (None si no tiene claves).
     pub fn shape_weight(&self, name: &str, t: f64, looping: bool) -> Option<f64> {
-        let keys = self.shapes.get(name).filter(|k| !k.is_empty())?;
+        self.sample_weight(self.shapes.get(name)?, t, looping)
+    }
+
+    /// Peso de la restricción `name` en el tiempo `t` (None si no tiene claves).
+    pub fn constraint_weight(&self, name: &str, t: f64, looping: bool) -> Option<f64> {
+        self.sample_weight(self.constraints.get(name)?, t, looping).map(|w| w.clamp(0.0, 1.0))
+    }
+
+    fn sample_weight(&self, keys: &[(f64, f64)], t: f64, looping: bool) -> Option<f64> {
+        if keys.is_empty() {
+            return None;
+        }
         let as_keys: Vec<Key> = keys.iter().map(|&(t, w)| (t, [w, 0.0, 0.0])).collect();
         Some(sample_keys(&as_keys, self.interpolation, t, looping)[0])
     }
@@ -732,7 +1121,7 @@ impl Track {
         let mut out: Vec<f64> = Channel::ALL
             .iter()
             .flat_map(|c| self.keys(*c).iter().map(|k| k.0))
-            .chain(self.shapes.values().flat_map(|k| k.iter().map(|k| k.0)))
+            .chain(self.weight_keys().flat_map(|k| k.iter().map(|k| k.0)))
             .collect();
         out.sort_by(f64::total_cmp);
         out.dedup_by(|a, b| (*a - *b).abs() < KEY_EPS);
@@ -749,16 +1138,22 @@ impl Track {
         put_key(self.shapes.entry(shape.to_string()).or_default(), t, weight);
     }
 
+    /// Pone (o cambia) la clave del peso de una restricción en `t`.
+    pub fn set_constraint_key(&mut self, constraint: &str, t: f64, weight: f64) {
+        put_key(self.constraints.entry(constraint.to_string()).or_default(), t, weight);
+    }
+
     /// Borra las claves de todos los canales y formas en `t`; devuelve si había.
     pub fn remove_keys_at(&mut self, t: f64) -> bool {
         let mut any = false;
         for c in Channel::ALL {
             any |= drop_keys(self.keys_mut(c), t);
         }
-        for keys in self.shapes.values_mut() {
+        for keys in self.weight_keys_mut() {
             any |= drop_keys(keys, t);
         }
         self.shapes.retain(|_, k| !k.is_empty());
+        self.constraints.retain(|_, k| !k.is_empty());
         any
     }
 
@@ -772,7 +1167,7 @@ impl Track {
         for c in Channel::ALL {
             shift_key(self.keys_mut(c), from, to);
         }
-        for keys in self.shapes.values_mut() {
+        for keys in self.weight_keys_mut() {
             shift_key(keys, from, to);
         }
     }
@@ -886,6 +1281,11 @@ impl Animation {
     /// Peso de una forma clave de un objeto en el tiempo `t` (ya local).
     pub fn shape_weight(&self, object: &str, shape: &str, t: f64) -> Option<f64> {
         self.track(object, None)?.shape_weight(shape, t, self.looping)
+    }
+
+    /// Peso de una restricción del esqueleto de un objeto en el tiempo `t` (ya local).
+    pub fn constraint_weight(&self, object: &str, constraint: &str, t: f64) -> Option<f64> {
+        self.track(object, None)?.constraint_weight(constraint, t, self.looping)
     }
 
     /// Valor de un canal de un objeto o hueso en el tiempo `t` (ya local).
@@ -1050,7 +1450,7 @@ mod tests {
             ],
             weights: WeightMode::Heat,
             assign: Vec::new(),
-            ik: Vec::new(),
+            constraints: Vec::new(),
         };
         assert!(s.validate().is_ok());
         assert_eq!(s.order(), vec![0, 1]);
@@ -1081,23 +1481,84 @@ mod tests {
             "ik": [{"bone": "espinilla", "target": "control", "pole": "rodilla"}]}"#;
         let mut s: Skeleton = serde_json::from_str(json).unwrap();
         assert!(s.validate().is_ok(), "{:?}", s.validate());
-        assert_eq!(s.ik_chain(&s.ik[0]), vec![1, 2]);
-        // chain = 2 no se escribe.
-        assert!(serde_json::to_string(&s).unwrap().contains(r#""ik":[{"bone":"espinilla","target":"control","pole":"rodilla"}]"#));
-        s.ik[0].chain = 4;
+        fn ik(s: &mut Skeleton) -> &mut IkChain {
+            match &mut s.constraints[0] {
+                Constraint::Ik(ik) => ik,
+                _ => unreachable!(),
+            }
+        }
+        // El campo ik de antes entra en la pila; chain = 2 y weight = 1 no se escriben.
+        assert_eq!(s.ik_chain(s.ik_chains().next().unwrap()), vec![1, 2]);
+        assert!(serde_json::to_string(&s).unwrap().contains(
+            r#""constraints":[{"type":"ik","bone":"espinilla","target":"control","pole":"rodilla"}]"#
+        ));
+        let again: Skeleton = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(again, s);
+        ik(&mut s).chain = 4;
         assert!(s.validate().unwrap_err().contains("solo tiene 3"));
-        s.ik[0].chain = 2;
-        s.ik[0].target = "pie".into();
+        ik(&mut s).chain = 2;
+        ik(&mut s).target = "pie".into();
         assert!(s.validate().unwrap_err().contains("colgar"));
-        s.ik[0].target = "nada".into();
+        ik(&mut s).target = "nada".into();
         assert!(s.validate().unwrap_err().contains("'nada'"));
-        s.ik[0].target = "control".into();
-        s.ik[0].chain = 1;
+        ik(&mut s).target = "control".into();
+        ik(&mut s).chain = 1;
         assert!(s.validate().unwrap_err().contains("pole necesita"));
-        // Cambiar la IK no cambia los pesos.
+        // Cambiar la pila (o los límites) no cambia los pesos.
         let mut t = s.clone();
-        t.ik.clear();
+        t.constraints.clear();
+        t.bones[1].limits = Some(RotationLimits { min: [0.0; 3], max: [90.0, 0.0, 0.0] });
         assert!(s.same_weights(&t) && s != t);
+    }
+
+    #[test]
+    fn constraint_stack_is_validated() {
+        let json = r#"{"bones": [
+            {"name": "cuello", "head": [0, 1.5, 0], "tail": [0, 1.6, 0]},
+            {"name": "cabeza", "parent": "cuello", "head": [0, 1.6, 0], "tail": [0, 1.8, 0],
+             "limits": {"min": [-30, -80, -20], "max": [30, 80, 20]}},
+            {"name": "ojo.L", "parent": "cabeza", "head": [0.03, 1.7, 0.1], "tail": [0.03, 1.7, 0.12]},
+            {"name": "ojo.R", "parent": "cabeza", "head": [-0.03, 1.7, 0.1], "tail": [-0.03, 1.7, 0.12]}],
+            "constraints": [
+                {"type": "look_at", "bone": "cabeza", "object": "pelota", "weight": 0.5},
+                {"type": "copy_rotation", "bone": "ojo.R", "from": "ojo.L", "axes": "xy"}]}"#;
+        let mut s: Skeleton = serde_json::from_str(json).unwrap();
+        assert!(s.validate().is_ok(), "{:?}", s.validate());
+        assert_eq!(s.constraints[0].id(), "cabeza");
+        assert_eq!(s.constraints[0].object_ref(), Some("pelota"));
+        assert_eq!(s.constrained_bones(), vec![1, 3]);
+        assert_eq!(s.constraints_on(3).count(), 1);
+        assert!(s.bones[1].limits.unwrap().clamp([50.0, 0.0, -90.0]) == [30.0, 0.0, -20.0]);
+        // Dos en el mismo hueso necesitan nombres para animar sus pesos.
+        s.constraints.push(s.constraints[1].clone());
+        assert!(s.validate().unwrap_err().contains("ponles name"));
+        *s.constraints[2].name_mut() = Some("ojos2".into());
+        assert!(s.validate().is_ok());
+        let bad = |edit: &dyn Fn(&mut Skeleton), want: &str| {
+            let mut t = s.clone();
+            edit(&mut t);
+            let e = t.validate().unwrap_err();
+            assert!(e.contains(want), "{e}");
+        };
+        bad(&|t| *t.constraints[0].weight_mut() = 1.5, "weight va de 0 a 1");
+        bad(&|t| t.bones[1].limits.as_mut().unwrap().min[0] = 40.0, "min mayor que max");
+        bad(&|t| if let Constraint::CopyRotation(c) = &mut t.constraints[1] { c.axes = "xx".into() }, "axes");
+        bad(&|t| if let Constraint::CopyRotation(c) = &mut t.constraints[1] { c.from = "ojo.R".into() }, "colgar");
+        bad(&|t| if let Constraint::LookAt(c) = &mut t.constraints[0] { c.target = Some("cuello".into()) }, "uno de los dos");
+        bad(&|t| if let Constraint::LookAt(c) = &mut t.constraints[0] { c.object = None; c.target = Some("ojo.L".into()) }, "colgar");
+        // Los pesos se animan en la pista del objeto.
+        let mut tr = Track::new("x", None);
+        tr.set_constraint_key("cabeza", 0.0, 1.0);
+        tr.set_constraint_key("cabeza", 1.0, 0.0);
+        assert!(tr.validate().is_ok());
+        assert_eq!(tr.constraint_weight("cabeza", 0.25, false), Some(0.75));
+        assert_eq!(tr.key_times(), [0.0, 1.0]);
+        tr.move_keys(1.0, 2.0);
+        assert_eq!(tr.end(), 2.0);
+        tr.set_constraint_key("cabeza", 0.5, 2.0);
+        assert!(tr.validate().unwrap_err().contains("de 0 a 1"));
+        tr.bone = Some("cabeza".into());
+        assert!(tr.validate().unwrap_err().contains("pista del objeto"));
     }
 
     #[test]

@@ -205,10 +205,10 @@ pub fn scene_summary(doc: &Document, scene: Option<&EvaluatedScene>, with_ops: b
                 }
                 if let Some(sk) = &o.skeleton {
                     out.push_str(&format!("{pad}  huesos: {}\n", bones_line(sk)));
-                    if !sk.ik.is_empty() {
+                    if !sk.constraints.is_empty() {
                         out.push_str(&format!(
-                            "{pad}  ik: {}\n",
-                            serde_json::to_string(&sk.ik).unwrap_or_default()
+                            "{pad}  constraints: {}\n",
+                            serde_json::to_string(&sk.constraints).unwrap_or_default()
                         ));
                     }
                 }
@@ -390,43 +390,86 @@ pub fn skin_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option
     if !twists.is_empty() {
         s.push_str(&format!("\n  segmentos de giro: {}", twists.join("; ")));
     }
-    s.push_str(&ik_report(sk));
+    s.push_str(&constraints_report(sk));
     Some(s)
 }
 
-/// Las cadenas IK y si su punta está en el objetivo en reposo (si no, la
-/// malla en reposo y la pose sin animación no coinciden).
-fn ik_report(sk: &modeleasy_core::Skeleton) -> String {
-    if sk.ik.is_empty() {
+/// La pila de restricciones y si la IK y las miradas ya se cumplen en
+/// reposo (si no, la malla en reposo y la pose sin animación no coinciden).
+fn constraints_report(sk: &modeleasy_core::Skeleton) -> String {
+    use modeleasy_core::Constraint;
+    if sk.constraints.is_empty() {
         return String::new();
     }
-    let chains: Vec<String> = sk
-        .ik
+    let weight = |c: &Constraint| if c.weight() < 1.0 { format!(", peso {}", c.weight()) } else { String::new() };
+    let named = |c: &Constraint| if c.named_by_bone() { String::new() } else { format!("'{}' ", c.id()) };
+    let items: Vec<String> = sk
+        .constraints
         .iter()
-        .map(|ik| {
-            let pole = ik.pole.as_deref().map(|p| format!(", pole {p}")).unwrap_or_default();
-            format!("{} ({} huesos) → {}{pole}", ik.bone, ik.chain, ik.target)
+        .map(|c| {
+            let what = match c {
+                Constraint::Ik(ik) => {
+                    let pole = ik.pole.as_deref().map(|p| format!(", pole {p}")).unwrap_or_default();
+                    format!("ik {} ({} huesos) → {}{pole}", ik.bone, ik.chain, ik.target)
+                }
+                Constraint::CopyRotation(cr) => {
+                    let axes = if cr.axes == "xyz" { String::new() } else { format!(" en {}", cr.axes) };
+                    let space = if cr.space == modeleasy_core::Space::World { ", mundo" } else { "" };
+                    let add = if cr.add { ", suma" } else { "" };
+                    format!("{} copia el giro de {}{axes}{space}{add}", cr.bone, cr.from)
+                }
+                Constraint::LookAt(la) => match (&la.target, &la.object) {
+                    (Some(t), _) => format!("{} mira a {t}", la.bone),
+                    (_, o) => format!("{} mira al objeto {}", la.bone, o.as_deref().unwrap_or("?")),
+                },
+            };
+            format!("{}{what}{}", named(c), weight(c))
         })
         .collect();
-    let mut s = format!("\n  ik: {}", chains.join("; "));
-    let off: Vec<String> = sk
-        .ik
+    let mut s = format!("\n  restricciones: {}", items.join("; "));
+    let limited: Vec<String> = sk
+        .bones
         .iter()
-        .filter_map(|ik| {
-            let tip = DVec3::from(sk.bone(&ik.bone)?.tail);
-            let target = DVec3::from(sk.bone(&ik.target)?.head);
-            let gap = (tip - target).length();
-            (gap > 1e-3).then(|| format!("{} a {:.0} mm de {}", ik.bone, gap * 1000.0, ik.target))
+        .filter_map(|b| {
+            let l = b.limits?;
+            Some(format!("{} {:?}..{:?}", b.name, l.min, l.max))
+        })
+        .collect();
+    if !limited.is_empty() {
+        s.push_str(&format!("\n  límites: {}", limited.join("; ")));
+    }
+    let off: Vec<String> = sk
+        .constraints
+        .iter()
+        .filter(|c| c.weight() > 0.0)
+        .filter_map(|c| match c {
+            Constraint::Ik(ik) => {
+                let tip = DVec3::from(sk.bone(&ik.bone)?.tail);
+                let target = DVec3::from(sk.bone(&ik.target)?.head);
+                let gap = (tip - target).length();
+                (gap > 1e-3).then(|| format!("la punta de {} a {:.0} mm de {}", ik.bone, gap * 1000.0, ik.target))
+            }
+            Constraint::LookAt(la) => {
+                let b = sk.bone(&la.bone)?;
+                let target = DVec3::from(sk.bone(la.target.as_deref()?)?.head);
+                let angle = la.rest_axis(b).angle_between(target - DVec3::from(b.head)).to_degrees();
+                (angle > 0.5).then(|| format!("{} a {angle:.0}° de mirar a {}", la.bone, target_name(la)))
+            }
+            Constraint::CopyRotation(_) => None,
         })
         .collect();
     if !off.is_empty() {
         s.push_str(&format!(
-            "\n  ! en reposo la punta no está en el objetivo ({}): la pose lo resuelve y no coincide con la malla \
-             en reposo; pon la cabeza del objetivo en la punta",
+            "\n  ! en reposo no se cumplen ({}): la pose lo resuelve y no coincide con la malla en reposo; \
+             coloca el objetivo donde ya está la punta",
             off.join(", ")
         ));
     }
     s
+}
+
+fn target_name(la: &modeleasy_core::LookAt) -> &str {
+    la.target.as_deref().or(la.object.as_deref()).unwrap_or("?")
 }
 
 /// Lista de los assets de una biblioteca: la ruta para la op import
