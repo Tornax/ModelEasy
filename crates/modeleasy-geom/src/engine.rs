@@ -307,6 +307,20 @@ pub fn check(doc: &Document, scene: &EvaluatedScene, target: Target) -> EngineRe
             short_list(&list, 6)
         ));
     }
+    if matches!(target, Target::Unity | Target::Threejs) {
+        let wide: Vec<String> = exported
+            .iter()
+            .filter(|o| o.skin.as_ref().is_some_and(|s| s.wide()))
+            .map(|o| doc.objects[o.mesh_source].name.clone())
+            .collect();
+        if !wide.is_empty() {
+            out.push(format!(
+                "más de 4 huesos por vértice ({}): {engine} solo lee JOINTS_0; el .glb con este target \
+                 se queda con los 4 que más pesan",
+                short_list(&wide, 6)
+            ));
+        }
+    }
     if vertex_color && target == Target::Unity {
         out.push("color por vértice: los shaders de Unity no lo usan; con target unity el .glb lo pasa a una paleta (palette)".into());
     }

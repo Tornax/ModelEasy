@@ -51,8 +51,48 @@ pub fn bone_poses_with(
         .collect();
     let weight = |c: &Constraint| anim.and_then(|a| a.constraint_weight(object, c.id(), t)).unwrap_or(c.weight());
     crate::constraints::solve(sk, &mut poses, &weight, objects);
-    twist_poses(sk, &mut poses);
+    // El giro de cada hueso sobre su eje, seguido en el tiempo por sus claves
+    // (más de media vuelta sigue siendo más de media vuelta).
+    let keyed = |bone: usize, axis: DVec3| anim.and_then(|a| keyed_twist(sk, a, object, bone, axis, t));
+    twist_poses(sk, &mut poses, &keyed);
     poses
+}
+
+/// Giro sobre `axis` del hueso `bone` según sus claves en el tiempo `t`,
+/// sumando los cambios desde el principio de la animación (sin saltar de
+/// media vuelta a menos media vuelta); None si no tiene claves de giro.
+fn keyed_twist(sk: &Skeleton, anim: &Animation, object: &str, bone: usize, axis: DVec3, t: f64) -> Option<f64> {
+    use std::f64::consts::{PI, TAU};
+    let b = &sk.bones[bone];
+    let frame = b.key_frame();
+    let at = |time: f64| -> Option<f64> {
+        let e = anim.sample(object, Some(&b.name), Channel::Rotation, time)?;
+        Some(twist_angle(frame * euler_quat(e) * frame.inverse(), axis))
+    };
+    let wrap = |d: f64| (d + PI).rem_euclid(TAU) - PI;
+    let mut prev = at(0.0_f64.min(t))?;
+    let mut total = prev;
+    // Pasos de 1/60 s (como mucho 6000), partidos donde el giro cambia mucho.
+    let steps = ((t * 60.0).ceil() as usize).clamp(1, 6000);
+    let dt = t.max(0.0) / steps as f64;
+    for k in 1..=steps {
+        let time = dt * k as f64;
+        let a = at(time)?;
+        total += if wrap(a - prev).abs() > PI / 3.0 {
+            // Un giro rápido: más fino para no confundir el sentido.
+            let (mut p, mut d) = (prev, 0.0);
+            for j in 1..=16 {
+                let q = at(time - dt + dt * j as f64 / 16.0)?;
+                d += wrap(q - p);
+                p = q;
+            }
+            d
+        } else {
+            wrap(a - prev)
+        };
+        prev = a;
+    }
+    Some(total)
 }
 
 /// Ángulo (radianes, de -π a π) del giro de `q` sobre el eje unitario
@@ -77,13 +117,23 @@ pub fn twist_angle(q: DQuat, axis: DVec3) -> f64 {
 /// Añade a las poses de los huesos del esqueleto las de sus segmentos de
 /// giro: cada uno gira sobre el eje del hueso lo que deshace su giro sobre
 /// ese eje (en la cabeza no gira respecto al padre) más la parte que le toca
-/// de él y del giro del hijo de la punta sobre el mismo eje.
-fn twist_poses(sk: &Skeleton, poses: &mut Vec<BonePose>) {
+/// de él y del giro del hijo de la punta sobre el mismo eje. `keyed` da ese
+/// giro según las claves, seguido en el tiempo, para elegir la vuelta.
+fn twist_poses(sk: &Skeleton, poses: &mut Vec<BonePose>, keyed: &dyn Fn(usize, DVec3) -> Option<f64>) {
+    let mut cache: std::collections::HashMap<(usize, usize), Option<f64>> = std::collections::HashMap::new();
+    // El giro de la pose (de -π a π) en la vuelta más cercana al de las claves.
+    let mut turn = |bone: usize, owner: usize, axis: DVec3, poses: &[BonePose]| {
+        let actual = twist_angle(poses[bone].rotation, axis);
+        match *cache.entry((bone, owner)).or_insert_with(|| keyed(bone, axis)) {
+            Some(k) => actual + std::f64::consts::TAU * ((k - actual) / std::f64::consts::TAU).round(),
+            None => actual,
+        }
+    };
     for t in sk.twist_segments() {
         let b = &sk.bones[t.bone];
         let axis = (DVec3::from(b.tail) - DVec3::from(b.head)).normalize();
-        let own = twist_angle(poses[t.bone].rotation, axis);
-        let child = t.child.map_or(0.0, |c| twist_angle(poses[c].rotation, axis));
+        let own = turn(t.bone, t.bone, axis, poses);
+        let child = t.child.map_or(0.0, |c| turn(c, t.bone, axis, poses));
         let angle = -own + t.fraction() * (own + child);
         poses.push(BonePose {
             offset: DVec3::ZERO,
@@ -617,8 +667,8 @@ mod tests {
         assert!(d.validate().is_empty());
     }
 
-    /// Antebrazo de caja a lo largo de X y una mano que gira 150° sobre él.
-    fn twisted(segments: usize) -> (Document, EvaluatedScene) {
+    /// Antebrazo de caja a lo largo de X y una mano que gira `degrees` sobre él.
+    fn twisted_by(segments: usize, degrees: f64) -> (Document, EvaluatedScene) {
         let doc = Document::from_json(&format!(
             r#"{{"name": "x", "objects": [
                 {{"name": "brazo", "ops": [{{"op": "cube", "size": [2, 0.2, 0.2], "segments": [20, 1, 1]}}],
@@ -626,12 +676,16 @@ mod tests {
                     {{"name": "antebrazo", "head": [-1, 0, 0], "tail": [0.6, 0, 0], "twist_segments": {segments}}},
                     {{"name": "mano", "parent": "antebrazo", "head": [0.6, 0, 0], "tail": [1, 0, 0]}}]}}}}],
              "animations": [{{"name": "girar", "tracks": [
-                {{"object": "brazo", "bone": "mano", "rotation": [[0, [0, 0, 0]], [1, [150, 0, 0]]]}}]}}]}}"#
+                {{"object": "brazo", "bone": "mano", "rotation": [[0, [0, 0, 0]], [1, [{degrees}, 0, 0]]]}}]}}]}}"#
         ))
         .unwrap();
         assert!(doc.validate().is_empty(), "{:?}", doc.validate());
         let scene = evaluate(&doc).unwrap();
         (doc, scene)
+    }
+
+    fn twisted(segments: usize) -> (Document, EvaluatedScene) {
+        twisted_by(segments, 150.0)
     }
 
     /// Distancia al eje X más corta de los vértices del antebrazo posado.
@@ -680,6 +734,35 @@ mod tests {
         }
         let lines = bone_lines(&doc, &posed, doc.animation("girar"), 1.0);
         assert_eq!(lines.len(), 2, "se dibujan los huesos del esqueleto, no los segmentos");
+    }
+
+    #[test]
+    fn twist_segments_follow_turns_beyond_half_a_turn() {
+        // La mano gira 270° en un segundo: el antebrazo reparte los 270
+        // (a mitad, unos 135°), no los -90° a los que equivale el giro final.
+        let (doc, scene) = twisted_by(4, 270.0);
+        let anim = doc.animation("girar");
+        let rest = &scene.get("brazo").unwrap().mesh;
+        let middle_turn = |t: f64| {
+            let posed = pose_scene(&doc, &scene, anim, t);
+            let mesh = &posed.get("brazo").unwrap().mesh;
+            // Un vértice de la mitad del antebrazo (de -1 a 0.6) en la cara +Y.
+            let v = (0..rest.positions.len())
+                .filter(|&v| rest.positions[v].y > 0.05 && rest.positions[v].z > 0.05)
+                .min_by(|&a, &b| (rest.positions[a].x + 0.2).abs().total_cmp(&(rest.positions[b].x + 0.2).abs()))
+                .unwrap();
+            let (p, q) = (rest.positions[v], mesh.positions[v]);
+            (q.z.atan2(q.y) - p.z.atan2(p.y)).rem_euclid(std::f64::consts::TAU).to_degrees()
+        };
+        let quarter = middle_turn(0.5);
+        assert!((quarter - 67.5).abs() < 12.0, "a medio camino: {quarter}°");
+        let full = middle_turn(1.0);
+        assert!((full - 135.0).abs() < 15.0, "al final, la mitad de 270: {full}°");
+        // Sin saltos al pasar de media vuelta (la mano a 180° hacia t = 0.67).
+        let turns: Vec<f64> = (10..=20).map(|k| middle_turn(k as f64 / 20.0)).collect();
+        for w in turns.windows(2) {
+            assert!(w[1] > w[0] && w[1] - w[0] < 12.0, "{turns:?}");
+        }
     }
 
     #[test]

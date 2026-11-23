@@ -17,7 +17,7 @@ pub mod shape;
 pub mod surface;
 
 pub use color::Color;
-pub use document::{AlphaMode, AoTexture, Bake, BakeMap, Camera, Collision, CollisionShape, Document, EnvPreset, Environment, Lod, Material, Object, Pattern, Pivot, PivotAnchor, Texture, UvTransform, FORMAT_VERSION, VIEW_NAMES};
+pub use document::{AlphaMode, AoTexture, Bake, BakeMap, Camera, Collision, CollisionShape, Document, EnvPreset, Environment, Lod, MapTransforms, Material, Object, Pattern, Pivot, PivotAnchor, Texture, UvTransform, FORMAT_VERSION, VIEW_NAMES};
 pub use ops::{Axis, BoolOp, Keep, LoftSection, OnConflict, Op, UvMode, WidthMode};
 pub use rig::{
     twist_name, Animation, Bone, BoneAssign, Channel, Constraint, CopyRotation, IkChain, Interp, Key, LookAt,

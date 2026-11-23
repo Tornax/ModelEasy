@@ -27,7 +27,7 @@ gif = "0.14.2"
 exr = { version = "1.74", default-features = false }
 color_quant = "1.1"
 # Lector de glTF sin decodificar imágenes (las texturas se copian tal cual).
-gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume", "KHR_texture_transform"] }
+gltf = { version = "1.4", default-features = false, features = ["utils", "names", "extras", "KHR_materials_emissive_strength", "KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_volume", "KHR_texture_transform", "extensions"] }
 rmcp = { version = "3.6", features = ["server", "macros", "transport-io"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std"] }
 

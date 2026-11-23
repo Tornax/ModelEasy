@@ -24,13 +24,16 @@ use crate::bvh::Bvh;
 use crate::mesh::Mesh;
 use crate::select::select_required;
 
-/// Huesos que influyen como mucho en cada vértice (los de glTF: JOINTS_0).
-pub const INFLUENCES: usize = 4;
+/// Huesos que influyen como mucho en cada vértice (glTF: JOINTS_0 y JOINTS_1).
+pub const INFLUENCES: usize = 8;
+/// Los que se calculan (heat, voxel, rigid, pintados): los que leen todos los
+/// motores (JOINTS_0). Solo los importados pasan de 4.
+pub const AUTO_INFLUENCES: usize = 4;
 /// Pesos menores que este (tras normalizar) se descartan.
 const MIN_WEIGHT: f32 = 0.01;
 
 /// Pesos de cada vértice de la malla (en el orden de `Mesh::positions`):
-/// hasta 4 huesos (índices en `Skeleton::rig`: los del esqueleto y después
+/// hasta 8 huesos (4 salvo con pesos importados) (índices en `Skeleton::rig`: los del esqueleto y después
 /// los segmentos de giro) con pesos que suman 1, de
 /// mayor a menor; los huecos libres llevan peso 0.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -49,6 +52,11 @@ pub struct Skin {
 }
 
 impl Skin {
+    /// Algún vértice tiene más de 4 huesos (necesita JOINTS_1).
+    pub fn wide(&self) -> bool {
+        self.weights.iter().any(|w| w[4..].iter().any(|x| *x > 0.0))
+    }
+
     /// Influencias (hueso, peso) de un vértice.
     pub fn influences(&self, v: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
         (0..INFLUENCES)
@@ -544,7 +552,8 @@ pub fn compute_with(
 
     // Los huesos con segmentos de giro reparten su peso entre ellos.
     let split = TwistSplit::new(skeleton);
-    // Las 4 influencias mayores de cada vértice, normalizadas (índices de `rig`).
+    // Las influencias mayores de cada vértice, normalizadas (índices de `rig`).
+    let limit = if skeleton.weights == WeightMode::Imported { INFLUENCES } else { AUTO_INFLUENCES };
     let mut skin = Skin {
         joints: vec![[0; INFLUENCES]; n],
         weights: vec![[0.0; INFLUENCES]; n],
@@ -564,7 +573,7 @@ pub fn compute_with(
         }
         let mut list = split.apply(list, mesh.positions[v]);
         list.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-        list.truncate(INFLUENCES);
+        list.truncate(limit);
         let total: f64 = list.iter().map(|e| e.1).sum();
         for e in &mut list {
             e.1 /= total;

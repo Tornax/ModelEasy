@@ -312,6 +312,9 @@ pub(crate) struct Glass {
     pub(crate) thin: bool,
     /// Absorción por metro de cada canal dentro del volumen.
     pub(crate) absorption: [f32; 3],
+    /// El volumen (objeto y material) al que pertenece la cara: el trazado
+    /// sabe así en cuál entra y de cuál sale (vidrio anidado).
+    pub(crate) medium: u32,
 }
 
 impl Tri {
@@ -392,7 +395,7 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
             Some(textures.len() - 1)
         })
     };
-    for obj in &scene.objects {
+    for (object_number, obj) in scene.objects.iter().enumerate() {
         let wanted = match &opts.objects {
             Some(list) => list.contains(&obj.name),
             None => obj.visible,
@@ -455,6 +458,7 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
                         transmission: m.transmission.clamp(0.0, 1.0),
                         thin: m.thin(),
                         absorption: m.absorption().unwrap_or([0.0; 3]),
+                        medium: 0,
                     }),
                 ),
                 None => (1.5, None),
@@ -537,6 +541,10 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
                 Some(m) => face_optics[m as usize],
                 None => default_optics,
             };
+            if let Some(g) = &mut glass {
+                let material = tm.tri_material[t].map_or(0, |m| m as u32 + 1);
+                g.medium = ((object_number as u32) << 16) | material;
+            }
             if let Some(w) = heat {
                 color = [1.0; 3];
                 vcolor = Some(idx.map(|i| modeleasy_geom::skin::heat_color(w[tm.source[i as usize] as usize])));

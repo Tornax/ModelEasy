@@ -1718,16 +1718,39 @@ fn material_fields(ui: &mut Ui, ed: &mut Ed, doc: &mut Document, i: usize) {
         });
         t.repeat = t.repeat.min(256);
     }
-    let maps: [(&str, &str, &mut Option<String>); 4] = [
-        ("Normales", "normal_map: mapa de normales en espacio tangente (glTF: verde = +v)", &mut m.normal_map),
-        ("Rug./metal", "metal_rough_map: rugosidad en el verde y metálico en el azul (multiplican los de arriba)", &mut m.metal_rough_map),
-        ("Oclusión", "occlusion_map: oclusión ambiental en el rojo", &mut m.occlusion_map),
-        ("Mapa emisión", "emissive_map: color emitido (multiplica emissive; blanco si no hay)", &mut m.emissive_map),
+    let maps: [(&str, &str, &str, &mut Option<String>); 4] = [
+        ("Normales", "normal", "normal_map: mapa de normales en espacio tangente (glTF: verde = +v)", &mut m.normal_map),
+        ("Rug./metal", "metal_rough", "metal_rough_map: rugosidad en el verde y metálico en el azul (multiplican los de arriba)", &mut m.metal_rough_map),
+        ("Oclusión", "occlusion", "occlusion_map: oclusión ambiental en el rojo", &mut m.occlusion_map),
+        ("Mapa emisión", "emissive", "emissive_map: color emitido (multiplica emissive; blanco si no hay)", &mut m.emissive_map),
     ];
-    for (label, hover, path) in maps {
+    for (label, key, hover, path) in maps {
         row(ui, label, &format!("{hover}. PNG o JPEG relativo a la escena; sigue las UV, sin repeat"), |ui| {
             w::opt_text(ui, ed, Id::unique((label, i)), path, "mapa.png")
         });
+        if path.is_none() {
+            *m.map_transforms.slot(key).expect("mapa") = None;
+            continue;
+        }
+        match key {
+            "normal" => row(ui, "Intensidad", "normal_scale: multiplica la inclinación del mapa (1 tal cual)", |ui| {
+                w::number_f32_in(ui, ed, "normal_scale", &mut m.normal_scale, 0.01, -4.0..=4.0)
+            }),
+            "occlusion" => {
+                row(ui, "Fuerza", "occlusion_strength: cuánto oscurece (0 nada, 1 todo)", |ui| {
+                    w::number_f32(ui, ed, "occlusion_strength", &mut m.occlusion_strength)
+                });
+                m.occlusion_strength = m.occlusion_strength.clamp(0.0, 1.0);
+            }
+            _ => {}
+        }
+        let slot = m.map_transforms.slot(key).expect("mapa");
+        row(ui, "UV propias", &format!("map_transforms.{key}: UV de este mapa en vez de las del material"), |ui| {
+            w::optional(ui, ed, slot, m.uv_transform.unwrap_or_default(), |_, _, _| {})
+        });
+        if let Some(t) = slot {
+            uv_transform_rows(ui, ed, key, t);
+        }
     }
     let mut alpha = m.alpha_mode;
     row(ui, "Alfa", "alpha_mode: auto = blend si opacity < 1; mask recorta por el alfa de la imagen (hojas, rejas)", |ui| {
@@ -1754,18 +1777,23 @@ fn material_fields(ui: &mut Ui, ed: &mut Ed, doc: &mut Document, i: usize) {
         w::optional(ui, ed, &mut m.uv_transform, UvTransform::default(), |_, _, _| {})
     });
     if let Some(t) = &mut m.uv_transform {
-        let mut offset = t.offset.map(f64::from);
-        let mut scale = t.scale.map(f64::from);
-        let mut rotation = f64::from(t.rotation);
-        row(ui, "Desplazar", "offset: desplazamiento en UV", |ui| w::numbers(ui, ed, "uv offset", &mut offset, 0.01));
-        row(ui, "Repetir", "scale: repeticiones en u y v", |ui| w::numbers(ui, ed, "uv scale", &mut scale, 0.01));
-        row(ui, "Girar", "rotation: grados, antihorario", |ui| {
-            w::number_in(ui, ed, "uv rotation", &mut rotation, 1.0, -360.0..=360.0)
-        });
-        t.offset = offset.map(|x| x as f32);
-        t.scale = scale.map(|x| if x == 0.0 { 1.0 } else { x as f32 });
-        t.rotation = rotation as f32;
+        uv_transform_rows(ui, ed, "uv", t);
     }
+}
+
+/// Las filas de una transformación de UV (`key` distingue los arrastres).
+fn uv_transform_rows(ui: &mut Ui, ed: &mut Ed, key: &str, t: &mut UvTransform) {
+    let mut offset = t.offset.map(f64::from);
+    let mut scale = t.scale.map(f64::from);
+    let mut rotation = f64::from(t.rotation);
+    row(ui, "Desplazar", "offset: desplazamiento en UV", |ui| w::numbers(ui, ed, &format!("{key} offset"), &mut offset, 0.01));
+    row(ui, "Repetir", "scale: repeticiones en u y v", |ui| w::numbers(ui, ed, &format!("{key} scale"), &mut scale, 0.01));
+    row(ui, "Girar", "rotation: grados, antihorario", |ui| {
+        w::number_in(ui, ed, &format!("{key} rotation"), &mut rotation, 1.0, -360.0..=360.0)
+    });
+    t.offset = offset.map(|x| x as f32);
+    t.scale = scale.map(|x| if x == 0.0 { 1.0 } else { x as f32 });
+    t.rotation = rotation as f32;
 }
 
 enum OpAction {

@@ -92,7 +92,7 @@ impl Builder {
         self.accessors.len() - 1
     }
 
-    /// Índices de hueso por vértice (JOINTS_0): 4 bytes.
+    /// Índices de hueso por vértice (JOINTS_n): 4 bytes.
     fn joints(&mut self, data: &[[u16; 4]]) -> usize {
         let bytes: Vec<u8> = data.iter().flat_map(|j| j.map(|x| x as u8)).collect();
         let view = self.push_view(&bytes, ARRAY_BUFFER);
@@ -397,6 +397,8 @@ pub struct GlbOptions {
     /// Las animaciones con loop se llaman `<nombre>-loop` (Godot las importa
     /// así en bucle).
     pub loop_suffix: bool,
+    /// Solo 4 huesos por vértice (sin JOINTS_1: three.js y Unity no lo leen).
+    pub four_joints: bool,
 }
 
 impl GlbOptions {
@@ -421,6 +423,7 @@ impl GlbOptions {
             skip_cameras: matches!(target, Some(Target::Godot | Target::Unity | Target::Unreal)),
             skip_lights: matches!(target, Some(Target::Godot | Target::Unity | Target::Unreal)),
             loop_suffix: target == Some(Target::Godot),
+            four_joints: matches!(target, Some(Target::Unity | Target::Threejs)),
         }
     }
 }
@@ -726,6 +729,9 @@ pub fn write_glb_with(
                         })
                         .collect()
                 });
+                // Tangentes de cada forma clave entera, si algún grupo lleva mapa de
+                // normales (se calculan la primera vez que hacen falta).
+                let mut shape_tangents: Option<Vec<Vec<[f32; 4]>>> = None;
                 // Con el color horneado, el color por vértice ya va en la textura.
                 let vertex_colors = bake.is_none_or(|src| bakes[&src].color.is_none());
                 for (group, tris) in groups {
@@ -771,8 +777,28 @@ pub fn write_glb_with(
                     let keep_uv = paletted && o.mesh.has_uv();
                     let skin = mesh_skins.get(&key);
                     let (mut joints, mut weights) = (Vec::new(), Vec::new());
-                    // Por forma clave: desplazamiento y cambio de normal de cada vértice.
-                    type Target = (Vec<[f32; 3]>, Vec<[f32; 3]>);
+                    if tan.is_some() && shape_tangents.is_none() {
+                        if let Some(shapes) = &o.shapes {
+                            shape_tangents = Some(
+                                (0..shapes.names.len())
+                                    .map(|k| {
+                                        let mut morphed = tm.clone();
+                                        for v in 0..tm.positions.len() {
+                                            let d = shapes.deltas[k][tm.source[v] as usize].as_vec3();
+                                            morphed.positions[v] = (glam::Vec3::from(tm.positions[v]) + d).to_array();
+                                            let (f, c) = tm.corner[v];
+                                            morphed.normals[v] = shape_normals[k][f as usize][c as usize].as_vec3().to_array();
+                                        }
+                                        modeleasy_geom::trimesh::tangents(&morphed)
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                    let shape_tan = shape_tangents.as_ref().filter(|_| tan.is_some());
+                    // Por forma clave: desplazamiento y cambio de normal (y de
+                    // tangente, con mapa de normales) de cada vértice.
+                    type Target = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 3]>);
                     let mut targets: Vec<Target> = vec![Default::default(); shape_normals.len()];
                     let mut remap: HashMap<(u32, usize, usize), u32> = HashMap::new();
                     let shift = shift_of(o.mesh_source);
@@ -790,18 +816,31 @@ pub fn write_glb_with(
                                 pos.push([p[0] - shift[0], p[1] - shift[1], p[2] - shift[2]]);
                                 if let Some(skin) = skin {
                                     let src = tm.source[v as usize] as usize;
-                                    joints.push(skin.joints[src]);
-                                    weights.push(skin.weights[src]);
+                                    let (mut j, mut w) = (skin.joints[src], skin.weights[src]);
+                                    if options.four_joints && w[4..].iter().any(|x| *x > 0.0) {
+                                        // Los 4 que más pesan (ya van de mayor a menor), normalizados.
+                                        let total: f32 = w[..4].iter().sum();
+                                        for k in 0..8 {
+                                            w[k] = if k < 4 { w[k] / total.max(1e-12) } else { 0.0 };
+                                            j[k] = if k < 4 { j[k] } else { 0 };
+                                        }
+                                    }
+                                    joints.push(j);
+                                    weights.push(w);
                                 }
                                 nrm.push(tm.normals[v as usize]);
                                 if let Some(shapes) = &o.shapes {
                                     let src = tm.source[v as usize] as usize;
                                     let (f, c) = tm.corner[v as usize];
                                     let n0 = glam::Vec3::from(tm.normals[v as usize]);
-                                    for (k, (dp, dn)) in targets.iter_mut().enumerate() {
+                                    for (k, (dp, dn, dt)) in targets.iter_mut().enumerate() {
                                         dp.push(shapes.deltas[k][src].as_vec3().to_array());
                                         let n = shape_normals[k][f as usize][c as usize].as_vec3();
                                         dn.push((n - n0).to_array());
+                                        if let (Some(st), Some(t0)) = (shape_tan, &tan) {
+                                            let (a, b) = (st[k][v as usize], t0[v as usize]);
+                                            dt.push([a[0] - b[0], a[1] - b[1], a[2] - b[2]]);
+                                        }
                                     }
                                 }
                                 if let Some(t) = &tan {
@@ -847,8 +886,19 @@ pub fn write_glb_with(
                         attributes["TANGENT"] = json!(b.floats(&tangents_out, "VEC4"));
                     }
                     if !joints.is_empty() {
-                        attributes["JOINTS_0"] = json!(b.joints(&joints));
-                        attributes["WEIGHTS_0"] = json!(b.floats(&weights, "VEC4"));
+                        let half = |k: usize| -> (Vec<[u16; 4]>, Vec<[f32; 4]>) {
+                            let j = joints.iter().map(|j: &[u16; 8]| std::array::from_fn(|i| j[4 * k + i])).collect();
+                            let w = weights.iter().map(|w: &[f32; 8]| std::array::from_fn(|i| w[4 * k + i])).collect();
+                            (j, w)
+                        };
+                        let (j0, w0) = half(0);
+                        attributes["JOINTS_0"] = json!(b.joints(&j0));
+                        attributes["WEIGHTS_0"] = json!(b.floats(&w0, "VEC4"));
+                        let (j1, w1) = half(1);
+                        if w1.iter().flatten().any(|x| *x > 0.0) {
+                            attributes["JOINTS_1"] = json!(b.joints(&j1));
+                            attributes["WEIGHTS_1"] = json!(b.floats(&w1, "VEC4"));
+                        }
                     }
                     let i = b.indices(&idx);
                     let mut primitive = json!({
@@ -859,7 +909,13 @@ pub fn write_glb_with(
                     if !targets.is_empty() {
                         let targets: Vec<Value> = targets
                             .iter()
-                            .map(|(dp, dn)| json!({"POSITION": b.vec3(dp, true), "NORMAL": b.vec3(dn, false)}))
+                            .map(|(dp, dn, dt)| {
+                                let mut target = json!({"POSITION": b.vec3(dp, true), "NORMAL": b.vec3(dn, false)});
+                                if !dt.is_empty() {
+                                    target["TANGENT"] = json!(b.vec3(dt, false));
+                                }
+                                target
+                            })
                             .collect();
                         primitive["targets"] = json!(targets);
                     }
@@ -2199,14 +2255,21 @@ mod tests {
                 }
                 let placed: Vec<Vec3> = match &joints {
                     Some(mats) => {
-                        let js: Vec<[u16; 4]> = reader.read_joints(0).unwrap().into_u16().collect();
-                        let ws: Vec<[f32; 4]> = reader.read_weights(0).unwrap().into_f32().collect();
+                        // JOINTS_0 y, si lo hay, JOINTS_1 (como un motor con 8 huesos).
+                        let mut js: Vec<Vec<u16>> = reader.read_joints(0).unwrap().into_u16().map(|j| j.to_vec()).collect();
+                        let mut ws: Vec<Vec<f32>> = reader.read_weights(0).unwrap().into_f32().map(|w| w.to_vec()).collect();
+                        if let (Some(j1), Some(w1)) = (reader.read_joints(1), reader.read_weights(1)) {
+                            for (v, (j, w)) in j1.into_u16().zip(w1.into_f32()).enumerate() {
+                                js[v].extend(j);
+                                ws[v].extend(w);
+                            }
+                        }
                         pos.iter()
                             .enumerate()
                             .map(|(v, p)| {
                                 let total: f32 = ws[v].iter().sum();
                                 assert!((total - 1.0).abs() < 1e-4, "pesos que no suman 1: {:?}", ws[v]);
-                                (0..4).map(|k| mats[js[v][k] as usize].transform_point3(*p) * ws[v][k]).sum()
+                                (0..ws[v].len()).map(|k| mats[js[v][k] as usize].transform_point3(*p) * ws[v][k]).sum()
                             })
                             .collect()
                     }
@@ -2352,6 +2415,86 @@ mod tests {
             let center = posed.get("mano").unwrap().world.transform_point3(glam::DVec3::ZERO);
             assert!((origins["mano"].as_dvec3() - center).length() < 2e-3, "t={t}: {} {center}", origins["mano"]);
         }
+    }
+
+    #[test]
+    fn eight_joints_go_as_joints_1_unless_the_engine_reads_four() {
+        // Una barra con 6 huesos en fila, cada uno girando: los pesos de cada
+        // vértice se reparten entre todos (como los de un archivo importado).
+        let doc = Document::from_json(
+            r#"{"name": "x", "objects": [
+                {"name": "barra", "ops": [{"op": "cube", "size": [3, 0.2, 0.2], "segments": [12, 1, 1]}],
+                 "skeleton": {"bones": [
+                    {"name": "h0", "head": [-1.5, 0, 0], "tail": [-1, 0, 0]},
+                    {"name": "h1", "parent": "h0", "head": [-1, 0, 0], "tail": [-0.5, 0, 0]},
+                    {"name": "h2", "parent": "h1", "head": [-0.5, 0, 0], "tail": [0, 0, 0]},
+                    {"name": "h3", "parent": "h2", "head": [0, 0, 0], "tail": [0.5, 0, 0]},
+                    {"name": "h4", "parent": "h3", "head": [0.5, 0, 0], "tail": [1, 0, 0]},
+                    {"name": "h5", "parent": "h4", "head": [1, 0, 0], "tail": [1.5, 0, 0]}]}}],
+             "animations": [{"name": "ola", "tracks": [
+                {"object": "barra", "bone": "h1", "rotation": [[0, [0, 0, 0]], [1, [0, 0, 25]]]},
+                {"object": "barra", "bone": "h3", "rotation": [[0, [0, 0, 0]], [1, [0, 0, -40]]]},
+                {"object": "barra", "bone": "h5", "rotation": [[0, [0, 0, 0]], [1, [0, 0, 60]]]}]}]}"#,
+        )
+        .unwrap();
+        let mut scene = evaluate(&doc).unwrap();
+        let o = &mut scene.objects[0];
+        let mut skin = (**o.skin.as_ref().unwrap()).clone();
+        for (v, p) in o.mesh.positions.iter().enumerate() {
+            // Seis influencias que caen con la distancia al centro de cada hueso.
+            let raw: Vec<f32> = (0..6).map(|b| 1.0 / (0.05 + (p.x as f32 - (-1.25 + 0.5 * b as f32)).abs())).collect();
+            let total: f32 = raw.iter().sum();
+            let mut order: Vec<usize> = (0..6).collect();
+            order.sort_by(|a, b| raw[*b].total_cmp(&raw[*a]));
+            skin.joints[v] = [0; 8];
+            skin.weights[v] = [0.0; 8];
+            for (k, b) in order.into_iter().enumerate() {
+                skin.joints[v][k] = b as u16;
+                skin.weights[v][k] = raw[b] / total;
+            }
+        }
+        assert!(skin.wide());
+        o.skin = Some(std::sync::Arc::new(skin));
+        let anim = doc.animation("ola");
+        let posed = modeleasy_geom::anim::pose_scene(&doc, &scene, anim, 1.0);
+        let (lo, hi) = modeleasy_geom::report::world_bbox(&posed, "barra").unwrap();
+        let (bytes, _) = write_glb_with(&doc, &scene, GlbOptions::default()).unwrap();
+        let json = json_chunk(&bytes);
+        let attributes = &json["meshes"][0]["primitives"][0]["attributes"];
+        assert!(attributes.get("JOINTS_1").is_some() && attributes.get("WEIGHTS_1").is_some());
+        let (boxes, _) = play_glb(&bytes, "ola", 1.0);
+        let (glo, ghi) = boxes["barra_malla"];
+        let err = (glo.as_dvec3() - lo).abs().max((ghi.as_dvec3() - hi).abs()).max_element();
+        assert!(err < 2e-3, "glb {glo}..{ghi}, vista {lo}..{hi}");
+        // Importado de vuelta, conserva los 8 huesos por vértice y la pose.
+        let dir = std::env::temp_dir().join(format!("modeleasy-ocho-huesos-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("barra.glb"), &bytes).unwrap();
+        let mut back = Document::new("vuelta");
+        back.base_dir = Some(dir.clone());
+        let mut o = modeleasy_core::Object::new("modelo");
+        o.ops.push(serde_json::from_str(r#"{"op":"import","path":"barra.glb"}"#).unwrap());
+        back.objects.push(o);
+        modeleasy_geom::import::adopt(&mut back, None);
+        let back_scene = evaluate(&back).unwrap();
+        assert!(back_scene.objects[0].skin.as_ref().unwrap().wide());
+        let posed = modeleasy_geom::anim::pose_scene(&back, &back_scene, back.animation("ola"), 1.0);
+        let (blo, bhi) = modeleasy_geom::report::world_bbox(&posed, "modelo").unwrap();
+        assert!((blo - lo).abs().max((bhi - hi).abs()).max_element() < 2e-3, "importado {blo}..{bhi}, vista {lo}..{hi}");
+        std::fs::remove_dir_all(&dir).ok();
+        // three.js y Unity: solo JOINTS_0, con los 4 mayores renormalizados
+        // (play_glb comprueba que suman 1); target lo avisa.
+        let four = GlbOptions::for_target(Some(Target::Threejs), &scene);
+        let (bytes, _) = write_glb_with(&doc, &scene, four).unwrap();
+        let json = json_chunk(&bytes);
+        assert!(json["meshes"][0]["primitives"][0]["attributes"].get("JOINTS_1").is_none());
+        let (boxes, _) = play_glb(&bytes, "ola", 1.0);
+        let (glo, ghi) = boxes["barra_malla"];
+        let err = (glo.as_dvec3() - lo).abs().max((ghi.as_dvec3() - hi).abs()).max_element();
+        assert!(err < 0.1, "con 4 huesos se parece: glb {glo}..{ghi}, vista {lo}..{hi}");
+        let report = modeleasy_geom::engine::report(&doc, &scene, Target::Threejs);
+        assert!(report.contains("más de 4 huesos por vértice (barra)"), "{report}");
+        assert!(!modeleasy_geom::engine::report(&doc, &scene, Target::Godot).contains("4 huesos"));
     }
 
     #[test]
@@ -2542,6 +2685,39 @@ mod tests {
         let right = |anim, t: f64| modeleasy_geom::anim::pose_scene(&doc, &scene, anim, t).get("cabeza").unwrap().mesh.bbox().unwrap().1.x;
         assert!((right(None, 0.0) - (0.2 + 0.06 * 0.25)).abs() < 1e-9);
         assert!((right(anim, 0.0) - 0.2).abs() < 1e-9);
+    }
+
+    #[test]
+    fn morph_targets_carry_tangents_with_a_normal_map() {
+        // Un plano con relieve (mapa de normales) que una forma clave pone de
+        // pie: la tangente (+u, a lo largo de X) pasa a apuntar hacia +Y.
+        let doc = Document::from_json(
+            r##"{"name": "t", "materials": [{"name": "relieve", "color": "#ffffff",
+                 "texture": {"pattern": "checker", "bump": 0.5, "size": 16}}],
+               "objects": [{"name": "placa", "material": "relieve", "ops": [
+                    {"op": "plane", "size": [1, 1]},
+                    {"op": "uv", "mode": "plane"}],
+                 "shape_keys": [{"name": "de_pie", "ops": [{"op": "rotate", "degrees": [0, 0, 90], "pivot": [0, 0, 0]}]}]}]}"##,
+        )
+        .unwrap();
+        assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+        let scene = evaluate(&doc).unwrap();
+        let (bytes, _) = write_glb_with(&doc, &scene, GlbOptions::default()).unwrap();
+        let (file, buffers, _) = gltf::import_slice(&bytes).unwrap();
+        let prim = file.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = prim.reader(|b| Some(&buffers[b.index()]));
+        let base: Vec<[f32; 4]> = reader.read_tangents().expect("TANGENT").collect();
+        let (_, _, deltas) = reader.read_morph_targets().next().expect("una forma");
+        let deltas: Vec<[f32; 3]> = deltas.expect("TANGENT en la forma").collect();
+        assert_eq!(deltas.len(), base.len());
+        for (t, d) in base.iter().zip(&deltas) {
+            let t0 = glam::Vec3::new(t[0], t[1], t[2]);
+            let t1 = t0 + glam::Vec3::from(*d);
+            // Girar 90° en Z lleva +X a +Y (y -X a -Y).
+            let turned = glam::Quat::from_rotation_z(std::f32::consts::FRAC_PI_2) * t0;
+            assert!((t1 - turned).length() < 1e-3, "{t0} + {d:?} = {t1}, esperaba {turned}");
+            assert!(t0.length() > 0.99);
+        }
     }
 
     #[test]

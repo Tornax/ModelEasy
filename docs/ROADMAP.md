@@ -1,14 +1,15 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-23.** Última tarea: Fase 10 f), ediciones a mano guardadas sobre la
-superficie. Un trozo de superficie con valores por punto (`SurfacePatch`)
-guarda lo esculpido (op `sculpt`, `sculpt` de una forma clave), los pesos
-pintados (`skeleton.paint`) y la jaula retocada (`bake.cage_offsets`); pincel
-en el visor y `brush` en `update_object`, y `render_views weights`.
+**2026-11-23.** Última tarea: Fase 10 g), primera parte de los arreglos
+sueltos: escala del mapa de normales, fuerza de la oclusión y UV propias por
+mapa; tangentes en los morph targets y JOINTS_1 en el `.glb`; giro de
+`twist_segments` seguido en el tiempo; vidrio anidado en el trazado; `.gif` y
+`.apng` por MCP (`render_views save`).
 
-**Siguiente:** los arreglos sueltos de la Fase 10. Siguen sin ejecutar los
-tests de motores (9.5).
+**Siguiente:** el resto de los arreglos sueltos (sombras del visor en
+cascadas, empaquetado de `unwrap`, búsqueda de `convex`). Siguen sin ejecutar
+los tests de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -57,6 +58,10 @@ diario completo que había aquí).
 - **Fase 10 f):** ediciones a mano sobre la superficie (no por índice): op y
   formas clave esculpidas, pesos pintados y jaula de `bake` retocada, con
   pincel en la interfaz y por MCP (`brush`), y vista de pesos.
+- **Fase 10 g) (parte):** `normal_scale`, `occlusion_strength` y
+  `map_transforms` (también al importar glTF), tangentes en los morph targets,
+  hasta 8 huesos por vértice (JOINTS_1), `twist_segments` de más de media
+  vuelta, volúmenes de vidrio anidados y `render_views save` (.gif/.apng).
 
 ## Pendiente
 
@@ -74,12 +79,8 @@ diario completo que había aquí).
 - [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
   por vértice (deformar con caída, grafo de nodos) y `assign` como op que
   marca caras, en vez de selecciones en el esqueleto).
-- [ ] Arreglos sueltos: tangentes en los morph targets del `.glb`,
-  `JOINTS_1`, `normalTexture.scale`/`occlusionTexture.strength` y un
-  `uv_transform` por mapa; `twist_segments` siguiendo el ángulo en el tiempo
-  (más de media vuelta); vidrio anidado con prioridades; sombras del visor en
-  cascadas ajustadas a la cámara; `.apng` también por MCP; mejor empaquetado
-  en `unwrap` y más búsqueda en `convex`.
+- [ ] Arreglos sueltos: sombras del visor en cascadas ajustadas a la cámara;
+  mejor empaquetado en `unwrap` y más búsqueda en `convex`.
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
   skinning lineal en glTF, gizmos bajo escala no uniforme (cizalla), `Ni` en
   `.obj`. Caros aunque posibles: cáusticas (otro algoritmo de trazado) y un
@@ -183,12 +184,15 @@ diario completo que había aquí).
 - Los avisos de `target` se basan en el comportamiento documentado de cada
   importador (Godot 4, glTFast/Unity, Interchange/Unreal 5, GLTFLoader); no
   importan el archivo en el motor.
-- Los mapas de un material siguen las UV de las caras sin `repeat` y comparten
-  un solo `uv_transform`; al importar, un glTF con transformaciones distintas
-  por textura usa la de la primera (con nota), y `normalTexture.scale` y
-  `occlusionTexture.strength` se toman como 1. El visor hornea cada material a
-  512 px; el trazado calcula su propia oclusión (no usa `occlusion_map`).
-- El GIF de la vuelta tiene 256 colores (el `.apng`, a todo color, solo en la CLI).
+- Los mapas de un material siguen las UV de las caras sin `repeat`. Los que
+  llevan su propia transformación (`map_transforms`) se hornean en la
+  cuadrícula del material: exacto si las UV caben en [0, 1] o si la relación
+  entre las dos transformaciones se repite (escalas enteras, giros de 90°); si
+  no, hay un salto en las costuras de la repetición. El `.glb` lleva los mapas
+  así horneados, con la transformación del material (igual `normal_scale` y
+  `occlusion_strength`, ya aplicadas). El visor hornea cada material a 512 px;
+  el trazado calcula su propia oclusión (no usa `occlusion_map`).
+- El GIF de la vuelta tiene 256 colores (el `.apng` va a todo color).
 - Las sombras de las vistas rápidas y del visor son solo las de la luz
   dominante del entorno (lo que pasa de una décima del pico y de cuatro veces
   la media a menos de 30° de él; el resto del cielo solo da SSAO, que no ve lo
@@ -200,8 +204,10 @@ diario completo que había aquí).
 - Vidrio (`transmission`): el trazado no hace cáusticas; las sombras del
   vidrio dejan pasar la luz recta (teñida y absorbida) solo desde superficies
   rugosas y el suelo, y un espejo pulido no ve la luz a través de él más que
-  refractando. Los volúmenes no se anidan (el agua dentro de un vaso refracta
-  con su `ior` contra el aire) y el tinte del color se aplica en cada cruce. El
+  refractando. Los volúmenes se anidan: manda el último en el que entró el
+  camino (el de dentro donde se solapan), así que el agua de un vaso conviene
+  metida un poco en la pared (justo en ella deja una capa de aire entre las
+  dos caras). El tinte del color se aplica en cada cruce. El
   visor y las vistas rápidas lo muestran como transparencia, sin refracción. En
   el `.obj` solo va `Ni`. La opacidad sigue siendo cobertura, como en los
   motores. El suelo que recoge sombras es difuso (no
@@ -213,8 +219,9 @@ diario completo que había aquí).
   aún deja algo moteadas las zonas lisas.
 - Esqueletos: skinning lineal (giros muy fuertes de un hueso sobre su eje
   estrechan la malla, «caramelo», salvo con `twist_segments`; estos reparten
-  el giro entre -180° y 180°, así que la mano girada más de media vuelta lo
-  reparte por el otro lado). Un hueso sin `roll` gira y
+  el giro que llevan las claves seguido en el tiempo, más de media vuelta
+  incluida; lo que añaden las restricciones toma la vuelta más cercana a él).
+  Un hueso sin `roll` gira y
   escala en los ejes del objeto: en el `.glb` su +Y va hacia la punta por el
   giro más corto, y si tiene escala no uniforme en alguna animación se queda
   sin giro (glTF escala en los ejes del nodo); con `roll` no hay esa diferencia.
@@ -248,7 +255,9 @@ diario completo que había aquí).
   objeto: empieza en 0 a su velocidad, y la pista propia de un hueso manda
   (poner una clave a un hueso del clip copia sus claves a una pista propia).
   Los pesos `imported` van por nombre de hueso (renombrar un
-  hueso pasa sus vértices al calor) y con 4 huesos por vértice (JOINTS_0). La
+  hueso pasa sus vértices al calor) y con hasta 8 huesos por vértice
+  (JOINTS_0 y JOINTS_1; los pesos calculados llevan 4); con target threejs o
+  unity, el `.glb` se queda con los 4 que más pesan. La
   escala no uniforme animada es exacta en los ejes de la pose de enlace de cada
   articulación. El sombreado llega en las caras: grupos de suavizado donde
   el archivo parte las normales y un ángulo por pieza (el que separa, dentro
@@ -277,8 +286,7 @@ diario completo que había aquí).
   y, después, con lo esculpido a mano (`sculpt`). Cada forma con `params` rehace las ops
   desde la primera que cambia: las de un modelo importado cambian la op 0 y lo
   rehacen todo (el archivo leído sí sale de la caché del import). Una forma con `ops` impide `apply_scale` (sus ops irían en
-  otras medidas). El `.glb` no lleva tangentes en los morph targets (los mapas
-  de normales usan las de la base). En la interfaz, el LOD de un objeto en pose
+  otras medidas). En la interfaz, el LOD de un objeto en pose
   no lleva las formas animadas (sí las de reposo).
 - En la interfaz, el gizmo sobre la pose de un hueso de una cadena IK activa
   mueve su objetivo, y uno que gira del todo un `look_at` o `copy_rotation` no

@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use glam::{DMat4, DVec2, DVec3};
-use modeleasy_core::{AlphaMode, Color, Document, Material, OnConflict, Op, Pattern, Texture, UvTransform};
+use modeleasy_core::{AlphaMode, Color, Document, MapTransforms, Material, OnConflict, Op, Pattern, Texture, UvTransform};
 
 use crate::attrs::{AttrField, Corner};
 use crate::boolean::boundary_loops;
@@ -82,6 +82,11 @@ pub struct FileMaterial {
     pub alpha_mode: Option<AlphaMode>,
     pub alpha_cutoff: f32,
     pub uv_transform: Option<UvTransform>,
+    /// Escala del mapa de normales y fuerza de la oclusión.
+    pub normal_scale: f32,
+    pub occlusion_strength: f32,
+    /// Los mapas que no siguen `uv_transform`.
+    pub map_transforms: MapTransforms,
     /// Material completo de una escena .json (sus rutas, relativas a ella).
     pub scene: Option<Material>,
 }
@@ -107,6 +112,9 @@ impl FileMaterial {
             alpha_mode: None,
             alpha_cutoff: 0.5,
             uv_transform: None,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            map_transforms: MapTransforms::default(),
             scene: None,
         }
     }
@@ -906,6 +914,13 @@ fn scene_material(
     m.alpha_mode = fm.alpha_mode;
     m.alpha_cutoff = fm.alpha_cutoff.clamp(0.0, 1.0);
     m.uv_transform = fm.uv_transform.filter(|t| !t.is_identity());
+    m.normal_scale = if fm.normal_scale.is_finite() { fm.normal_scale } else { 1.0 };
+    m.occlusion_strength = fm.occlusion_strength.clamp(0.0, 1.0);
+    for (name, t) in fm.map_transforms.iter() {
+        if t != m.uv_transform.unwrap_or_default() {
+            *m.map_transforms.slot(name).expect("nombre de mapa") = Some(t);
+        }
+    }
     let mut writes: Vec<TextureWrite> = Vec::new();
     // Las imágenes de dentro del archivo se escriben junto a él, una vez cada
     // una (la oclusión y el metal/rugosidad suelen compartir imagen).
@@ -943,6 +958,12 @@ fn scene_material(
     m.metal_rough_map = place(&fm.metal_rough, "_mr");
     m.occlusion_map = place(&fm.occlusion, "_ao");
     m.emissive_map = place(&fm.emissive_map, "_emisivo");
+    let present = [m.normal_map.is_some(), m.metal_rough_map.is_some(), m.occlusion_map.is_some(), m.emissive_map.is_some()];
+    for (name, there) in MapTransforms::NAMES.into_iter().zip(present) {
+        if !there {
+            *m.map_transforms.slot(name).expect("nombre de mapa") = None;
+        }
+    }
     (m, writes)
 }
 
@@ -982,8 +1003,8 @@ pub(crate) struct Vertex {
     pub color: Option<[f32; 4]>,
     pub normal: Option<DVec3>,
     /// Huesos y pesos (todos 0: ninguno).
-    pub joints: [u16; 4],
-    pub weights: [f32; 4],
+    pub joints: [u16; crate::skin::INFLUENCES],
+    pub weights: [f32; crate::skin::INFLUENCES],
 }
 
 /// Parejas de caras que el archivo dibuja suaves o vivas (por sus normales).
@@ -1062,7 +1083,7 @@ impl Builder {
         *self.index.entry((bits(p), moves)).or_insert_with(|| {
             self.mesh.positions.push(p);
             self.skin
-                .push((0..4).filter(|&k| c.weights[k] > 0.0).map(|k| (c.joints[k], c.weights[k])).collect());
+                .push((0..c.weights.len()).filter(|&k| c.weights[k] > 0.0).map(|k| (c.joints[k], c.weights[k])).collect());
             self.morph.push(morph.to_vec());
             (self.mesh.positions.len() - 1) as u32
         })

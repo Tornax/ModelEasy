@@ -32,7 +32,7 @@
     ]},
     {"name": "agua", "material": "agua", "smooth_angle": 50, "ops": [
       {"op": "lathe", "segments": 48, "points": [
-        [0.0, 0.013], [0.0549, 0.013], [0.0605, 0.13], [0.0, 0.13]
+        [0.0, 0.011], [0.0556, 0.011], [0.0612, 0.13], [0.0, 0.13]
       ], "center": [0.12, 0, 0.15]}
     ]},
     {"name": "cubo", "material": "esmerilado", "ops": [

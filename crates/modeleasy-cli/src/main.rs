@@ -377,58 +377,28 @@ fn run(args: &[String]) -> Result<String, String> {
                 None => None,
             };
             let gif = out.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif") || e.eq_ignore_ascii_case("apng"));
-            if let (true, Some(anim)) = (gif, anim) {
-                // La animación entera, una vez, desde una vista fija.
-                let d = anim.duration();
-                let count = ((d * a.fps as f64).round() as usize).clamp(1, 600);
-                let times: Vec<f64> = (0..count + usize::from(!anim.looping))
-                    .map(|k| k as f64 / a.fps as f64)
-                    .collect();
-                opts.views = vec![camera.map_or(View::Perspective, View::Camera)];
-                opts.labels = false;
+            if gif {
                 opts.size = a.size.unwrap_or(400);
                 if !a.objects.is_empty() {
                     opts.objects = Some(a.objects.clone());
                 }
-                let frames: Vec<_> = modeleasy_render::render_frames(&doc, &scene, &opts, &anim.name, &times)
-                    .into_iter()
-                    .map(|(img, _)| img)
-                    .collect();
-                let delay = (100 / a.fps).max(2) as u16;
+                let motion = match anim {
+                    // La animación entera, una vez, desde una vista fija.
+                    Some(anim) => modeleasy_render::Motion::Animation { name: &anim.name, fps: a.fps, camera },
+                    None => modeleasy_render::Motion::Turn { frames: a.frames, camera },
+                };
+                let (frames, delay) = modeleasy_render::render_motion(&doc, &scene, &opts, &motion)?;
                 let bytes = modeleasy_render::encode_animation(&out, &frames, delay).expect("gif o apng")?;
                 std::fs::write(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+                let what = anim.map_or(String::new(), |anim| format!(" de '{}'", anim.name));
                 return Ok(format!(
-                    "Escrito {} ({} fotogramas de {}×{} de '{}', {:.2} s, {:.0} KB)\n",
-                    out.display(),
-                    frames.len(),
-                    frames[0].width,
-                    frames[0].height,
-                    anim.name,
-                    d,
-                    bytes.len() as f64 / 1024.0
-                ));
-            }
-            if gif {
-                opts.views = (0..a.frames).map(|frame| View::Turn { frame, frames: a.frames, camera }).collect();
-                opts.labels = false;
-                opts.size = a.size.unwrap_or(400);
-                if !a.objects.is_empty() {
-                    opts.objects = Some(a.objects.clone());
-                }
-                let frames: Vec<_> =
-                    modeleasy_render::render_each(&doc, &scene, &opts).into_iter().map(|(img, _)| img).collect();
-                // Una vuelta en unos 4 s (como mucho 25 fotogramas por segundo).
-                let delay = (400 / a.frames as u32).max(4) as u16;
-                let gif = modeleasy_render::encode_animation(&out, &frames, delay).expect("gif o apng")?;
-                std::fs::write(&out, &gif).map_err(|e| format!("{}: {e}", out.display()))?;
-                return Ok(format!(
-                    "Escrito {} ({} fotogramas de {}×{}, {:.1} s, {:.0} KB)\n",
+                    "Escrito {} ({} fotogramas de {}×{}{what}, {:.1} s, {:.0} KB)\n",
                     out.display(),
                     frames.len(),
                     frames[0].width,
                     frames[0].height,
                     frames.len() as f64 * delay as f64 / 100.0,
-                    gif.len() as f64 / 1024.0
+                    bytes.len() as f64 / 1024.0
                 ));
             }
             if let Some(s) = a.size {

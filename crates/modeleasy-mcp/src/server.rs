@@ -260,7 +260,16 @@ fn material_extras(m: &Material) -> String {
         out += &format!(" ior {}", m.ior);
     }
     for (field, path) in m.maps() {
-        out += &format!(" {} {path}", field.trim_end_matches("_map"));
+        let key = field.trim_end_matches("_map");
+        out += &format!(" {key} {path}");
+        if let Some(t) = m.map_transforms.get(key) {
+            out += &format!(" (uv {})", serde_json::to_string(&t).unwrap_or_default());
+        }
+        match key {
+            "normal" if m.normal_scale != 1.0 => out += &format!(" ×{}", m.normal_scale),
+            "occlusion" if m.occlusion_strength != 1.0 => out += &format!(" ×{}", m.occlusion_strength),
+            _ => {}
+        }
     }
     if m.alpha_mode.is_some() {
         out += &format!(" alpha {}", m.alpha().name());
@@ -410,8 +419,8 @@ pub struct SetMaterialArgs {
     #[serde(default)]
     #[schemars(schema_with = "texture_schema")]
     pub texture: Option<Value>,
-    /// Mapas glTF sobre las UV (sin repeat): {normal, metal_rough (G rugosidad, B metálico),
-    /// occlusion (R), emissive}: rutas PNG/JPEG; "" quita uno.
+    /// Mapas glTF (sin repeat): {normal, metal_rough (G rugosidad, B metálico), occlusion (R),
+    /// emissive}: ruta PNG/JPEG, "" lo quita, o {path, uv_transform, scale (normal), strength (occlusion 0-1)}.
     #[serde(default)]
     #[schemars(schema_with = "object_schema")]
     pub maps: Option<Value>,
@@ -687,6 +696,8 @@ pub struct RenderArgs {
     pub bones: Option<bool>,
     /// Colorea por el peso de este hueso (azul 0, rojo 1).
     pub weights: Option<String>,
+    /// Guarda en .gif/.apng la animation o, sin ella, una vuelta (cámara: la de views).
+    pub save: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -978,10 +989,46 @@ impl ModelEasyServer {
                         "emissive" => &mut m.emissive_map,
                         _ => return Err(format!("maps: '{k}' no existe (normal, metal_rough, occlusion, emissive)")),
                     };
-                    match v.as_str() {
+                    let (path, fields) = match v {
+                        Value::String(p) => (Some(p.as_str()), None),
+                        Value::Object(o) => (o.get("path").map(|p| p.as_str().ok_or(format!("maps.{k}.path: una ruta"))).transpose()?, Some(o)),
+                        _ => return Err(format!("maps.{k}: una ruta, \"\" o {{path, uv_transform...}}")),
+                    };
+                    match path {
                         Some("") => *slot = None,
                         Some(p) => *slot = Some(p.to_string()),
-                        None => return Err(format!("maps.{k}: una ruta o \"\"")),
+                        None => {}
+                    }
+                    let Some(fields) = fields else {
+                        continue;
+                    };
+                    for (field, value) in fields {
+                        match (k.as_str(), field.as_str()) {
+                            (_, "path") => {}
+                            (_, "uv_transform") => {
+                                let t = match value {
+                                    Value::String(t) if t.is_empty() => None,
+                                    v => Some(serde_json::from_value(v.clone()).map_err(|e| format!("maps.{k}.uv_transform: {e}"))?),
+                                };
+                                *m.map_transforms.slot(k).expect("mapa") = t;
+                            }
+                            ("normal", "scale") => m.normal_scale = value.as_f64().ok_or("maps.normal.scale: un número")? as f32,
+                            ("occlusion", "strength") => {
+                                m.occlusion_strength = value.as_f64().ok_or("maps.occlusion.strength: un número")? as f32
+                            }
+                            _ => return Err(format!("maps.{k}: '{field}' no existe (path, uv_transform, scale en normal, strength en occlusion)")),
+                        }
+                    }
+                }
+                for name in modeleasy_core::MapTransforms::NAMES {
+                    let there = match name {
+                        "normal" => m.normal_map.is_some(),
+                        "metal_rough" => m.metal_rough_map.is_some(),
+                        "occlusion" => m.occlusion_map.is_some(),
+                        _ => m.emissive_map.is_some(),
+                    };
+                    if !there {
+                        *m.map_transforms.slot(name).expect("mapa") = None;
                     }
                 }
             }
@@ -1526,6 +1573,13 @@ impl ModelEasyServer {
             // Un minuto en total como mucho, repartido entre las vistas.
             t.time_limit = Some(std::time::Duration::from_secs_f64(TRACE_SECONDS / frames.max(1) as f64));
         }
+        let save = a.save.as_ref().map(|p| self.resolve(p));
+        if let Some(p) = &save {
+            let ext = p.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            if !matches!(ext.as_deref(), Some("gif" | "apng")) {
+                return Err("save: un archivo .gif o .apng".into());
+            }
+        }
         let (png, legend) = blocking(move || -> Result<(Vec<u8>, String), String> {
             let mut scene = evaluate(&doc)?;
             let mut opts = PreviewOptions {
@@ -1603,6 +1657,35 @@ impl ModelEasyServer {
                 );
             }
             text.extend(notes);
+            if let Some(path) = &save {
+                // La cámara de la primera vista que la tenga.
+                let camera = opts.views.iter().find_map(|v| match v {
+                    View::Camera(c) | View::Turn { camera: Some(c), .. } => Some(*c),
+                    _ => None,
+                });
+                let motion = match &a.animation {
+                    Some(name) => modeleasy_render::Motion::Animation { name, fps: 15, camera },
+                    None => modeleasy_render::Motion::Turn { frames: 24, camera },
+                };
+                let mut o = PreviewOptions { size: a.size.unwrap_or(320), highlight: None, ..opts.clone() };
+                if let Some(t) = &mut o.trace {
+                    t.time_limit = Some(std::time::Duration::from_secs_f64(TRACE_SECONDS / 24.0));
+                }
+                let (frames, delay) = modeleasy_render::render_motion(&doc, &scene, &o, &motion)?;
+                let bytes = modeleasy_render::encode_animation(path, &frames, delay).expect("gif o apng")?;
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                }
+                std::fs::write(path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                text.push(format!(
+                    "guardado {} ({} fotogramas de {} px, {:.1} s, {:.0} KB)",
+                    path.display(),
+                    frames.len(),
+                    o.size,
+                    frames.len() as f64 * delay as f64 / 100.0,
+                    bytes.len() as f64 / 1024.0
+                ));
+            }
             Ok((encode_png(&img), text.join("\n")))
         })
         .await??;
@@ -1778,6 +1861,21 @@ mod tests {
         let doc = Document::load(root.join(p)).unwrap();
         let m = doc.material("placa").unwrap();
         assert!(m.normal_map.is_none() && m.uv_transform.is_none() && m.alpha() == modeleasy_core::AlphaMode::Mask);
+        // Un mapa con su intensidad y sus propias UV.
+        let out = s
+            .set_material(args(json!({"path": p, "name": "placa",
+                "maps": {"normal": {"path": "n.png", "scale": 0.5, "uv_transform": {"scale": [4, 4]}}}})))
+            .await
+            .unwrap();
+        assert!(out.contains("normal n.png (uv {\"scale\":[4.0,4.0]}) ×0.5"), "{out}");
+        let err = s
+            .set_material(args(json!({"path": p, "name": "placa", "maps": {"emissive": {"strength": 1}}})))
+            .await
+            .unwrap_err();
+        assert!(err.contains("'strength' no existe"), "{err}");
+        s.set_material(args(json!({"path": p, "name": "placa", "maps": {"normal": ""}}))).await.unwrap();
+        let m = Document::load(root.join(p)).unwrap().material("placa").unwrap().clone();
+        assert!(m.map_transforms.is_empty(), "sin mapa no queda su transformación");
 
         // Vidrio: transmisión, ior, pared fina y absorción.
         let err = s
@@ -1894,6 +1992,19 @@ mod tests {
         assert!(legend.contains("vista: desde [3.00, 2.00, 4.00]") && legend.contains("turntable:vista 315°"), "{legend}");
         let err = s.render_views(args(json!({"path": p, "views": ["otra"]}))).await.unwrap_err();
         assert!(err.contains("vista"), "{err}");
+        // La vuelta alrededor de la cámara, guardada a todo color.
+        let img = s
+            .render_views(args(json!({"path": p, "size": 64, "views": ["vista"], "save": "out/vuelta.apng"})))
+            .await
+            .unwrap();
+        let legend = format!("{:?}", img.content[0]);
+        assert!(legend.contains("vuelta.apng (24 fotogramas de 64 px"), "{legend}");
+        let bytes = std::fs::read(root.join("out/vuelta.apng")).unwrap();
+        // El bloque acTL de un PNG animado lleva el número de fotogramas.
+        let at = bytes.windows(4).position(|w| w == b"acTL").expect("PNG animado");
+        assert_eq!(u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()), 24);
+        let err = s.render_views(args(json!({"path": p, "save": "vuelta.mp4"}))).await.unwrap_err();
+        assert!(err.contains(".gif o .apng"), "{err}");
         let scene = s.get_scene(args(json!({"path": p}))).await.unwrap();
         assert!(scene.contains("Cámaras: vista en [3, 2, 4] mirando a [0, 0, 0] fov 25°"), "{scene}");
         s.set_camera(args(json!({"path": p, "name": "vista", "remove": true}))).await.unwrap();

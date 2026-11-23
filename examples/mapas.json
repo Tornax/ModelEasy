@@ -10,7 +10,14 @@
       "normal_map": "assets/placa_normal.png",
       "metal_rough_map": "assets/placa_mr.png",
       "occlusion_map": "assets/placa_ao.png",
-      "emissive_map": "assets/placa_emisivo.png"
+      "emissive_map": "assets/placa_emisivo.png",
+      "normal_scale": 0.7,
+      "occlusion_strength": 0.8,
+      "map_transforms": {
+        "normal": {
+          "scale": [2.0, 2.0]
+        }
+      }
     },
     {
       "name": "placa_girada",

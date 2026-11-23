@@ -244,6 +244,70 @@ impl SourceImage {
         }
         acc.map(|a| a / (k * k) as f32)
     }
+
+    /// Como `texel` (sin repeticiones), leyendo la imagen en `map.at(uv)`
+    /// para las UV de la cuadrícula: un mapa con su propia transformación.
+    fn texel_mapped(&self, size: u32, map: &UvMap, x: usize, y: usize) -> [f32; 4] {
+        let cover = (self.width.max(self.height) as f32 * map.stretch() / size as f32).max(1.0);
+        let k = (cover.ceil() as usize).clamp(1, 8);
+        let mut acc = [0.0f32; 4];
+        for j in 0..k {
+            for i in 0..k {
+                let u = (x as f32 + (i as f32 + 0.5) / k as f32) / size as f32;
+                let v = 1.0 - (y as f32 + (j as f32 + 0.5) / k as f32) / size as f32;
+                let [u, v] = map.at([u, v]);
+                let c = self.sample(u.rem_euclid(1.0), v.rem_euclid(1.0));
+                for ch in 0..4 {
+                    acc[ch] += c[ch];
+                }
+            }
+        }
+        acc.map(|a| a / (k * k) as f32)
+    }
+}
+
+/// Paso afín de las UV de la cuadrícula horneada (las del material, con su
+/// `uv_transform`) a las de un mapa con otra: `at(w) = linear · w + offset`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct UvMap {
+    /// Columnas de la parte lineal.
+    pub linear: [[f32; 2]; 2],
+    pub offset: [f32; 2],
+}
+
+impl UvMap {
+    /// De las UV transformadas con `from` a las transformadas con `to` (None
+    /// si son la misma).
+    pub fn between(from: &modeleasy_core::UvTransform, to: &modeleasy_core::UvTransform) -> Option<UvMap> {
+        if from == to {
+            return None;
+        }
+        // t(uv) = o + R·S·uv: la lineal de `to` por la inversa de la de `from`.
+        let lin = |t: &modeleasy_core::UvTransform| {
+            let (s, c) = t.rotation.to_radians().sin_cos();
+            glam::Mat2::from_cols(glam::Vec2::new(c, s) * t.scale[0], glam::Vec2::new(-s, c) * t.scale[1])
+        };
+        let l = lin(to) * lin(from).inverse();
+        let o = glam::Vec2::from(to.offset) - l * glam::Vec2::from(from.offset);
+        Some(UvMap { linear: [l.x_axis.to_array(), l.y_axis.to_array()], offset: o.to_array() })
+    }
+
+    pub fn at(&self, w: [f32; 2]) -> [f32; 2] {
+        let [a, b] = self.linear;
+        [a[0] * w[0] + b[0] * w[1] + self.offset[0], a[1] * w[0] + b[1] * w[1] + self.offset[1]]
+    }
+
+    /// Cuánto estira (la mayor longitud de las columnas).
+    pub fn stretch(&self) -> f32 {
+        let len = |c: [f32; 2]| (c[0] * c[0] + c[1] * c[1]).sqrt();
+        len(self.linear[0]).max(len(self.linear[1]))
+    }
+
+    /// Repite la cuadrícula sin costuras: un paso entero en cada eje lleva a
+    /// un paso entero del mapa (escalas enteras, giros de 90°).
+    pub fn periodic(&self) -> bool {
+        self.linear.iter().flatten().all(|x| (x - x.round()).abs() < 1e-4)
+    }
 }
 
 /// Decodifica un PNG o un JPEG en color lineal (por su contenido, no por la
@@ -369,6 +433,13 @@ pub struct MaterialSource {
     pub emissive: Option<Arc<SourceImage>>,
 }
 
+/// Cómo se lee en la cuadrícula del material el mapa `name`, si tiene su
+/// propia transformación.
+pub fn map_uv(m: &Material, name: &str) -> Option<UvMap> {
+    m.map_transforms.get(name)?;
+    UvMap::between(&m.uv_transform.unwrap_or_default(), &m.map_transform(name))
+}
+
 impl MaterialSource {
     /// Carga las imágenes del material (relativas a la carpeta de la escena).
     pub fn of(doc: &Document, m: &Material) -> Result<MaterialSource, String> {
@@ -396,9 +467,14 @@ impl MaterialSource {
             (Some(src), Some(tex)) => src.size(tex),
             _ => 16,
         };
-        let maps = self
-            .maps()
-            .map(|i| i.width.max(i.height).next_power_of_two().clamp(16, 2048))
+        let named = [("normal", &self.normal), ("metal_rough", &self.metal_rough), ("occlusion", &self.occlusion), ("emissive", &self.emissive)];
+        let maps = named
+            .into_iter()
+            .filter_map(|(name, img)| {
+                // Un mapa que se repite más necesita más píxeles en la cuadrícula.
+                let stretch = map_uv(m, name).map_or(1.0, |t| t.stretch().max(1.0));
+                img.as_ref().map(|i| ((i.width.max(i.height) as f32 * stretch) as u32).next_power_of_two().clamp(16, 2048))
+            })
             .max()
             .unwrap_or(16);
         tex.max(maps)
@@ -427,49 +503,64 @@ pub fn bake_material(m: &Material, src: &MaterialSource, size: u32) -> TextureIm
         (Some(tex), Some(ts)) => bake_texture(tex, ts, m.color, size),
         _ => TextureImage::plain(size, m.color.linear()),
     };
-    let map = |img: &SourceImage| par_pixels(size, |x, y| img.texel(size, 1.0, x, y));
-    if let Some(img) = &src.normal {
-        let mapped = map(img);
-        let normals = (0..mapped.len()).map(|i| {
-            let n = glam::Vec3::new(mapped[i][0], mapped[i][1], mapped[i][2]) * 2.0 - glam::Vec3::ONE;
-            let n = n.try_normalize().unwrap_or(glam::Vec3::Z);
-            // Con relieve de la textura, los dos se suman (mezcla «whiteout»).
-            match &out.normal {
-                Some(bump) => {
-                    let b = glam::Vec3::from(bump[i]);
-                    glam::Vec3::new(n.x + b.x, n.y + b.y, n.z * b.z).try_normalize().unwrap_or(glam::Vec3::Z)
-                }
-                None => n,
+    let map = |img: &SourceImage, name: &str| match map_uv(m, name) {
+        Some(t) => par_pixels(size, |x, y| img.texel_mapped(size, &t, x, y)),
+        None => par_pixels(size, |x, y| img.texel(size, 1.0, x, y)),
+    };
+    // Las tangentes salen de las UV sin transformar: si la transformación
+    // gira o refleja, el x y el y del mapa se pasan a ese marco (así lo ve
+    // igual un motor, que no corrige las tangentes).
+    let to_raw = |normals: &mut Vec<[f32; 3]>, t: modeleasy_core::UvTransform| {
+        if turns_tangents(&t) {
+            let frame = tangent_frame(&t);
+            for n in normals.iter_mut() {
+                let (x, y) = (n[0] * frame[0][0] + n[1] * frame[1][0], n[0] * frame[0][1] + n[1] * frame[1][1]);
+                *n = [x, y, n[2]];
             }
-            .to_array()
-        });
-        out.normal = Some(normals.collect());
-    }
-    if let (Some(normals), Some(t)) = (&mut out.normal, m.uv_transform.filter(turns_tangents)) {
-        // Las tangentes salen de las UV sin transformar: si la transformación
-        // gira o refleja, el x y el y del mapa se pasan a ese marco (así lo ve
-        // igual un motor, que no corrige las tangentes).
-        let frame = tangent_frame(&t);
-        for n in normals.iter_mut() {
-            let (x, y) = (n[0] * frame[0][0] + n[1] * frame[1][0], n[0] * frame[0][1] + n[1] * frame[1][1]);
-            *n = [x, y, n[2]];
         }
+    };
+    if let Some(bump) = &mut out.normal {
+        to_raw(bump, m.uv_transform.unwrap_or_default());
+    }
+    if let Some(img) = &src.normal {
+        let mapped = map(img, "normal");
+        let scale = m.normal_scale;
+        let mut normals: Vec<[f32; 3]> = mapped
+            .iter()
+            .map(|c| {
+                let n = glam::Vec3::new(c[0], c[1], c[2]) * 2.0 - glam::Vec3::ONE;
+                (n * glam::Vec3::new(scale, scale, 1.0)).try_normalize().unwrap_or(glam::Vec3::Z).to_array()
+            })
+            .collect();
+        to_raw(&mut normals, m.map_transform("normal"));
+        if let Some(bump) = &out.normal {
+            // Con relieve de la textura, los dos se suman (mezcla «whiteout»).
+            for (n, b) in normals.iter_mut().zip(bump) {
+                *n = glam::Vec3::new(n[0] + b[0], n[1] + b[1], n[2] * b[2])
+                    .try_normalize()
+                    .unwrap_or(glam::Vec3::Z)
+                    .to_array();
+            }
+        }
+        out.normal = Some(normals);
     }
     if src.metal_rough.is_some() || src.occlusion.is_some() {
-        let mr = src.metal_rough.as_deref().map(map);
-        let occ = src.occlusion.as_deref().map(map);
+        let mr = src.metal_rough.as_deref().map(|i| map(i, "metal_rough"));
+        let occ = src.occlusion.as_deref().map(|i| map(i, "occlusion"));
+        let strength = m.occlusion_strength.clamp(0.0, 1.0);
         out.orm = Some(
             (0..out.color.len())
                 .map(|i| {
                     let (r, mt) = mr.as_ref().map_or((1.0, 1.0), |mr| (mr[i][1], mr[i][2]));
-                    [occ.as_ref().map_or(1.0, |o| o[i][0]), r * m.roughness, mt * m.metallic]
+                    let o = occ.as_ref().map_or(1.0, |o| 1.0 + strength * (o[i][0] - 1.0));
+                    [o, r * m.roughness, mt * m.metallic]
                 })
                 .collect(),
         );
     }
     if let Some(img) = &src.emissive {
         let factor = m.emissive.map_or([1.0; 3], Color::linear);
-        out.emissive = Some(map(img).into_iter().map(|c| [0, 1, 2].map(|k| c[k] * factor[k])).collect());
+        out.emissive = Some(map(img, "emissive").into_iter().map(|c| [0, 1, 2].map(|k| c[k] * factor[k])).collect());
     }
     out
 }
@@ -736,6 +827,54 @@ mod tests {
         let f = &f;
         let data: Vec<u8> = (0..h).flat_map(|y| (0..w).flat_map(move |x| f(x, y))).collect();
         enc.write_header().unwrap().write_image_data(&data).unwrap();
+    }
+
+    #[test]
+    fn maps_take_their_scale_strength_and_own_uv() {
+        let dir = std::env::temp_dir().join(format!("modeleasy-mapas-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Normales inclinadas hacia +u en la mitad izquierda y hacia -u en la derecha.
+        write_png(&dir.join("n.png"), 32, 32, |x, _| if x < 16 { [218, 128, 218] } else { [37, 128, 218] });
+        // Oclusión: mitad izquierda negra, derecha blanca.
+        write_png(&dir.join("ao.png"), 32, 32, |x, _| if x < 16 { [0; 3] } else { [255; 3] });
+        let mut doc = Document::new("t");
+        doc.base_dir = Some(dir.clone());
+        let mut m = Material::new("m", Color([1.0; 3]));
+        m.normal_map = Some("n.png".into());
+        m.occlusion_map = Some("ao.png".into());
+        let tilt = |img: &TextureImage, u: f32| {
+            let n = TextureImage::bilinear(img.normal.as_ref().unwrap(), img.size, [u, 0.5]);
+            n[0] / n[2]
+        };
+        let occ = |img: &TextureImage, u: f32| TextureImage::bilinear(img.orm.as_ref().unwrap(), img.size, [u, 0.5])[0];
+        let plain = bake(&doc, &m).unwrap().unwrap();
+        assert!(tilt(&plain, 0.2) > 0.5 && tilt(&plain, 0.7) < -0.5);
+        assert!(occ(&plain, 0.2) < 0.02 && occ(&plain, 0.7) > 0.98);
+        // normal_scale multiplica la inclinación; occlusion_strength aclara.
+        m.normal_scale = 0.5;
+        m.occlusion_strength = 0.25;
+        let soft = bake(&doc, &m).unwrap().unwrap();
+        assert!((tilt(&soft, 0.2) - tilt(&plain, 0.2) * 0.5).abs() < 0.02, "{}", tilt(&soft, 0.2));
+        assert!((occ(&soft, 0.2) - 0.75).abs() < 0.02, "{}", occ(&soft, 0.2));
+        // La oclusión con su propia escala (2): se repite dos veces en la
+        // cuadrícula del material, y la cuadrícula crece para conservarla.
+        m.map_transforms.occlusion = Some(modeleasy_core::UvTransform { scale: [2.0, 2.0], ..Default::default() });
+        m.occlusion_strength = 1.0;
+        let detail = bake(&doc, &m).unwrap().unwrap();
+        assert_eq!(detail.size, 64);
+        assert!(occ(&detail, 0.1) < 0.05 && occ(&detail, 0.35) > 0.95 && occ(&detail, 0.6) < 0.05, "{}", occ(&detail, 0.6));
+        // Las normales siguen sin repetir (las del material).
+        assert!(tilt(&detail, 0.2) > 0.2 && tilt(&detail, 0.7) < -0.2);
+        assert!(map_uv(&m, "occlusion").unwrap().periodic() && map_uv(&m, "normal").is_none());
+        // Con el material girado, el mapa con su propia transformación (sin
+        // giro) sigue leyéndose en sus UV.
+        m.uv_transform = Some(modeleasy_core::UvTransform { rotation: 90.0, ..Default::default() });
+        m.map_transforms.occlusion = Some(modeleasy_core::UvTransform::default());
+        let t = map_uv(&m, "occlusion").unwrap();
+        let uv = [0.3f32, 0.1];
+        let back = t.at(m.uv(uv));
+        assert!((back[0] - uv[0]).abs() < 1e-5 && (back[1] - uv[1]).abs() < 1e-5, "{back:?}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

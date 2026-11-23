@@ -171,6 +171,8 @@ impl TraceScene {
             absorption: DVec3::ZERO,
             entering: true,
             lambert: true,
+            ior: 1.0,
+            medium: 0,
         }
     }
 
@@ -199,6 +201,12 @@ impl TraceScene {
     /// cubre y, en lo que transmite con pared fina (o en todo lo que
     /// transmite con `volume`), la parte refractada sin doblar y teñida.
     fn pass(&self, prep: &Prepared, hit: &Hit, d: DVec3, volume: bool) -> DVec3 {
+        self.pass_with(prep, hit, d, volume, None)
+    }
+
+    /// Como `pass`, con `eta` el índice relativo de la frontera (el del
+    /// material contra el aire si no se da).
+    fn pass_with(&self, prep: &Prepared, hit: &Hit, d: DVec3, volume: bool, eta: Option<f64>) -> DVec3 {
         let tri = &prep.tris[hit.tri as usize];
         let glass = tri.glass.filter(|g| !self.checker && (g.thin || volume));
         if glass.is_none() && (self.checker || tri.alpha.0 == AlphaMode::Opaque) {
@@ -208,7 +216,7 @@ impl TraceScene {
         let mut pass = DVec3::splat(1.0 - a);
         if let Some(g) = glass {
             let s = self.surface(prep, hit, d);
-            let f = fresnel_exact(s.ng.dot(-d).abs(), tri.ior as f64);
+            let f = fresnel_exact(s.ng.dot(-d).abs(), eta.unwrap_or(tri.ior as f64));
             pass += s.albedo * (a * (1.0 - s.metallic) * g.transmission as f64 * (1.0 - f));
         }
         pass
@@ -240,27 +248,35 @@ impl TraceScene {
 
     /// La luz que pasa de `o` hacia `d` en `max` metros y si ha cruzado
     /// vidrio con volumen. Con `volume`, ese vidrio la deja pasar recta (con
-    /// su absorción por dentro); si no, la tapa.
+    /// su absorción por dentro, empezando en los volúmenes `media`); si no, la tapa.
     fn transmittance(&self, prep: &Prepared, o: DVec3, d: DVec3, max: f64, volume: bool) -> (DVec3, bool) {
+        self.transmittance_in(prep, o, d, max, volume, &Media::default())
+    }
+
+    fn transmittance_in(&self, prep: &Prepared, o: DVec3, d: DVec3, max: f64, volume: bool, media: &Media) -> (DVec3, bool) {
         let mut through = DVec3::ONE;
         let mut travelled = 0.0;
         let mut crossed = false;
-        // Dónde entró en cada volumen que absorbe.
-        let mut inside: Option<(f64, DVec3)> = None;
+        let mut media = media.clone();
         for _ in 0..16 {
-            let Some(hit) = self.bvh.closest(o + d * travelled, d, max - travelled) else { return (through, crossed) };
+            let Some(hit) = self.bvh.closest(o + d * travelled, d, max - travelled) else {
+                let rest = if max.is_finite() { max - travelled } else { 0.0 };
+                return (through * (-media.absorption() * rest.max(0.0)).exp(), crossed);
+            };
             let at = travelled + hit.t;
-            through *= self.pass(prep, &hit, d, volume);
+            through *= (-media.absorption() * hit.t).exp();
             let tri = &prep.tris[hit.tri as usize];
-            if let Some(g) = tri.glass.filter(|g| volume && !g.thin && !self.checker) {
-                crossed = true;
-                if g.absorption != [0.0; 3] {
-                    if tri.face_n.dot(d) < 0.0 {
-                        inside = Some((at, rgb(g.absorption)));
-                    } else if let Some((start, sigma)) = inside.take() {
-                        through *= (-sigma * (at - start)).exp();
+            match tri.glass.filter(|g| volume && !g.thin && !self.checker) {
+                Some(_) => {
+                    crossed = true;
+                    let s = self.surface(prep, &hit, d);
+                    // La cara de un volumen que no manda no es una frontera.
+                    if let Some(eta) = media.interface(&s) {
+                        through *= self.pass_with(prep, &hit, d, volume, Some(eta));
                     }
+                    media.cross(&s);
                 }
+                None => through *= self.pass(prep, &hit, d, volume),
             }
             if through.max_element() < 1e-3 {
                 return (DVec3::ZERO, crossed);
@@ -352,13 +368,15 @@ impl TraceScene {
             absorption: glass.map_or(DVec3::ZERO, |g| rgb(g.absorption)),
             entering,
             lambert: false,
+            ior,
+            medium: glass.map_or(0, |g| g.medium),
         }
     }
 
     /// Luz directa del entorno y de los emisivos en `s` hacia `wo`. En las
     /// superficies rugosas los rayos de sombra cruzan el vidrio rectos (la
     /// luz que el camino encontraría refractando se descarta en `path`).
-    fn direct(&self, prep: &Prepared, s: &Surface, wo: DVec3, rng: &mut Rng) -> DVec3 {
+    fn direct(&self, prep: &Prepared, s: &Surface, wo: DVec3, media: &Media, rng: &mut Rng) -> DVec3 {
         let mut out = DVec3::ZERO;
         let volume = s.rough();
         // Lo que llega cruzando vidrio solo lo encuentra la luz directa.
@@ -368,7 +386,8 @@ impl TraceScene {
         if pdf > 0.0 && wi.dot(s.ng) > 0.0 && self.ground_t(s.offset(wi, self.eps), wi).is_none() {
             let (f, pdf_bsdf) = s.eval(wo, wi);
             if f != DVec3::ZERO {
-                let (through, crossed) = self.transmittance(prep, s.offset(wi, self.eps), wi, f64::INFINITY, volume);
+                let (through, crossed) =
+                    self.transmittance_in(prep, s.offset(wi, self.eps), wi, f64::INFINITY, volume, media);
                 if through != DVec3::ZERO {
                     out += f * self.sky(wi) * through * (weight(crossed, pdf, pdf_bsdf) / pdf);
                 }
@@ -379,7 +398,7 @@ impl TraceScene {
                 let (f, pdf_bsdf) = s.eval(wo, e.wi);
                 if f != DVec3::ZERO {
                     let max = e.dist * (1.0 - 1e-6) - 2.0 * self.eps;
-                    let (through, crossed) = self.transmittance(prep, s.offset(e.wi, self.eps), e.wi, max, volume);
+                    let (through, crossed) = self.transmittance_in(prep, s.offset(e.wi, self.eps), e.wi, max, volume, media);
                     if through != DVec3::ZERO {
                         out += f * e.radiance * through * (weight(crossed, e.pdf, pdf_bsdf) / e.pdf);
                     }
@@ -398,15 +417,18 @@ impl TraceScene {
         // Hasta el primer rebote difuso o rugoso no se recorta la luz (el sol
         // visto a través de un vidrio o en un espejo es así de brillante).
         let mut sharp = true;
-        // Absorción del volumen por el que va el camino.
-        let mut medium = DVec3::ZERO;
+        // Los volúmenes de vidrio en los que está el camino.
+        let mut media = Media::default();
+        if let Some(eta) = media.interface(&s) {
+            s.eta = eta;
+        }
         // El último rebote fuera del vidrio fue rugoso (su luz a través del
         // vidrio la dan los rayos de sombra) y el camino ha refractado desde él.
         let (mut from_rough, mut caustic) = (from_rough, false);
         // Los cruces del vidrio no cuentan como rebotes (tienen su propio tope).
         let mut depth = 0;
         for step in 0..bounces.max(1) + GLASS_STEPS {
-            let direct = beta * self.direct(prep, &s, wo, rng);
+            let direct = beta * self.direct(prep, &s, wo, &media, rng);
             out += if sharp { direct } else { clamp_firefly(direct) };
             if depth + 1 >= bounces || step + 1 >= bounces.max(1) + GLASS_STEPS {
                 break;
@@ -430,7 +452,7 @@ impl TraceScene {
                 caustic = false;
             }
             if next.lobe == Lobe::Refraction {
-                medium = if s.entering { s.absorption } else { DVec3::ZERO };
+                media.cross(&s);
             }
             // Lo que solo llega refractando no lo encuentra la luz directa, y
             // lo que llega refractando desde un rebote rugoso ya lo contó ella.
@@ -439,34 +461,50 @@ impl TraceScene {
                 Lobe::Refraction => 1.0,
                 _ => power_heuristic(next.pdf, light_pdf),
             };
-            let o = s.offset(wi, self.eps);
-            let (hit, factor) = self.intersect(prep, o, wi, rng);
-            beta *= factor;
             let clamp = |c: DVec3, sharp: bool| if sharp { c } else { clamp_firefly(c) };
-            let Some(hit) = hit else {
+            // Las caras de los volúmenes que no mandan se atraviesan sin más.
+            let mut o = s.offset(wi, self.eps);
+            let mut found = None;
+            for _ in 0..8 {
+                let (hit, factor) = self.intersect(prep, o, wi, rng);
+                beta *= factor;
+                let Some(hit) = hit else { break };
+                let t = match &hit {
+                    Found::Tri(h) => h.t,
+                    Found::Ground(t) => *t,
+                };
+                let absorption = media.absorption();
+                if absorption != DVec3::ZERO {
+                    beta *= (-absorption * t).exp();
+                }
+                let surface = match hit {
+                    Found::Ground(t) => self.ground_surface(o + wi * t, wi),
+                    Found::Tri(hit) => {
+                        let mut surface = self.surface(prep, &hit, wi);
+                        match media.interface(&surface) {
+                            Some(eta) => surface.eta = eta,
+                            None => {
+                                media.cross(&surface);
+                                o = surface.offset(wi, self.eps);
+                                continue;
+                            }
+                        }
+                        if surface.emissive != DVec3::ZERO {
+                            let cos = surface.ng.dot(-wi).abs();
+                            let light_pdf = self.emitters.pdf(hit.tri, hit.t, cos);
+                            let light = beta * surface.emissive * mis(light_pdf);
+                            out += clamp(light, sharp);
+                        }
+                        surface
+                    }
+                };
+                found = Some(surface);
+                break;
+            }
+            let Some(surface) = found else {
                 let light = beta * self.sky(wi) * mis(self.env.pdf(wi));
                 out += clamp(light, sharp);
                 break;
-            };
-            let t = match &hit {
-                Found::Tri(h) => h.t,
-                Found::Ground(t) => *t,
-            };
-            if medium != DVec3::ZERO {
-                beta *= (-medium * t).exp();
-            }
-            let surface = match hit {
-                Found::Ground(t) => self.ground_surface(o + wi * t, wi),
-                Found::Tri(hit) => {
-                    let surface = self.surface(prep, &hit, wi);
-                    if surface.emissive != DVec3::ZERO {
-                        let cos = surface.ng.dot(-wi).abs();
-                        let light_pdf = self.emitters.pdf(hit.tri, hit.t, cos);
-                        let light = beta * surface.emissive * mis(light_pdf);
-                        out += clamp(light, sharp);
-                    }
-                    surface
-                }
             };
             sharp &= next.lobe == Lobe::Refraction || (next.lobe == Lobe::Specular && s.alpha < ROUGH_ALPHA);
             s = surface;
@@ -636,6 +674,68 @@ struct Surface {
     entering: bool,
     /// Difuso sin reflejo (el suelo).
     lambert: bool,
+    /// Índice de refracción del material y su volumen (`Glass::medium`, 0 sin él).
+    ior: f64,
+    medium: u32,
+}
+
+/// Un volumen de vidrio en el que está un camino.
+#[derive(Clone, Copy, Debug)]
+struct Medium {
+    id: u32,
+    ior: f64,
+    absorption: DVec3,
+}
+
+/// Los volúmenes de vidrio en los que está un camino, en el orden en que
+/// entró en ellos: manda el último (el agua dentro de un vaso; donde dos se
+/// solapan, el de dentro). Las caras de los demás se atraviesan sin más.
+#[derive(Clone, Debug, Default)]
+struct Media(Vec<Medium>);
+
+impl Media {
+    /// Índice del medio que manda (aire: 1).
+    fn ior(&self) -> f64 {
+        self.0.last().map_or(1.0, |m| m.ior)
+    }
+
+    /// Absorción por metro del medio que manda.
+    fn absorption(&self) -> DVec3 {
+        self.0.last().map_or(DVec3::ZERO, |m| m.absorption)
+    }
+
+    /// Lo que es para el camino la cara de vidrio `s`: None si no es una
+    /// frontera (sale de un volumen que no manda) y, si lo es, el índice del
+    /// otro lado entre el de este.
+    fn interface(&self, s: &Surface) -> Option<f64> {
+        if !s.volume_glass() {
+            return Some(s.eta);
+        }
+        if s.entering {
+            return Some(s.ior / self.ior());
+        }
+        match self.0.iter().rposition(|m| m.id == s.medium) {
+            Some(i) if i + 1 < self.0.len() => None,
+            Some(i) => Some(if i == 0 { 1.0 } else { self.0[i - 1].ior } / s.ior),
+            // Sale de un volumen en el que no constaba que estuviera (el
+            // camino empezó dentro): hacia el medio que manda.
+            None => Some(self.ior() / s.ior),
+        }
+    }
+
+    /// Cruza la cara de vidrio `s`: entra en su volumen o sale de él.
+    fn cross(&mut self, s: &Surface) {
+        if !s.volume_glass() {
+            return;
+        }
+        if s.entering {
+            if self.0.len() < 8 {
+                self.0.push(Medium { id: s.medium, ior: s.ior, absorption: s.absorption });
+            }
+        } else if let Some(i) = self.0.iter().rposition(|m| m.id == s.medium) {
+            self.0.remove(i);
+        }
+    }
 }
 
 /// Parte de la BSDF de la que sale una dirección.
@@ -1696,6 +1796,81 @@ mod tests {
         assert!((c.x - c.y).abs() < 0.05, "{c}");
         // Cruza ~2 m por el centro: 4 veces la distancia; el rojo que queda es el reflejo.
         assert!(g.y > g.x * 2.0 && g.y < c.y * 0.6, "{g}");
+    }
+
+    #[test]
+    fn nested_media_follow_the_last_volume_entered() {
+        let glass = Surface {
+            p: DVec3::ZERO,
+            ng: DVec3::Y,
+            ns: DVec3::Y,
+            albedo: DVec3::ONE,
+            metallic: 0.0,
+            alpha: 0.0,
+            emissive: DVec3::ZERO,
+            transmission: 1.0,
+            eta: 1.5,
+            thin: false,
+            absorption: DVec3::ZERO,
+            entering: true,
+            lambert: false,
+            ior: 1.5,
+            medium: 1,
+        };
+        let water = Surface { ior: 1.33, medium: 2, absorption: DVec3::new(0.1, 0.0, 0.0), ..glass.clone() };
+        let out = |s: &Surface| Surface { entering: false, ..s.clone() };
+        let mut media = Media::default();
+        // Entra en el vaso desde el aire y en el agua desde el vaso.
+        assert_eq!(media.interface(&glass), Some(1.5));
+        media.cross(&glass);
+        assert!((media.interface(&water).unwrap() - 1.33 / 1.5).abs() < 1e-12);
+        media.cross(&water);
+        assert_eq!(media.absorption(), DVec3::new(0.1, 0.0, 0.0));
+        // La pared del vaso que se solapa con el agua no es una frontera.
+        assert_eq!(media.interface(&out(&glass)), None);
+        media.cross(&out(&glass));
+        // Y el agua sale al aire.
+        assert!((media.interface(&out(&water)).unwrap() - 1.0 / 1.33).abs() < 1e-12);
+        media.cross(&out(&water));
+        assert!(media.0.is_empty());
+    }
+
+    #[test]
+    fn a_volume_inside_another_with_its_ior_is_invisible() {
+        // Una bola de vidrio con otra dentro (agua con el mismo ior): la
+        // frontera de dentro no dobla la luz y se ve como la bola sola; con
+        // otro ior (1.33), sí se nota.
+        let stripes = || SceneLight {
+            lighting: Arc::new(prepare_env(EnvMap::from_fn(64, 32, |d| {
+                if (d.x * 6.0).sin() > 0.0 { [1.0; 3] } else { [0.05; 3] }
+            }))),
+            rotation: 0.0,
+            intensity: 1.0,
+            background: false,
+        };
+        let image = |inner: Option<f32>| {
+            let (water, inner) = match inner {
+                Some(ior) => (
+                    format!(r##", {{"name": "a", "color": "#ffffff", "roughness": 0, "transmission": 1, "ior": {ior}}}"##),
+                    r#", {"name": "agua", "material": "a", "ops": [{"op": "sphere", "radius": 0.6, "segments": 48, "rings": 24}]}"#,
+                ),
+                None => (String::new(), ""),
+            };
+            let (doc, ev) = scene(&format!(
+                r##"{{"name": "t", "materials": [{{"name": "m", "color": "#ffffff", "roughness": 0, "transmission": 1}}{water}],
+                "objects": [{{"name": "bola", "material": "m", "ops": [{{"op": "sphere", "radius": 1, "segments": 64, "rings": 32}}]}}{inner}]}}"##
+            ));
+            radiance(&doc, &ev, Some(stripes()), 64).0
+        };
+        let diff = |a: &[Pixel], b: &[Pixel]| {
+            let n = a.len() as f64;
+            a.iter().zip(b).map(|(p, q)| luma(p.sum.color() - q.sum.color()).abs()).sum::<f64>() / n
+        };
+        let alone = image(None);
+        let same = image(Some(1.5));
+        let water = image(Some(1.33));
+        let (d_same, d_water) = (diff(&alone, &same), diff(&alone, &water));
+        assert!(d_same < 0.4 * d_water, "mismo ior {d_same}, agua {d_water}");
     }
 
     #[test]

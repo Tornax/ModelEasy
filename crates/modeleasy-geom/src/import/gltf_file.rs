@@ -9,6 +9,8 @@ use glam::{DMat4, DQuat, DVec2, DVec3};
 use gltf::mesh::Mode;
 use modeleasy_core::{AlphaMode, Channel, UvTransform};
 
+use crate::skin::INFLUENCES;
+
 use super::{
     assemble, clean_name, Builder, FileAnimation, FileCamera, FileChannel, FileImage, FileJoint,
     FileMaterial, FileMorph, FileMorphAnimation, FileMorphChannel, FileRig, Imported, Vertex,
@@ -202,44 +204,64 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
             // En glTF el mapa se multiplica por emissiveFactor (negro por defecto).
             fm.emissive_map = None;
         }
+        // KHR_texture_transform de cada textura (el crate no lo lee en las
+        // de normales y oclusión: va en sus extensiones sin interpretar).
+        let khr = |t: Option<gltf::texture::TextureTransform>| {
+            t.map_or_else(UvTransform::default, |t| from_khr(t.offset(), t.rotation(), t.scale()))
+        };
+        let raw_khr = |v: Option<&serde_json::Value>| -> UvTransform {
+            let Some(v) = v else { return UvTransform::default() };
+            let pair = |key: &str, default: [f32; 2]| {
+                v.get(key)
+                    .and_then(|a| a.as_array())
+                    .filter(|a| a.len() == 2)
+                    .map_or(default, |a| [0, 1].map(|k| a[k].as_f64().unwrap_or(default[k] as f64) as f32))
+            };
+            let rotation = v.get("rotation").and_then(|r| r.as_f64()).unwrap_or(0.0) as f32;
+            from_khr(pair("offset", [0.0; 2]), rotation, pair("scale", [1.0; 2]))
+        };
+        let mut transforms: Vec<(&str, UvTransform)> = Vec::new();
+        if let Some(i) = &base {
+            transforms.push(("color", khr(i.texture_transform())));
+        }
+        if let Some(i) = &mr {
+            transforms.push(("metal_rough", khr(i.texture_transform())));
+        }
+        if let Some(i) = &emissive {
+            transforms.push(("emissive", khr(i.texture_transform())));
+        }
         if let Some(n) = m.normal_texture() {
             fm.normal = image(n.texture(), n.tex_coord(), &mut notes);
-            if fm.normal.is_some() && (n.scale() - 1.0).abs() > 1e-3 {
-                notes.push("normalTexture.scale distinto de 1 se importa como 1".into());
-            }
+            fm.normal_scale = n.scale();
+            transforms.push(("normal", raw_khr(n.extension_value("KHR_texture_transform"))));
         }
         if let Some(o) = m.occlusion_texture() {
             fm.occlusion = image(o.texture(), o.tex_coord(), &mut notes);
-            if fm.occlusion.is_some() && (o.strength() - 1.0).abs() > 1e-3 {
-                notes.push("occlusionTexture.strength distinto de 1 se importa como 1".into());
+            fm.occlusion_strength = o.strength();
+            transforms.push(("occlusion", raw_khr(o.extension_value("KHR_texture_transform"))));
+        }
+        // La del color es la del material; los mapas con otra llevan la suya.
+        let main = transforms.first().map(|e| e.1).unwrap_or_default();
+        fm.uv_transform = Some(main).filter(|t| !t.is_identity());
+        for (name, t) in &transforms {
+            if let Some(slot) = fm.map_transforms.slot(name).filter(|_| *t != main) {
+                *slot = Some(*t);
             }
         }
-        // Un solo uv_transform por material: el de la primera textura que lo lleve.
-        let transforms: Vec<UvTransform> = [base, mr, emissive]
-            .iter()
-            .flatten()
-            .map(|i| {
-                i.texture_transform()
-                    .map_or_else(UvTransform::default, |t| from_khr(t.offset(), t.rotation(), t.scale()))
-            })
-            .collect();
-        fm.uv_transform = transforms.iter().copied().find(|t| !t.is_identity());
-        if let (Some(normal), Some(t)) = (&fm.normal, &fm.uv_transform) {
+        let normal_t = fm.map_transforms.normal.unwrap_or(main);
+        if let Some(normal) = &fm.normal {
             // El exportador reorienta el mapa para los motores (que no giran
             // las tangentes); en el material va en el marco de la textura.
             let bytes = match normal {
                 FileImage::Bytes { data, .. } => Ok(data.to_vec()),
                 FileImage::Path(p) => std::fs::read(dir.join(p)).map_err(|e| e.to_string()),
             };
-            match bytes.and_then(|b| crate::texture::normals_from_engine(&b, t)) {
+            match bytes.and_then(|b| crate::texture::normals_from_engine(&b, &normal_t)) {
                 Ok(Some(png)) => fm.normal = Some(FileImage::Bytes { data: Arc::new(png), ext: "png" }),
                 Ok(None) => {}
                 Err(e) => notes
                     .push(format!("mapa de normales con KHR_texture_transform girado: {e}; se usa tal cual")),
             }
-        }
-        if transforms.iter().any(|t| Some(*t) != fm.uv_transform.or(Some(UvTransform::default()))) {
-            notes.push("texturas con distinto KHR_texture_transform: se usa uno para todas".into());
         }
         materials.push(fm);
     }
@@ -467,11 +489,29 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
             let normals: Option<Vec<[f32; 3]>> = reader.read_normals().map(Iterator::collect);
             let uvs: Option<Vec<[f32; 2]>> = reader.read_tex_coords(0).map(|t| t.into_f32().collect());
             let colors: Option<Vec<[f32; 4]>> = reader.read_colors(0).map(|c| c.into_rgba_f32().collect());
-            let joints: Option<Vec<[u16; 4]>> = reader.read_joints(0).map(|j| j.into_u16().collect());
-            let weights: Option<Vec<[f32; 4]>> = reader.read_weights(0).map(|w| w.into_f32().collect());
-            if skin.is_some() && reader.read_joints(1).is_some() {
-                notes.push("solo se importan 4 huesos por vértice (JOINTS_0)".into());
-            }
+            // Hasta 8 huesos por vértice: JOINTS_0 y, si lo hay, JOINTS_1.
+            let widen = |a: Vec<[u16; 4]>, b: Option<Vec<[u16; 4]>>| -> Vec<[u16; INFLUENCES]> {
+                a.iter()
+                    .enumerate()
+                    .map(|(i, j)| {
+                        let hi = b.as_ref().and_then(|b| b.get(i)).copied().unwrap_or([0; 4]);
+                        std::array::from_fn(|k| if k < 4 { j[k] } else { hi[k - 4] })
+                    })
+                    .collect()
+            };
+            let joints = reader.read_joints(0).map(|j| j.into_u16().collect()).map(|j| {
+                widen(j, reader.read_joints(1).map(|j| j.into_u16().collect()))
+            });
+            let weights: Option<Vec<[f32; INFLUENCES]>> = reader.read_weights(0).map(|w| {
+                let hi: Option<Vec<[f32; 4]>> = reader.read_weights(1).map(|w| w.into_f32().collect());
+                w.into_f32()
+                    .enumerate()
+                    .map(|(i, w)| {
+                        let hi = hi.as_ref().and_then(|h| h.get(i)).copied().unwrap_or([0.0; 4]);
+                        std::array::from_fn(|k| if k < 4 { w[k] } else { hi[k - 4] })
+                    })
+                    .collect()
+            });
             let indices: Vec<u32> = match reader.read_indices() {
                 Some(i) => i.into_u32().collect(),
                 None => (0..positions.len() as u32).collect(),
@@ -533,7 +573,7 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
                         v.p = place.transform_point3(v.p);
                         v.normal = v.normal.map(|n| place.transform_vector3(n));
                         let total: f32 = ws[i].iter().filter(|w| **w > 0.0).sum();
-                        for k in 0..4 {
+                        for k in 0..INFLUENCES {
                             let (j, w) = (js[i][k] as usize, ws[i][k].max(0.0) / total.max(1e-12));
                             if let (Some(&id), true) = (ids.get(j), w > 0.0) {
                                 v.joints[k] = id;

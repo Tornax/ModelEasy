@@ -120,6 +120,44 @@ pub fn encode_animation(path: &std::path::Path, frames: &[Canvas], delay: u16) -
     }
 }
 
+/// Lo que se anima en un `.gif` o `.apng`.
+pub enum Motion<'a> {
+    /// Una vuelta de 360° de `frames` fotogramas en unos 4 s, desde la vista
+    /// perspectiva o alrededor del objetivo de una cámara.
+    Turn { frames: u16, camera: Option<usize> },
+    /// La animación entera, una vez, a `fps` desde la perspectiva o una cámara.
+    Animation { name: &'a str, fps: u32, camera: Option<usize> },
+}
+
+/// Los fotogramas de `motion` con las opciones de `opts` (sus vistas no
+/// cuentan) y las centésimas de cada uno.
+pub fn render_motion(
+    doc: &modeleasy_core::Document,
+    scene: &modeleasy_geom::EvaluatedScene,
+    opts: &PreviewOptions,
+    motion: &Motion,
+) -> Result<(Vec<Canvas>, u16), String> {
+    let mut opts = PreviewOptions { labels: false, ..opts.clone() };
+    match *motion {
+        Motion::Turn { frames, camera } => {
+            let frames = frames.clamp(2, 360);
+            opts.views = (0..frames).map(|frame| View::Turn { frame, frames, camera }).collect();
+            let images = render_each(doc, scene, &opts).into_iter().map(|(img, _)| img).collect();
+            // Como mucho 25 fotogramas por segundo.
+            Ok((images, (400 / frames as u32).max(4) as u16))
+        }
+        Motion::Animation { name, fps, camera } => {
+            let anim = doc.find_animation(name)?;
+            let fps = fps.clamp(1, 50);
+            let count = ((anim.duration() * fps as f64).round() as usize).clamp(1, 600);
+            let times: Vec<f64> = (0..count + usize::from(!anim.looping)).map(|k| k as f64 / fps as f64).collect();
+            opts.views = vec![camera.map_or(View::Perspective, View::Camera)];
+            let images = render_frames(doc, scene, &opts, &anim.name, &times).into_iter().map(|(img, _)| img).collect();
+            Ok((images, (100 / fps).max(2) as u16))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

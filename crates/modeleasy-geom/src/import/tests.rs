@@ -411,6 +411,45 @@ fn materials_with_the_same_name_are_renamed_unless_equal() {
 // ---------------------------------------------------------------------------
 // Biblioteca de assets: objetos de otras escenas .json.
 
+#[test]
+fn gltf_map_scale_strength_and_transforms_per_texture() {
+    let dir = temp_dir("mapas_por_textura");
+    let image = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(tiny_png()));
+    let cube = crate::primitives::cube([1.0; 3], [1; 3]).unwrap();
+    let tm = build_trimesh(&cube, None);
+    let path = dir.join("caja.gltf");
+    let detail = serde_json::json!({"KHR_texture_transform": {"scale": [4.0, 4.0]}});
+    write_gltf(
+        &path,
+        &tm,
+        serde_json::json!({
+            "name": "piedra",
+            "pbrMetallicRoughness": {"baseColorTexture": {"index": 0}, "metallicRoughnessTexture": {"index": 0}},
+            "normalTexture": {"index": 0, "scale": 0.4, "extensions": detail},
+            "occlusionTexture": {"index": 0, "strength": 0.6, "extensions": detail}
+        }),
+    );
+    let mut json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    json["images"] = serde_json::json!([{"uri": image}]);
+    json["textures"] = serde_json::json!([{"source": 0}]);
+    json["extensionsUsed"] = serde_json::json!(["KHR_texture_transform"]);
+    std::fs::write(&path, json.to_string()).unwrap();
+    let mut doc = Document::new("prueba");
+    doc.base_dir = Some(dir.clone());
+    let mut o = Object::new("caja");
+    o.ops.push(serde_json::from_str(r#"{"op":"import","path":"caja.gltf"}"#).unwrap());
+    doc.objects.push(o);
+    let notes = adopt(&mut doc, None);
+    assert!(notes.iter().all(|n| !n.contains("transform") && !n.contains("scale")), "{notes:?}");
+    let m = doc.material("piedra").unwrap();
+    assert!((m.normal_scale - 0.4).abs() < 1e-6 && (m.occlusion_strength - 0.6).abs() < 1e-6);
+    assert!(m.uv_transform.is_none() && m.map_transforms.metal_rough.is_none());
+    let t = m.map_transforms.normal.expect("el mapa de normales lleva la suya");
+    assert_eq!(t.scale, [4.0, 4.0]);
+    assert_eq!(m.map_transforms.occlusion, Some(t));
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+}
+
 fn tiny_png() -> Vec<u8> {
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, 2, 2);

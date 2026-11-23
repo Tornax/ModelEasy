@@ -186,9 +186,68 @@ pub struct Material {
     /// Con mask: por debajo de este alfa no se dibuja.
     #[serde(default = "half_f32", skip_serializing_if = "is_half_f32")]
     pub alpha_cutoff: f32,
-    /// Desplaza, escala y gira las UV de todas las texturas del material.
+    /// Desplaza, escala y gira las UV de todas las texturas del material
+    /// (las de los mapas con `map_transforms`, no).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uv_transform: Option<UvTransform>,
+    /// Intensidad del mapa de normales (multiplica su x e y, como
+    /// `normalTexture.scale` de glTF).
+    #[serde(default = "one_f32", skip_serializing_if = "is_one_f32")]
+    pub normal_scale: f32,
+    /// Cuánto oscurece el mapa de oclusión (0 a 1, `occlusionTexture.strength`).
+    #[serde(default = "one_f32", skip_serializing_if = "is_one_f32")]
+    pub occlusion_strength: f32,
+    /// Transformación de las UV propia de cada mapa (en vez de `uv_transform`).
+    #[serde(default, skip_serializing_if = "MapTransforms::is_empty")]
+    pub map_transforms: MapTransforms,
+}
+
+/// Transformaciones de las UV de los mapas que no siguen la del material
+/// (un mapa de normales de detalle que se repite más que el color).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MapTransforms {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<UvTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metal_rough: Option<UvTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion: Option<UvTransform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive: Option<UvTransform>,
+}
+
+impl MapTransforms {
+    pub const NAMES: [&'static str; 4] = ["normal", "metal_rough", "occlusion", "emissive"];
+
+    pub fn is_empty(&self) -> bool {
+        *self == MapTransforms::default()
+    }
+
+    /// La del mapa `name` (uno de `NAMES`).
+    pub fn get(&self, name: &str) -> Option<UvTransform> {
+        match name {
+            "normal" => self.normal,
+            "metal_rough" => self.metal_rough,
+            "occlusion" => self.occlusion,
+            "emissive" => self.emissive,
+            _ => None,
+        }
+    }
+
+    pub fn slot(&mut self, name: &str) -> Option<&mut Option<UvTransform>> {
+        match name {
+            "normal" => Some(&mut self.normal),
+            "metal_rough" => Some(&mut self.metal_rough),
+            "occlusion" => Some(&mut self.occlusion),
+            "emissive" => Some(&mut self.emissive),
+            _ => None,
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&'static str, UvTransform)> + '_ {
+        Self::NAMES.into_iter().filter_map(|n| self.get(n).map(|t| (n, t)))
+    }
 }
 
 fn default_ior() -> f32 {
@@ -295,6 +354,9 @@ impl Material {
             alpha_mode: None,
             alpha_cutoff: half_f32(),
             uv_transform: None,
+            normal_scale: 1.0,
+            occlusion_strength: 1.0,
+            map_transforms: MapTransforms::default(),
         }
     }
 
@@ -330,6 +392,12 @@ impl Material {
     pub fn view_opacity(&self) -> f32 {
         let base = if self.alpha() == AlphaMode::Opaque { 1.0 } else { self.opacity.clamp(0.0, 1.0) };
         base * (1.0 - 0.8 * self.transmission.clamp(0.0, 1.0))
+    }
+
+    /// La transformación con que se lee el mapa `name` ("normal",
+    /// "metal_rough", "occlusion", "emissive").
+    pub fn map_transform(&self, name: &str) -> UvTransform {
+        self.map_transforms.get(name).or(self.uv_transform).unwrap_or_default()
     }
 
     /// Las UV con las que se leen sus texturas.
@@ -1597,11 +1665,18 @@ impl Document {
             if !(0.0..=1.0).contains(&m.alpha_cutoff) {
                 problems.push(format!("material '{}': alpha_cutoff va de 0 a 1", m.name));
             }
-            if let Some(t) = &m.uv_transform {
+            let transforms = m.uv_transform.map(|t| ("uv_transform".to_string(), t));
+            for (field, t) in transforms.into_iter().chain(m.map_transforms.iter().map(|(k, t)| (format!("map_transforms.{k}"), t))) {
                 let finite = t.offset.iter().chain(&t.scale).chain([&t.rotation]).all(|x| x.is_finite());
                 if !finite || t.scale.contains(&0.0) {
-                    problems.push(format!("material '{}': uv_transform necesita números finitos y scale distinto de 0", m.name));
+                    problems.push(format!("material '{}': {field} necesita números finitos y scale distinto de 0", m.name));
                 }
+            }
+            if !m.normal_scale.is_finite() {
+                problems.push(format!("material '{}': normal_scale tiene que ser un número", m.name));
+            }
+            if !(0.0..=1.0).contains(&m.occlusion_strength) {
+                problems.push(format!("material '{}': occlusion_strength va de 0 a 1", m.name));
             }
         }
 
