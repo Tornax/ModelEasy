@@ -29,7 +29,7 @@ use glam::{DMat4, DVec2, DVec3};
 use modeleasy_core::{AlphaMode, Color, Document, Material, OnConflict, Op, Pattern, Texture, UvTransform};
 
 use crate::attrs::{AttrField, Corner};
-use crate::boolean::boundary_loop;
+use crate::boolean::boundary_loops;
 use crate::mesh::{edge_key, Face, Mesh, Shading};
 
 /// Identifica una versión de un archivo en disco.
@@ -1348,26 +1348,31 @@ fn tri_of(mesh: &Mesh, t: usize) -> [u32; 3] {
     [v[0], v[1], v[2]]
 }
 
-/// La región como un solo polígono, si todos sus vértices están en su borde
-/// (un solo bucle) y los atributos de sus esquinas son afines en el plano.
+/// La región como un solo polígono (con agujeros si los tiene), si todos sus
+/// vértices están en su borde (lazos simples) y los atributos de sus esquinas
+/// son afines en el plano.
 fn region_polygon(mesh: &Mesh, cluster: &[usize]) -> Option<Face> {
     let tri = |t: usize| tri_of(mesh, t);
-    let lp = boundary_loop(cluster, &tri)?;
-    let mut all: Vec<u32> = cluster.iter().flat_map(|&t| tri(t)).collect();
+    let tris: Vec<[u32; 3]> = cluster.iter().map(|&t| tri(t)).collect();
+    let normal = crate::boolean::tris_normal(&tris, &mesh.positions);
+    let (lp, holes) = boundary_loops(&tris, &mesh.positions, normal)?;
+    let mut all: Vec<u32> = tris.iter().flatten().copied().collect();
     all.sort_unstable();
     all.dedup();
-    if all.len() != lp.len() {
+    if all.len() != lp.len() + holes.iter().map(Vec::len).sum::<usize>() {
         return None;
     }
     let first = &mesh.faces[cluster[0]];
     let corners: Vec<Corner> = lp
         .iter()
+        .chain(holes.iter().flatten())
         .map(|&v| {
             let t = cluster.iter().find(|&&t| tri(t).contains(&v)).expect("vértice de la región");
             corner_at(&mesh.faces[*t], v)
         })
         .collect();
-    let face = first.derived(lp.clone(), &corners);
+    let mut face = first.derived(Vec::new(), &[]);
+    face.set_loops(lp.clone(), holes, &corners);
     if face.uvs().is_some() || face.colors().is_some() {
         let points: Vec<DVec3> = lp.iter().map(|&v| mesh.positions[v as usize]).collect();
         let field = AttrField::fit(&points, &face)?;

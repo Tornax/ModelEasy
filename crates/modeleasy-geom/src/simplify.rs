@@ -696,6 +696,12 @@ pub fn simplify_weighted(
     max_error: f64,
     attributes: f64,
 ) -> Simplified {
+    if mesh.has_holes() {
+        let mut split = mesh.clone();
+        let origin = split.split_holes();
+        let mask = mask.map(|m| origin.iter().map(|&o| m[o]).collect::<Vec<bool>>());
+        return simplify_weighted(&split, mask.as_deref(), target, max_error, attributes);
+    }
     let mut regions: HashMap<RegionKey, u32> = HashMap::new();
     let mut wedge_of: HashMap<WedgeKey, u32> = HashMap::new();
     let mut wedges: Vec<Corner> = Vec::new();

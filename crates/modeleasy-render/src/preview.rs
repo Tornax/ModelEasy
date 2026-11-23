@@ -568,9 +568,8 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
             }
             for f in mesh.faces.iter() {
                 if let Some(uv) = f.uvs() {
-                    for i in 0..uv.len() {
-                        let (a, b) = (uv[i], uv[(i + 1) % uv.len()]);
-                        layer.edges.push([a.as_vec2().to_array(), b.as_vec2().to_array()]);
+                    for (i, j) in f.corner_edges() {
+                        layer.edges.push([uv[i].as_vec2().to_array(), uv[j].as_vec2().to_array()]);
                     }
                 }
             }
@@ -1684,7 +1683,7 @@ pub fn render_frames(
                 continue;
             }
             for f in &o.mesh.faces {
-                for &v in &f.verts {
+                for v in f.all_verts() {
                     let p = o.world.transform_point3(o.mesh.positions[v as usize]);
                     bounds = Some(bounds.map_or((p, p), |(lo, hi)| (lo.min(p), hi.max(p))));
                 }

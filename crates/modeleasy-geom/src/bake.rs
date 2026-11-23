@@ -295,7 +295,7 @@ pub fn check(
 fn same_topology(a: &Mesh, b: &Mesh) -> bool {
     a.positions.len() == b.positions.len()
         && a.faces.len() == b.faces.len()
-        && a.faces.iter().zip(&b.faces).all(|(x, y)| x.verts == y.verts)
+        && a.faces.iter().zip(&b.faces).all(|(x, y)| x.verts == y.verts && x.holes == y.holes)
 }
 
 fn has_tag(mesh: &Mesh, face: &crate::mesh::Face, tag: &str) -> bool {
@@ -483,6 +483,7 @@ pub(crate) fn hash_mesh(m: &Mesh, h: &mut DefaultHasher) {
     }
     for f in &m.faces {
         f.verts.hash(h);
+        f.holes.hash(h);
         f.material.hash(h);
         for uv in &f.uv {
             uv.to_array().map(f64::to_bits).hash(h);
@@ -1140,11 +1141,11 @@ fn averaged_normals(mesh: &Mesh) -> Vec<DVec3> {
     let normals: Vec<DVec3> = mesh
         .faces
         .iter()
-        .map(|f| {
-            let pts: Vec<DVec3> = f.verts.iter().map(|&v| mesh.positions[v as usize]).collect();
-            let n = crate::mesh::newell(&pts).normalize_or_zero();
-            for (i, &v) in f.verts.iter().enumerate() {
-                acc[v as usize] += n * crate::trimesh::corner_angle(&pts, i);
+        .enumerate()
+        .map(|(fi, f)| {
+            let n = mesh.face_normal(fi);
+            for (v, angle) in f.all_verts().zip(crate::trimesh::corner_angles(mesh, fi)) {
+                acc[v as usize] += n * angle;
             }
             n
         })
@@ -1152,7 +1153,7 @@ fn averaged_normals(mesh: &Mesh) -> Vec<DVec3> {
     let avg: Vec<DVec3> = acc.into_iter().map(DVec3::normalize_or_zero).collect();
     let mut closest = vec![1.0f64; avg.len()];
     for (f, n) in mesh.faces.iter().zip(&normals) {
-        for &v in &f.verts {
+        for v in f.all_verts() {
             closest[v as usize] = closest[v as usize].min(avg[v as usize].dot(*n));
         }
     }

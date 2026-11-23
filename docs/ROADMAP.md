@@ -1,13 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-21.** Última tarea: Fase 10 b), sombreado como atributo de la malla
-(`Face::shading`: ángulo propio y grupo de suavizado, cuyas fronteras son
-aristas vivas) con la op `shade`; el `import` de glTF/OBJ reproduce las
-normales del archivo con grupos y la biblioteca trae el sombreado de cada objeto.
+**2026-11-23.** Última tarea: Fase 10 c), caras con agujeros (`Face::holes`,
+contornos interiores que se triangulan solo al pintar o exportar). `boolean`
+deja una sola cara agujereada (sin `max_aspect` ni `refine`), `bisect` tapa un
+tubo con un anillo y las ops que no entienden agujeros parten antes la cara.
 
-**Siguiente:** Fase 10 c), caras con agujeros. Siguen sin ejecutar los tests
-de motores (9.5).
+**Siguiente:** Fase 10 d), `import` como sub-escena. Siguen sin ejecutar los
+tests de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -47,6 +47,8 @@ diario completo que había aquí).
   proceso) e `import` de escenas que evalúa solo lo que necesita su objeto.
 - **Fase 10 b):** sombreado por cara (ángulo y grupos de suavizado) con la op
   `shade`, en el `import` de archivos y en la biblioteca.
+- **Fase 10 c):** caras con agujeros en `boolean`, `bisect` e `import`; fuera
+  `max_aspect` y el refinado (se ignora al cargar escenas viejas).
 
 ## Pendiente
 
@@ -64,10 +66,6 @@ diario completo que había aquí).
 - [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
   por vértice (deformar con caída, grafo de nodos) y `assign` como op que
   marca caras (con d), en vez de selecciones en el esqueleto).
-- [ ] c) Caras con agujeros (contornos interiores; se triangula solo al
-  exportar o pintar): `boolean` deja de partir en convexos alargados, y sobran
-  el refinado de `max_aspect`, los vértices alineados en las caras vecinas y su
-  presupuesto.
 - [ ] d) `import` como sub-escena (el archivo se expande en objetos propios):
   animaciones de piezas rígidas, luces, esqueletos y animaciones de la
   biblioteca, y el esqueleto derivado siempre de la op (no fijado al añadirla).
@@ -109,9 +107,9 @@ diario completo que había aquí).
   cercano.
 - Dependencias en Rust puro: no hay cmake en esta máquina (manifold-rust, LSCM
   propio en vez de xatlas, crate `exr`).
-- `boolean` con `max_aspect`: solo con vértices interiores se atasca (los
-  triángulos sobre un lado largo quedan fijos y en las cuñas de las esquinas no
-  cabe ninguno bueno), así que hay que partir el borde.
+- Caras agujereadas de `boolean`: refinarlas (`max_aspect`, Ruppert) para que
+  no salieran polígonos alargados obligaba a partir el borde y meter vértices
+  alineados en las caras vecinas; se quitó al guardar los agujeros en la cara.
 - `sweep`: `corner_radius` es 0 por defecto porque un radio automático no evita
   los pliegues (el arco necesita el mismo sitio que el inglete).
 - `unwrap`: girar las islas 45° al empaquetar se midió y no mejoraba nada.
@@ -139,11 +137,11 @@ diario completo que había aquí).
   Las que no encierran volumen (un plano) se quedan como están, y la
   herramienta tiene que ser cerrada. Con `object`, el corte depende de dónde
   estén los dos objetos y las caras de la herramienta traen sus etiquetas. Una
-  cara que queda con agujeros se reparte en polígonos convexos que salen de sus
-  esquinas y pueden ser alargados; con `max_aspect` se refina, pero los
-  vértices que parten sus aristas aparecen también, alineados, en las caras
-  vecinas, y cerca de 2 (fuera de lo que garantiza Ruppert) puede agotar su
-  presupuesto (8 vértices por cada uno de la cara) sin llegar al límite.
+  cara que queda con agujeros sigue siendo una, con contornos interiores
+  (también la tapa de `bisect` de un tubo y los polígonos del `import`); las
+  ops que no los entienden (`inset`, `bevel`, `subdivide`, `bisect`,
+  `simplify`, `uv` `unwrap`, `mirror` al cortar, `collision`) la parten antes
+  en polígonos convexos sin vértices nuevos, así que después ya son varias caras.
 - `bevel`: un punto que se desliza por una arista sin biselar entre dos caras
   que piden distancias distintas queda en la media, y ahí el ancho es
   aproximado (lo mismo hace Blender). Donde dos aristas biseladas con ángulos

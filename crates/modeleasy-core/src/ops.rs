@@ -562,7 +562,8 @@ pub enum Op {
     /// Booleana con sólidos cerrados: la selección (sus piezas) es la
     /// herramienta y el resto de piezas cerradas que toca, lo que se modifica.
     /// Con select vacía, union junta todas las piezas e intersection deja lo
-    /// común a todas. Las caras conservan etiquetas y materiales.
+    /// común a todas. Las caras conservan etiquetas y materiales; las que
+    /// quedan con agujeros los llevan como contornos interiores.
     Boolean {
         operation: BoolOp,
         /// Etiqueta extra para las caras que salen de la selección (paredes del
@@ -573,14 +574,13 @@ pub enum Op {
         /// mundo; ocúltalo con visible false si solo sirve para cortar.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         object: Option<String>,
-        /// Proporción máxima (largo / ancho, al menos 2) de los polígonos de
-        /// una cara que queda con agujeros: añade vértices dentro de ella y,
-        /// si hace falta, en su borde (también en la cara vecina, alineados).
-        /// 0: sin vértices nuevos.
-        #[serde(default, skip_serializing_if = "is_zero")]
-        max_aspect: f64,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
+        /// Obsoleto (refinaba las caras agujereadas, que ahora quedan
+        /// enteras): se acepta para cargar escenas viejas y no se guarda.
+        #[serde(default, skip_serializing)]
+        #[schemars(skip)]
+        max_aspect: Option<f64>,
     },
     /// Añade la copia simétrica de la selección (por defecto, toda la malla)
     /// respecto al plano axis = origin y suelda los vértices que estén sobre el
@@ -912,6 +912,15 @@ impl Op {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_max_aspect_loads_and_is_dropped() {
+        let op: Op = serde_json::from_str(r#"{"op":"boolean","operation":"difference","select":"t","max_aspect":4}"#)
+            .unwrap();
+        assert!(!op.to_line().contains("max_aspect"), "{}", op.to_line());
+        let schema = serde_json::to_string(&schemars::schema_for!(Op)).unwrap();
+        assert!(!schema.contains("max_aspect"));
+    }
 
     #[test]
     fn parse_defaults_and_reject_typos() {

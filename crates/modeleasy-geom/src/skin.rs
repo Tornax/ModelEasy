@@ -23,7 +23,6 @@ use modeleasy_core::{Skeleton, WeightMode};
 use crate::bvh::Bvh;
 use crate::mesh::Mesh;
 use crate::select::select_required;
-use crate::triangulate::triangulate;
 
 /// Huesos que influyen como mucho en cada vértice (los de glTF: JOINTS_0).
 pub const INFLUENCES: usize = 4;
@@ -273,7 +272,7 @@ pub fn compute_with(
         let local = bones.iter().position(|&b| skeleton.bones[b].name == a.bone).expect("validado");
         for (f, face) in mesh.faces.iter().enumerate() {
             if mask[f] {
-                for &v in &face.verts {
+                for v in face.all_verts() {
                     fixed_w[v as usize] = Some(vec![(local, 1.0)]);
                 }
             }
@@ -285,7 +284,7 @@ pub fn compute_with(
     let used = {
         let mut used = vec![false; n];
         for f in &mesh.faces {
-            for &v in &f.verts {
+            for v in f.all_verts() {
                 used[v as usize] = true;
             }
         }
@@ -318,7 +317,7 @@ pub fn compute_with(
         None | Some(WeightMode::Imported) => {}
         Some(WeightMode::Rigid) => {
             // Cada pieza al hueso más cercano de la mayoría de sus vértices.
-            let faces: Vec<Vec<u32>> = mesh.faces.iter().map(|f| f.verts.clone()).collect();
+            let faces: Vec<Vec<u32>> = mesh.faces.iter().map(|f| f.corner_verts()).collect();
             let comp = components(n, &faces);
             let mut votes: HashMap<usize, Vec<usize>> = HashMap::new();
             for v in (0..n).filter(|&v| used[v] && fixed_w[v].is_none()) {
@@ -541,10 +540,8 @@ pub fn compute_with(
 /// Triángulos de las caras de la malla (índices de vértice).
 fn triangles(mesh: &Mesh) -> Vec<[u32; 3]> {
     let mut tris = Vec::new();
-    for (fi, f) in mesh.faces.iter().enumerate() {
-        for t in triangulate(&mesh.face_points(fi), mesh.face_normal(fi)) {
-            tris.push(t.map(|i| f.verts[i]));
-        }
+    for f in 0..mesh.faces.len() {
+        tris.extend(mesh.face_triangles(f));
     }
     tris
 }
@@ -711,8 +708,8 @@ pub(crate) fn vertex_sources(from: &Mesh, to: &Mesh) -> Vec<Source> {
                     if f.verts.len() < 3 {
                         continue;
                     }
-                    for t in triangulate(&from.face_points(fi), from.face_normal(fi)) {
-                        let t = t.map(|i| f.verts[i] as usize);
+                    for t in from.face_triangles(fi) {
+                        let t = t.map(|v| v as usize);
                         for &v in &t {
                             around[v].push(tris.len() as u32);
                         }

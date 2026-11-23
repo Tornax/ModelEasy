@@ -4,7 +4,6 @@
 use glam::DVec3;
 
 use crate::mesh::Mesh;
-use crate::triangulate::triangulate;
 
 struct Node {
     lo: DVec3,
@@ -55,12 +54,11 @@ fn area(lo: DVec3, hi: DVec3) -> f64 {
 impl Bvh {
     pub fn new(mesh: &Mesh) -> Bvh {
         let mut tris = Vec::new();
-        for (f, face) in mesh.faces.iter().enumerate() {
-            let pts = mesh.face_points(f);
-            for t in triangulate(&pts, mesh.face_normal(f)) {
+        for f in 0..mesh.faces.len() {
+            for t in mesh.face_triangles(f) {
                 tris.push(Tri {
-                    p: t.map(|i| pts[i]),
-                    verts: t.map(|i| face.verts[i]),
+                    p: t.map(|v| mesh.positions[v as usize]),
+                    verts: t,
                     id: tris.len() as u32,
                 });
             }

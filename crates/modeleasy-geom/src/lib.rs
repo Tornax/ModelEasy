@@ -29,7 +29,6 @@ pub mod lod;
 pub mod mesh;
 pub mod ops;
 pub mod primitives;
-pub mod refine;
 pub mod report;
 pub mod select;
 pub mod shape;

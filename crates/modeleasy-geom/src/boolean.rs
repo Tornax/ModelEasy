@@ -18,7 +18,6 @@ use modeleasy_core::BoolOp;
 use crate::attrs::AttrField;
 use crate::mesh::{edge_key, Corner, Face, Mesh};
 use crate::ops::connected_regions;
-use crate::triangulate::triangulate;
 
 /// La pieza es una superficie cerrada y bien orientada: cada arista la usan
 /// exactamente dos de sus caras, en sentidos opuestos.
@@ -36,7 +35,7 @@ fn piece_bbox(mesh: &Mesh, piece: &[usize]) -> (DVec3, DVec3) {
     let mut lo = DVec3::splat(f64::INFINITY);
     let mut hi = DVec3::splat(f64::NEG_INFINITY);
     for &f in piece {
-        for &v in &mesh.faces[f].verts {
+        for v in mesh.faces[f].all_verts() {
             lo = lo.min(mesh.positions[v as usize]);
             hi = hi.max(mesh.positions[v as usize]);
         }
@@ -61,19 +60,14 @@ pub(crate) fn to_manifold(mesh: &Mesh, piece: &[usize]) -> Result<Manifold, Stri
     let mut local: HashMap<u32, u64> = HashMap::new();
     let mut gl = MeshGL64 { num_prop: 3, ..MeshGL64::default() };
     for &f in piece {
-        let face = &mesh.faces[f];
-        let ids: Vec<u64> = face
-            .verts
-            .iter()
-            .map(|&v| {
-                *local.entry(v).or_insert_with(|| {
+        for t in mesh.face_triangles(f) {
+            for v in t {
+                let id = *local.entry(v).or_insert_with(|| {
                     gl.vert_properties.extend(mesh.positions[v as usize].to_array());
                     (gl.vert_properties.len() / 3 - 1) as u64
-                })
-            })
-            .collect();
-        for t in triangulate(&mesh.face_points(f), mesh.face_normal(f)) {
-            gl.tri_verts.extend(t.map(|i| ids[i]));
+                });
+                gl.tri_verts.push(id);
+            }
             gl.face_id.push(f as u64);
         }
     }
@@ -94,9 +88,10 @@ fn combine(parts: Vec<Manifold>, op: OpType) -> Manifold {
 }
 
 /// Añade a `out` el resultado de Manifold, rehaciendo los polígonos: los
-/// triángulos de una misma cara original que forman un disco vuelven a ser un
-/// polígono; si la cara quedó con agujeros, se juntan en polígonos convexos.
-/// Las caras desde `caps_from` son tapas provisionales y no vuelven.
+/// triángulos de una misma cara original que forman una región conectada
+/// vuelven a ser un polígono, con agujeros si los tiene (si sus bordes no son
+/// lazos simples, se juntan en polígonos convexos). Las caras desde
+/// `caps_from` son tapas provisionales y no vuelven.
 #[allow(clippy::too_many_arguments)]
 fn append_result(
     out: &mut Mesh,
@@ -106,7 +101,6 @@ fn append_result(
     tool_tag: Option<u16>,
     fields: &[Option<AttrField>],
     caps_from: usize,
-    max_aspect: f64,
 ) -> Result<(), String> {
     if let Some(e) = status_error(m) {
         return Err(format!("la booleana falló ({e})"));
@@ -125,55 +119,27 @@ fn append_result(
         let id = gl.face_id.get(t).copied().unwrap_or(u64::MAX);
         by_face.entry(id).or_default().push(t);
     }
-    // Primero los polígonos de todas las caras: el refinamiento añade
-    // vértices, también en aristas que comparten con otras.
-    let mut faces: Vec<(u64, Vec<Vec<u32>>)> = Vec::new();
-    let mut border = Vec::new();
     for (id, tris) in by_face {
         if id as usize >= caps_from && id != u64::MAX {
             continue;
         }
-        let mut polys = Vec::new();
-        for cluster in tri_clusters(&tris, &tri) {
-            match boundary_loop(&cluster, &tri) {
-                Some(lp) => polys.push(lp),
-                None => {
-                    let normal = src.faces.get(id as usize).map(|_| src.face_normal(id as usize));
-                    let tris: Vec<[u32; 3]> = cluster.iter().map(|&t| tri(t)).collect();
-                    let (merged, points) =
-                        convex_merge(tris, &mut out.positions, normal.unwrap_or(DVec3::ZERO), max_aspect);
-                    polys.extend(merged);
-                    border.extend(points);
-                }
-            }
-        }
-        faces.push((id, polys));
-    }
-    if !border.is_empty() {
-        let mut on_edge: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
-        let mut edge_of: HashMap<u32, (u32, u32)> = HashMap::new();
-        for (v, e) in border {
-            on_edge.entry(e).or_default().push(v);
-            edge_of.insert(v, e);
-        }
-        for (_, polys) in &mut faces {
-            for lp in polys.iter_mut() {
-                *lp = with_border_points(lp, &on_edge, &edge_of, &out.positions);
-            }
-        }
-    }
-    for (id, polys) in faces {
         let source = src.faces.get(id as usize);
         let field = fields.get(id as usize).and_then(Option::as_ref);
-        let make = |verts: Vec<u32>| -> Face {
+        let make = |verts: Vec<u32>, holes: Vec<Vec<u32>>| -> Face {
             let mut face = Face::new(Vec::new());
             match field {
                 Some(field) => {
-                    let corners: Vec<Corner> =
-                        verts.iter().map(|&v| field.eval(out.positions[v as usize])).collect();
-                    face.set_corners(verts, &corners);
+                    let corners: Vec<Corner> = verts
+                        .iter()
+                        .chain(holes.iter().flatten())
+                        .map(|&v| field.eval(out.positions[v as usize]))
+                        .collect();
+                    face.set_loops(verts, holes, &corners);
                 }
-                None => face.verts = verts,
+                None => {
+                    face.verts = verts;
+                    face.holes = holes;
+                }
             }
             if let Some(s) = source {
                 face.tags = s.tags.clone();
@@ -187,47 +153,35 @@ fn append_result(
             }
             face
         };
-        let faces: Vec<Face> = polys.into_iter().map(make).collect();
+        let mut faces = Vec::new();
+        for cluster in tri_clusters(&tris, &tri) {
+            let tris: Vec<[u32; 3]> = cluster.iter().map(|&t| tri(t)).collect();
+            // La de los triángulos: las caras de la herramienta vuelven al revés al restar.
+            let normal = tris_normal(&tris, &out.positions);
+            match boundary_loops(&tris, &out.positions, normal) {
+                Some((outer, holes)) => faces.push(make(outer, holes)),
+                None => {
+                    for lp in convex_merge(tris, &out.positions, normal) {
+                        faces.push(make(lp, Vec::new()));
+                    }
+                }
+            }
+        }
         out.faces.extend(faces);
     }
     Ok(())
 }
 
-/// Mete en el polígono `lp` los vértices que el refinamiento puso en el
-/// borde de una cara (`on_edge`: los de cada arista original; `edge_of`: la
-/// arista de cada uno) y caen dentro de sus aristas, en orden.
-fn with_border_points(
-    lp: &[u32],
-    on_edge: &HashMap<(u32, u32), Vec<u32>>,
-    edge_of: &HashMap<u32, (u32, u32)>,
-    positions: &[DVec3],
-) -> Vec<u32> {
-    let n = lp.len();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let (u, v) = (lp[i], lp[(i + 1) % n]);
-        out.push(u);
-        let edge = edge_of.get(&u).or(edge_of.get(&v)).copied().unwrap_or((u.min(v), u.max(v)));
-        let Some(points) = on_edge.get(&edge) else {
-            continue;
-        };
-        let (pu, pv) = (positions[u as usize], positions[v as usize]);
-        let d = pv - pu;
-        let len2 = d.length_squared();
-        let mut inside: Vec<(f64, u32)> = points
-            .iter()
-            .filter(|&&w| w != u && w != v)
-            .filter_map(|&w| {
-                let q = positions[w as usize] - pu;
-                let t = q.dot(d) / len2;
-                let off = (q - d * t).length_squared();
-                (t > 1e-9 && t < 1.0 - 1e-9 && off < 1e-18 + 1e-16 * len2).then_some((t, w))
-            })
-            .collect();
-        inside.sort_by(|a, b| a.0.total_cmp(&b.0));
-        out.extend(inside.into_iter().map(|(_, w)| w));
-    }
-    out
+/// Normal media (por área) de unos triángulos.
+pub(crate) fn tris_normal(tris: &[[u32; 3]], positions: &[DVec3]) -> DVec3 {
+    let sum: DVec3 = tris
+        .iter()
+        .map(|t| {
+            let [a, b, c] = t.map(|v| positions[v as usize]);
+            (b - a).cross(c - a)
+        })
+        .sum();
+    sum.normalize_or_zero()
 }
 
 /// Une en un solo sólido las piezas cerradas de `src` y las envolventes
@@ -288,7 +242,7 @@ pub(crate) fn union_solids(src: &Mesh, hulls: &[(Vec<DVec3>, usize)]) -> Result<
         material_names: src.material_names.clone(),
     };
     let fields = crate::attrs::face_fields(&faces);
-    append_result(&mut out, &faces, &solid, &vec![false; faces.faces.len()], None, &fields, usize::MAX, 0.0)?;
+    append_result(&mut out, &faces, &solid, &vec![false; faces.faces.len()], None, &fields, usize::MAX)?;
     out.remove_unused_vertices();
     Ok(out)
 }
@@ -366,179 +320,63 @@ pub(crate) fn boundary_loop(cluster: &[usize], tri: &impl Fn(usize) -> [u32; 3])
     (lp.len() == next.len()).then_some(lp)
 }
 
-/// Junta los triángulos coplanares de un grupo en polígonos convexos (Hertel y
-/// Mehlhorn): quita cada diagonal cuyos dos extremos siguen convexos sin ella,
-/// empezando por las más largas.
-/// Cambia diagonales (sin tocar el borde) hasta que la triangulación es de
-/// Delaunay: triángulos gordos en vez de las astillas en abanico que salen de
-/// las esquinas, así los polígonos que se juntan después no son alargados.
-fn delaunay_flips(tris: &mut [[u32; 3]], positions: &[DVec3], normal: DVec3) {
+/// Los bordes de un grupo de triángulos coplanares como un contorno
+/// exterior (antihorario visto desde `normal`) y sus agujeros, si son lazos
+/// simples (ningún vértice con dos salidas) y solo uno es exterior.
+pub(crate) fn boundary_loops(tris: &[[u32; 3]], positions: &[DVec3], normal: DVec3) -> Option<(Vec<u32>, Vec<Vec<u32>>)> {
+    if tris.len() == 1 {
+        return Some((tris[0].to_vec(), Vec::new()));
+    }
+    let mut directed: HashMap<(u32, u32), usize> = HashMap::new();
+    for v in tris {
+        for i in 0..3 {
+            *directed.entry((v[i], v[(i + 1) % 3])).or_default() += 1;
+        }
+    }
+    let mut next: BTreeMap<u32, u32> = BTreeMap::new();
+    for (&(a, b), &n) in &directed {
+        if n != 1 {
+            return None;
+        }
+        if !directed.contains_key(&(b, a)) && next.insert(a, b).is_some() {
+            return None;
+        }
+    }
+    let mut outer = None;
+    let mut holes = Vec::new();
+    while let Some((&start, _)) = next.iter().next() {
+        let mut lp = vec![start];
+        let mut cur = next.remove(&start)?;
+        while cur != start {
+            lp.push(cur);
+            cur = next.remove(&cur)?;
+        }
+        if lp.len() < 3 {
+            return None;
+        }
+        let points: Vec<DVec3> = lp.iter().map(|&v| positions[v as usize]).collect();
+        if crate::mesh::newell(&points).dot(normal) > 0.0 {
+            if outer.replace(lp).is_some() {
+                return None;
+            }
+        } else {
+            holes.push(lp);
+        }
+    }
+    Some((outer?, holes))
+}
+
+/// Junta los triángulos coplanares de un grupo en polígonos convexos (con
+/// giros de Delaunay antes, para que no salgan astillas desde las esquinas).
+fn convex_merge(mut tris: Vec<[u32; 3]>, positions: &[DVec3], normal: DVec3) -> Vec<Vec<u32>> {
+    let normal = if normal == DVec3::ZERO { tris_normal(&tris, positions) } else { normal };
     let (s, t) = crate::attrs::plane_basis(normal);
     let flat = |v: u32| {
         let p = positions[v as usize];
         glam::DVec2::new(p.dot(s), p.dot(t))
     };
-    let orient = |a: u32, b: u32, c: u32| (flat(b) - flat(a)).perp_dot(flat(c) - flat(a));
-    // d dentro del círculo de (a, b, c) en sentido antihorario.
-    let in_circle = |a: u32, b: u32, c: u32, d: u32| -> bool {
-        let (pa, pb, pc) = (flat(a) - flat(d), flat(b) - flat(d), flat(c) - flat(d));
-        let det = (pa.length_squared()) * pb.perp_dot(pc) - pb.length_squared() * pa.perp_dot(pc)
-            + pc.length_squared() * pa.perp_dot(pb);
-        let scale = (pa.length_squared() + pb.length_squared() + pc.length_squared()).powi(2);
-        det > scale * 1e-12
-    };
-    // Todos en sentido antihorario en el plano.
-    for tri in tris.iter_mut() {
-        if orient(tri[0], tri[1], tri[2]) < 0.0 {
-            tri.swap(1, 2);
-        }
-    }
-    let mut owner: HashMap<(u32, u32), usize> = HashMap::new();
-    for (k, tri) in tris.iter().enumerate() {
-        for i in 0..3 {
-            owner.insert((tri[i], tri[(i + 1) % 3]), k);
-        }
-    }
-    let mut queue: Vec<(u32, u32)> = owner.keys().copied().filter(|(a, b)| a < b).collect();
-    let mut budget = tris.len() * 30;
-    while let Some((a, b)) = queue.pop() {
-        if budget == 0 {
-            break;
-        }
-        let (Some(&k1), Some(&k2)) = (owner.get(&(a, b)), owner.get(&(b, a))) else {
-            continue;
-        };
-        let third = |k: usize, x: u32, y: u32| tris[k].iter().copied().find(|&v| v != x && v != y);
-        let (Some(c), Some(d)) = (third(k1, a, b), third(k2, a, b)) else {
-            continue;
-        };
-        // t1 = (a, b, c), t2 = (b, a, d); el cuadrilátero a, d, b, c debe ser convexo.
-        if !in_circle(a, b, c, d) || orient(a, d, c) <= 0.0 || orient(d, b, c) <= 0.0 {
-            continue;
-        }
-        budget -= 1;
-        for k in [k1, k2] {
-            for i in 0..3 {
-                owner.remove(&(tris[k][i], tris[k][(i + 1) % 3]));
-            }
-        }
-        tris[k1] = [a, d, c];
-        tris[k2] = [d, b, c];
-        for k in [k1, k2] {
-            for i in 0..3 {
-                owner.insert((tris[k][i], tris[k][(i + 1) % 3]), k);
-            }
-        }
-        // Las aristas del cuadrilátero pueden dejar de ser de Delaunay.
-        for (x, y) in [(a, d), (d, b), (b, c), (c, a)] {
-            queue.push((x.min(y), x.max(y)));
-        }
-    }
-}
-
-///
-/// Con `max_aspect` > 0, antes se refina la triangulación (`refine`: devuelve
-/// también los vértices que pone en el borde) y no se junta lo que pasaría de
-/// esa proporción (salvo que no empeore la peor de las dos partes).
-fn convex_merge(
-    mut tris: Vec<[u32; 3]>,
-    positions: &mut Vec<DVec3>,
-    normal: DVec3,
-    max_aspect: f64,
-) -> (Vec<Vec<u32>>, Vec<crate::refine::BorderPoint>) {
-    let normal = if normal == DVec3::ZERO {
-        let v = tris[0].map(|i| positions[i as usize]);
-        (v[1] - v[0]).cross(v[2] - v[0]).normalize_or_zero()
-    } else {
-        normal
-    };
-    delaunay_flips(&mut tris, positions, normal);
-    let border = if max_aspect > 0.0 {
-        crate::refine::refine(&mut tris, positions, normal, max_aspect)
-    } else {
-        Vec::new()
-    };
-    let positions = &positions[..];
-    let (s, t) = crate::attrs::plane_basis(normal);
-    let aspect = |lp: &[u32]| {
-        let pts: Vec<glam::DVec2> = lp
-            .iter()
-            .map(|&v| {
-                let p = positions[v as usize];
-                glam::DVec2::new(p.dot(s), p.dot(t))
-            })
-            .collect();
-        crate::refine::aspect(&pts)
-    };
-    let mut polys: Vec<Option<Vec<u32>>> = tris.iter().map(|t| Some(t.to_vec())).collect();
-    let mut owner: HashMap<(u32, u32), usize> = HashMap::new();
-    let mut diagonals = Vec::new();
-    for (k, p) in polys.iter().enumerate() {
-        let p = p.as_ref().expect("recién creado");
-        for i in 0..3 {
-            let (a, b) = (p[i], p[(i + 1) % 3]);
-            owner.insert((a, b), k);
-            if a < b {
-                diagonals.push((a, b));
-            }
-        }
-    }
-    // Primero las diagonales más largas: así desaparecen las astillas.
-    let length = |&(a, b): &(u32, u32)| positions[a as usize].distance(positions[b as usize]);
-    diagonals.sort_by(|x, y| length(y).total_cmp(&length(x)).then(x.cmp(y)));
-    let convex_at = |lp: &[u32], at: usize| -> bool {
-        let n = lp.len();
-        let (p, c, q) = (
-            positions[lp[(at + n - 1) % n] as usize],
-            positions[lp[at] as usize],
-            positions[lp[(at + 1) % n] as usize],
-        );
-        let (u, v) = (c - p, q - c);
-        u.cross(v).dot(normal) >= -1e-9 * u.length() * v.length()
-    };
-    for (a, b) in diagonals {
-        let (Some(&pa), Some(&pb)) = (owner.get(&(a, b)), owner.get(&(b, a))) else {
-            continue;
-        };
-        if pa == pb {
-            continue;
-        }
-        let (Some(first), Some(second)) = (&polys[pa], &polys[pb]) else {
-            continue;
-        };
-        // first = [.., a, b, ..] girado a [b, .., a]; second = [a, .., b].
-        let ia = first.iter().position(|&v| v == a).expect("arista");
-        let n1 = first.len();
-        let rot1: Vec<u32> = (0..n1).map(|k| first[(ia + 1 + k) % n1]).collect();
-        let ib = second.iter().position(|&v| v == a).expect("arista");
-        let n2 = second.len();
-        let rot2: Vec<u32> = (0..n2).map(|k| second[(ib + k) % n2]).collect();
-        let mut merged = rot1;
-        merged.extend_from_slice(&rot2[1..n2 - 1]);
-        let at_a = n1 - 1;
-        if !(convex_at(&merged, 0) && convex_at(&merged, at_a)) {
-            continue;
-        }
-        // Dos polígonos con dos aristas en común (alrededor de un vértice
-        // interior que solo tocan ellos) dejarían una espiga.
-        if merged.iter().enumerate().any(|(i, v)| merged[i + 1..].contains(v)) {
-            continue;
-        }
-        if max_aspect > 0.0 {
-            let joined = aspect(&merged);
-            if joined > max_aspect && joined > aspect(first).max(aspect(second)) {
-                continue;
-            }
-        }
-        for i in 0..n2 {
-            owner.insert((second[i], second[(i + 1) % n2]), pa);
-        }
-        owner.remove(&(a, b));
-        owner.remove(&(b, a));
-        polys[pa] = Some(merged);
-        polys[pb] = None;
-    }
-    (polys.into_iter().flatten().collect(), border)
+    crate::triangulate::delaunay_flips(&mut tris, flat);
+    crate::triangulate::convex_polygons(&tris, flat)
 }
 
 /// Tapas de una pieza abierta: un polígono por cada borde (orientado para
@@ -580,9 +418,9 @@ fn caps(mesh: &Mesh, piece: &[usize]) -> Option<Vec<Face>> {
 fn piece_volume(mesh: &Mesh, piece: &[usize]) -> f64 {
     let mut v = 0.0;
     for &f in piece {
-        let pts = mesh.face_points(f);
-        for t in triangulate(&pts, mesh.face_normal(f)) {
-            v += pts[t[0]].dot(pts[t[1]].cross(pts[t[2]]));
+        for t in mesh.face_triangles(f) {
+            let [a, b, c] = t.map(|i| mesh.positions[i as usize]);
+            v += a.dot(b.cross(c));
         }
     }
     v / 6.0
@@ -615,21 +453,11 @@ fn with_caps(mesh: &Mesh, mask: &[bool], edges: &HashMap<(u32, u32), Vec<usize>>
     out
 }
 
-///
-/// Con `max_aspect` > 0 (al menos 2), las caras que quedan con agujeros se
-/// refinan (Ruppert) hasta que ningún polígono pase de esa proporción (largo
-/// / ancho); los vértices que parten su borde entran también en las caras
-/// vecinas.
-pub fn boolean(
-    mesh: &mut Mesh,
-    mask: &[bool],
-    op: BoolOp,
-    tag: Option<&str>,
-    max_aspect: f64,
-) -> Result<(), String> {
-    if max_aspect != 0.0 && !(max_aspect >= 2.0 && max_aspect.is_finite()) {
-        return Err(format!("max_aspect debe ser 0 (sin refinar) o al menos 2, no {max_aspect}"));
-    }
+/// Opera las piezas de la selección (la herramienta) con las demás. Cada
+/// cara cortada vuelve como un polígono con las etiquetas, el material y los
+/// atributos de la original; si queda con agujeros, los lleva como contornos
+/// interiores (`Face::holes`).
+pub fn boolean(mesh: &mut Mesh, mask: &[bool], op: BoolOp, tag: Option<&str>) -> Result<(), String> {
     let tool_tag = match tag {
         Some(t) if t.trim().is_empty() => return Err("tag no puede estar vacía".into()),
         Some(t) => Some(mesh.tag_id(t)),
@@ -720,7 +548,7 @@ pub fn boolean(
         .collect();
     let fields = crate::attrs::face_fields(original);
     for m in &results {
-        append_result(&mut out, mesh, m, mask, tool_tag, &fields, n, max_aspect)?;
+        append_result(&mut out, mesh, m, mask, tool_tag, &fields, n)?;
     }
     out.remove_unused_vertices();
     if out.is_empty() {
@@ -762,90 +590,113 @@ mod tests {
         // Un agujero pasante: género 1, 32 paredes con su etiqueta.
         let walls = crate::select::select_mask(&m, &modeleasy_core::Selection::tag("agujero"));
         assert_eq!(walls.iter().filter(|w| **w).count(), 32);
-        // La cara de arriba sigue etiquetada (en polígonos, no en triángulos sueltos).
-        // La tapa con el agujero se rehace en polígonos convexos: cada uno
-        // puede tocar solo una arista del agujero, así que 32 es el mínimo.
+        // La cara de arriba sigue siendo una sola, con el agujero dentro.
         let top = crate::select::select_mask(&m, &modeleasy_core::Selection::tag("top"));
-        let n = top.iter().filter(|t| **t).count();
-        assert!((32..=40).contains(&n), "{n} caras top");
-        assert!(m.faces.len() < 120, "{} caras", m.faces.len());
-    }
-
-    /// La proporción de cada cara de `m` con la etiqueta `tag`.
-    fn aspects(m: &Mesh, tag: &str) -> Vec<f64> {
-        let t = m.find_tag(tag).unwrap();
-        (0..m.faces.len())
-            .filter(|&f| m.faces[f].tags.contains(&t))
-            .map(|f| {
-                let (s, u) = crate::attrs::plane_basis(m.face_normal(f));
-                let pts: Vec<glam::DVec2> =
-                    m.face_points(f).iter().map(|p| glam::DVec2::new(p.dot(s), p.dot(u))).collect();
-                crate::refine::aspect(&pts)
-            })
-            .collect()
+        let top: Vec<usize> = (0..m.faces.len()).filter(|&f| top[f]).collect();
+        assert_eq!(top.len(), 1);
+        let face = &m.faces[top[0]];
+        assert_eq!((face.verts.len(), face.holes.len(), face.holes[0].len()), (4, 1, 32));
+        assert!((m.face_area(top[0]) - (4.0 - hole)).abs() < 1e-9);
+        assert_eq!(m.faces.len(), 6 + 32);
+        assert_eq!(analyze(&m).components, 1, "los contornos de la tapa son una sola pieza");
+        // Se triangula al pintar o exportar: 36 esquinas y un agujero dan
+        // 36 + 2 - 2 triángulos en la tapa.
+        assert_eq!(m.face_triangles(top[0]).len(), 36);
+        assert_eq!(m.triangle_count(), 2 * 36 + 4 * 2 + 32 * 2);
     }
 
     #[test]
-    fn max_aspect_refines_holed_faces() {
-        let ops = |max: &str| {
-            format!(
-                r#"[
-                {{"op": "cube", "size": [2, 1, 2]}},
-                {{"op": "uv", "mode": "box"}},
-                {{"op": "cylinder", "radius": 0.3, "height": 2, "segments": 32, "tag": "broca"}},
-                {{"op": "boolean", "operation": "difference", "select": "broca"{max}}}
-            ]"#
-            )
-        };
-        let plain = run(&ops("")).unwrap();
-        let fine = run(&ops(r#", "max_aspect": 4"#)).unwrap();
-        let worst = |m: &Mesh| aspects(m, "top").into_iter().fold(0.0, f64::max);
-        let count = |m: &Mesh| aspects(m, "top").len();
-        eprintln!("sin refinar: {} caras, peor {:.1}; con 4: {} caras, peor {:.2}, {} caras en total",
-            count(&plain), worst(&plain), count(&fine), worst(&fine), fine.faces.len());
-        assert!(worst(&plain) > 10.0);
-        assert!(worst(&fine) <= 4.0 + 1e-9, "{}", worst(&fine));
-        // Sigue cerrada, con el mismo volumen y UV en los vértices nuevos.
-        assert!((closed_volume(&fine) - closed_volume(&plain)).abs() < 1e-9);
-        let top = fine.find_tag("top").unwrap();
-        assert!(fine.faces.iter().filter(|f| f.tags.contains(&top)).all(|f| f.uv.len() == f.verts.len()));
-        // Los vértices que parten el borde de la tapa entran también en los
-        // lados (si no, closed_volume vería bordes abiertos): siguen planos.
-        assert!(aspects(&fine, "front").iter().all(|a| (a - 2.0).abs() < 1e-6));
-
-        assert!(fine.faces.iter().any(|f| f.verts.len() > 4 && f.tags.contains(&fine.find_tag("front").unwrap())));
-
-        let e = run(&ops(r#", "max_aspect": 1.5"#)).unwrap_err();
-        assert!(e.contains("max_aspect"), "{e}");
-    }
-
-    #[test]
-    fn max_aspect_in_hard_cases() {
-        let cases = [
-            // Agujeros junto al borde, una ventana, un corte inclinado y uno
-            // de 256 lados con otro diminuto.
-            (r#"{"op": "cylinder", "radius": 0.3, "height": 2, "segments": 32, "center": [0.62, 0, 0.3], "tag": "t"},
-                {"op": "cylinder", "radius": 0.15, "height": 2, "segments": 24, "center": [-0.5, 0, -0.5], "tag": "t"}"#, 4.0),
-            (r#"{"op": "cube", "size": [0.6, 1, 0.9], "center": [0.2, 0, 0.1], "tag": "t"}"#, 4.0),
-            (r#"{"op": "cylinder", "radius": 0.4, "height": 3, "segments": 48, "rotation": [30, 20, 0], "tag": "t"}"#, 3.0),
-            (r#"{"op": "cylinder", "radius": 0.5, "height": 2, "segments": 256, "tag": "t"},
-                {"op": "cylinder", "radius": 0.05, "height": 2, "segments": 64, "center": [0.8, 0, 0.8], "tag": "t"}"#, 4.0),
-        ];
-        for (tool, max) in cases {
-            let ops = |extra: &str| {
-                format!(
-                    r#"[{{"op": "cube", "size": [2, 0.3, 2]}}, {tool},
-                    {{"op": "boolean", "operation": "difference", "select": "t"{extra}}}]"#
-                )
-            };
-            let plain = run(&ops("")).unwrap();
-            let fine = run(&ops(&format!(r#", "max_aspect": {max}"#))).unwrap();
-            assert!((closed_volume(&fine) - closed_volume(&plain)).abs() < 1e-9);
-            assert_eq!(analyze(&fine).degenerate_faces, 0);
-            let worst = |m: &Mesh| aspects(m, "top").into_iter().fold(0.0, f64::max);
-            eprintln!("{max}: {:.2} -> {:.2}, caras {} -> {}", worst(&plain), worst(&fine), plain.faces.len(), fine.faces.len());
-            assert!(worst(&fine) <= max + 1e-9, "{tool}: {}", worst(&fine));
+    fn holed_faces_keep_their_attributes() {
+        let base = r#"
+            {"op": "cube", "size": [2, 1, 2]},
+            {"op": "uv", "mode": "box"},
+            {"op": "paint", "color": [1, 0, 0], "to": [0, 0, 1], "axis": "x"}"#;
+        let before = run(&format!("[{base}]")).unwrap();
+        let m = run(&format!(
+            r#"[{base},
+            {{"op": "cylinder", "radius": 0.3, "height": 2, "segments": 16, "center": [0.4, 0, 0], "tag": "t"}},
+            {{"op": "cylinder", "radius": 0.2, "height": 2, "segments": 12, "center": [-0.5, 0, 0.3], "tag": "t"}},
+            {{"op": "boolean", "operation": "difference", "select": "t"}}]"#
+        ))
+        .unwrap();
+        closed_volume(&m);
+        let top = m.find_tag("top").unwrap();
+        let f = m.faces.iter().position(|f| f.has_tag(top)).unwrap();
+        let face = &m.faces[f];
+        assert_eq!(face.holes.len(), 2);
+        let (uv, color) = (face.uvs().unwrap(), face.colors().unwrap());
+        // La UV y el color siguen el plano de la cara original.
+        let field = crate::attrs::AttrField::of_face(&before, before.faces.iter().position(|f| f.has_tag(top)).unwrap())
+            .unwrap();
+        for (k, v) in face.corner_verts().into_iter().enumerate() {
+            let want = field.eval(m.positions[v as usize]);
+            assert!((uv[k] - want.uv.unwrap()).length() < 1e-9);
+            let c = want.color.unwrap();
+            assert!((0..4).all(|i| (color[k][i] - c[i]).abs() < 1e-5), "{:?} {c:?}", color[k]);
         }
+        // Partir los agujeros (para las ops que no los entienden) deja la
+        // malla cerrada, con el mismo volumen y los mismos atributos.
+        let mut split = m.clone();
+        let origin = split.split_holes();
+        assert!(split.faces.iter().all(|f| f.holes.is_empty()));
+        assert!((closed_volume(&split) - closed_volume(&m)).abs() < 1e-12);
+        let parts: Vec<&Face> = (0..split.faces.len()).filter(|&g| origin[g] == f).map(|g| &split.faces[g]).collect();
+        assert!(parts.len() > 1 && parts.iter().all(|p| p.colors().is_some() && p.uvs().is_some()));
+        assert_eq!(split.positions.len(), m.positions.len());
+    }
+
+    #[test]
+    fn holed_faces_through_other_ops() {
+        let drilled = r#"{"op": "cube", "size": [2, 1, 2]},
+            {"op": "cylinder", "radius": 0.3, "height": 2, "segments": 16, "tag": "t"},
+            {"op": "boolean", "operation": "difference", "select": "t", "tag": "agujero"}"#;
+        let hole = 0.5 * 16.0 * (std::f64::consts::TAU / 16.0).sin() * 0.09;
+        // Extruir la tapa agujereada levanta también las paredes del agujero.
+        let m = run(&format!(r#"[{drilled}, {{"op": "extrude", "distance": 0.5, "select": "top", "side_tag": "pared"}}]"#))
+            .unwrap();
+        assert!((closed_volume(&m) - (4.0 - hole) * 1.5).abs() < 1e-9);
+        let pared = crate::select::select_mask(&m, &modeleasy_core::Selection::tag("pared"));
+        assert_eq!(pared.iter().filter(|p| **p).count(), 4 + 16);
+        assert_eq!(m.faces.iter().filter(|f| f.has_holes()).count(), 2);
+        // Mover la cara mueve también los vértices del agujero.
+        let m = run(&format!(r#"[{drilled}, {{"op": "translate", "offset": [0, 0.25, 0], "select": "top"}}]"#)).unwrap();
+        assert!((closed_volume(&m) - (4.0 - hole) * 1.25).abs() < 1e-9);
+        // Las ops que no entienden agujeros parten antes la cara.
+        let m = run(&format!(r#"[{drilled}, {{"op": "inset", "amount": 0.05, "select": "top"}}]"#)).unwrap();
+        closed_volume(&m);
+        assert!(!m.has_holes() || m.faces.iter().filter(|f| f.has_holes()).count() == 1);
+        // Espejo, copias y grosor siguen cerrados.
+        for op in [
+            r#"{"op": "mirror", "axis": "x", "origin": 1.5, "bisect": false}"#,
+            r#"{"op": "array", "count": 2, "offset": [3, 0, 0]}"#,
+            r#"{"op": "flip"}"#,
+        ] {
+            let m = run(&format!("[{drilled}, {op}]")).unwrap();
+            let v = closed_volume(&m).abs();
+            assert!((v - (4.0 - hole) * if op.contains("flip") { 1.0 } else { 2.0 }).abs() < 1e-9, "{op}: {v}");
+        }
+        let m = run(&format!(r#"[{drilled}, {{"op": "delete", "select": "bottom"}}, {{"op": "solidify", "thickness": 0.05}}]"#))
+            .unwrap();
+        closed_volume(&m);
+    }
+
+    #[test]
+    fn bisect_of_a_tube_fills_a_ring() {
+        let m = run(r#"[
+            {"op": "cylinder", "radius": 1, "height": 2, "segments": 24},
+            {"op": "cylinder", "radius": 0.5, "height": 3, "segments": 24, "tag": "t"},
+            {"op": "boolean", "operation": "difference", "select": "t"},
+            {"op": "bisect", "normal": [0, 1, 0], "keep": "below", "fill": true, "tag": "corte"}
+        ]"#)
+        .unwrap();
+        let v = closed_volume(&m);
+        let ring = 0.5 * 24.0 * (std::f64::consts::TAU / 24.0).sin() * (1.0 - 0.25);
+        assert!((v - ring).abs() < 1e-9, "{v} {ring}");
+        let corte = crate::select::select_mask(&m, &modeleasy_core::Selection::tag("corte"));
+        let caps: Vec<usize> = (0..m.faces.len()).filter(|&f| corte[f]).collect();
+        assert_eq!(caps.len(), 1, "una tapa en anillo");
+        assert_eq!(m.faces[caps[0]].holes.len(), 1);
+        assert!(m.face_normal(caps[0]).y > 0.99);
     }
 
     #[test]

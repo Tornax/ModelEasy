@@ -12,7 +12,6 @@ use glam::{DVec2, DVec3};
 use modeleasy_core::UvMode;
 
 use crate::mesh::Mesh;
-use crate::triangulate::triangulate;
 
 /// Opciones comunes de las proyecciones.
 #[derive(Clone, Copy, Debug)]
@@ -57,7 +56,7 @@ fn selection_bbox(mesh: &Mesh, mask: &[bool]) -> (DVec3, DVec3) {
     let mut hi = DVec3::splat(f64::NEG_INFINITY);
     for (f, face) in mesh.faces.iter().enumerate() {
         if mask[f] {
-            for &v in &face.verts {
+            for v in face.all_verts() {
                 lo = lo.min(mesh.positions[v as usize]);
                 hi = hi.max(mesh.positions[v as usize]);
             }
@@ -142,7 +141,7 @@ pub fn project(mesh: &mut Mesh, mask: &[bool], opts: Projection) -> Result<(), S
         let (mut sum, mut n) = (0.0, 0usize);
         for (f, face) in mesh.faces.iter().enumerate() {
             if mask[f] {
-                for &v in &face.verts {
+                for v in face.all_verts() {
                     sum += around(mesh.positions[v as usize] - center, opts.axis).2;
                     n += 1;
                 }
@@ -163,7 +162,7 @@ pub fn project(mesh: &mut Mesh, mask: &[bool], opts: Projection) -> Result<(), S
             continue;
         }
         let normal = mesh.face_normal(f);
-        let pts = mesh.face_points(f);
+        let pts = mesh.corner_points(f);
         let uvs: Vec<DVec2> = match opts.mode {
             UvMode::Box => {
                 let (axis, neg) = dominant(normal);
@@ -271,10 +270,9 @@ pub fn uv_stats(mesh: &Mesh) -> Option<UvStats> {
             continue;
         };
         st.faces += 1;
-        let pts = mesh.face_points(f);
-        let normal = mesh.face_normal(f);
+        let pts = mesh.corner_points(f);
         let mut uv_area = 0.0;
-        for t in triangulate(&pts, normal) {
+        for t in mesh.face_corner_tris(f) {
             let (p, q) = (t.map(|i| pts[i]), t.map(|i| uv[i]));
             let a2 = signed_area(q[0], q[1], q[2]);
             uv_area += a2;
@@ -331,10 +329,9 @@ pub fn uv_stats(mesh: &Mesh) -> Option<UvStats> {
     let mut by_edge: HashMap<(u32, u32), (usize, DVec2, DVec2)> = HashMap::new();
     for (f, face) in mesh.faces.iter().enumerate() {
         let Some(uv) = face.uvs() else { continue };
-        let n = uv.len();
-        for i in 0..n {
-            let (a, b) = (face.verts[i], face.verts[(i + 1) % n]);
-            by_edge.insert((a, b), (f, uv[i], uv[(i + 1) % n]));
+        let verts = face.corner_verts();
+        for (i, j) in face.corner_edges() {
+            by_edge.insert((verts[i], verts[j]), (f, uv[i], uv[j]));
         }
     }
     for (&(a, b), &(f, ua, ub)) in &by_edge {

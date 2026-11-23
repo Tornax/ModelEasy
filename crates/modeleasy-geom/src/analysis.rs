@@ -6,7 +6,6 @@ use glam::DVec3;
 
 use crate::mesh::{edge_key, Mesh};
 use crate::select::tag_summary;
-use crate::triangulate::triangulate;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MeshReport {
@@ -16,6 +15,9 @@ pub struct MeshReport {
     pub tris: usize,
     pub quads: usize,
     pub ngons: usize,
+    /// Caras con agujeros (contornos interiores; cuentan también como n-gonos
+    /// salvo que su contorno sea un triángulo o un cuadrilátero).
+    pub holed_faces: usize,
     pub bbox: Option<(DVec3, DVec3)>,
     pub area: f64,
     /// Solo si la malla es cerrada y coherente; negativo = normales hacia dentro.
@@ -61,10 +63,11 @@ pub fn analyze(mesh: &Mesh) -> MeshReport {
         }
         let area = mesh.face_area(fi);
         r.area += area;
-        let mut unique = f.verts.clone();
+        r.holed_faces += f.has_holes() as usize;
+        let mut unique = f.corner_verts();
         unique.sort_unstable();
         unique.dedup();
-        if area < scale * scale * 1e-12 || unique.len() != f.verts.len() {
+        if area < scale * scale * 1e-12 || unique.len() != f.corner_count() {
             r.degenerate_faces += 1;
         }
         for (a, b) in f.edges() {
@@ -96,7 +99,9 @@ pub fn analyze(mesh: &Mesh) -> MeshReport {
     }
     let mut used = vec![false; mesh.positions.len()];
     for f in &mesh.faces {
-        for (a, b) in f.edges() {
+        // Con agujeros, la cara une también sus contornos.
+        let first = f.verts.first().copied();
+        for (a, b) in f.edges().chain(f.holes.iter().filter_map(|h| Some((first?, h[0])))) {
             used[a as usize] = true;
             let (x, y) = (find(&mut parent, a as usize), find(&mut parent, b as usize));
             if x != y {
@@ -114,11 +119,12 @@ pub fn analyze(mesh: &Mesh) -> MeshReport {
 
     if r.boundary_edges == 0 && r.nonmanifold_edges == 0 && r.inconsistent_edges == 0 && r.faces > 0 {
         let mut volume = 0.0;
-        for f in &mesh.faces {
-            let p0 = mesh.positions[f.verts[0] as usize];
-            for i in 1..f.verts.len() - 1 {
-                let p1 = mesh.positions[f.verts[i] as usize];
-                let p2 = mesh.positions[f.verts[i + 1] as usize];
+        // En abanico por contorno: en una cara plana, los de los agujeros restan.
+        for lp in mesh.faces.iter().flat_map(|f| f.loops()) {
+            let p0 = mesh.positions[lp[0] as usize];
+            for i in 1..lp.len() - 1 {
+                let p1 = mesh.positions[lp[i] as usize];
+                let p2 = mesh.positions[lp[i + 1] as usize];
                 volume += p0.dot(p1.cross(p2));
             }
         }
@@ -140,12 +146,12 @@ fn intersections(mesh: &Mesh, piece: &[usize], scale: f64) -> (usize, usize) {
     }
     let mut tris = Vec::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
-        let pts = mesh.face_points(fi);
-        for t in triangulate(&pts, mesh.face_normal(fi)) {
+        let (pts, verts) = (mesh.corner_points(fi), f.corner_verts());
+        for t in mesh.face_corner_tris(fi) {
             let p = t.map(|i| pts[i]);
             tris.push(Tri {
                 p,
-                v: t.map(|i| f.verts[i]),
+                v: t.map(|i| verts[i]),
                 face: fi,
                 lo: p[0].min(p[1]).min(p[2]),
                 hi: p[0].max(p[1]).max(p[2]),
@@ -369,8 +375,12 @@ impl MeshReport {
         if let Some((lo, hi)) = self.bbox {
             s.push_str(&format!("tamaño {} m, de {} a {}\n", fmt_vec(hi - lo), fmt_vec(lo), fmt_vec(hi)));
         }
+        let holed = match self.holed_faces {
+            0 => String::new(),
+            n => format!(", {n} con agujeros"),
+        };
         s.push_str(&format!(
-            "{} vértices, {} caras ({} triángulos, {} quads, {} n-gonos), {} triángulos al exportar\n",
+            "{} vértices, {} caras ({} triángulos, {} quads, {} n-gonos{holed}), {} triángulos al exportar\n",
             self.vertices, self.faces, self.tris, self.quads, self.ngons, self.triangles
         ));
         s.push_str(&format!("{} pieza(s), área {:.4} m²", self.components, self.area));

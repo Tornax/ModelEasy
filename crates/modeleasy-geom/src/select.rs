@@ -105,7 +105,7 @@ pub fn selected_vertices(mesh: &Mesh, mask: &[bool]) -> Vec<bool> {
     let mut used = vec![false; mesh.positions.len()];
     for (f, face) in mesh.faces.iter().enumerate() {
         if mask[f] {
-            for &v in &face.verts {
+            for v in face.all_verts() {
                 used[v as usize] = true;
             }
         }

@@ -187,11 +187,11 @@ Algunas recetas:
 Un agujero: la herramienta es una pieza cerrada con su etiqueta; `union` junta
 piezas que se tocan e `intersection` deja lo común. Funciona con
 [manifold-rust](https://crates.io/crates/manifold-rust) (Manifold en Rust puro) y
-conserva etiquetas y materiales de las caras. La cara que queda con el agujero se
-reparte en polígonos convexos que salen de sus esquinas; con `"max_aspect": 4` se
-refina (Ruppert) hasta que ninguno pase de esa proporción largo/ancho, mejor para
-`ao` por vértice, deformar o subdividir (los vértices que caen en una arista entran
-también, alineados, en la cara vecina).
+conserva etiquetas, materiales, UV y color de las caras. La cara que queda con el
+agujero sigue siendo una sola, con contornos interiores (se triangula solo al
+pintar o exportar); las ops que no entienden agujeros (`inset`, `bevel`,
+`subdivide`, `bisect`, `solidify`, `simplify`, `uv` `unwrap`) la parten antes en
+polígonos convexos, sin vértices nuevos.
 
 ```json
 {"name": "hueco", "visible": false, "position": [0.3, 0.65, -0.8], "ops": [{"op": "cube", "size": [0.6, 0.5, 0.5]}]},

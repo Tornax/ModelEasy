@@ -54,7 +54,7 @@ impl Shapes {
 fn same_topology(a: &Mesh, b: &Mesh) -> bool {
     a.positions.len() == b.positions.len()
         && a.faces.len() == b.faces.len()
-        && a.faces.iter().zip(&b.faces).all(|(f, g)| f.verts == g.verts)
+        && a.faces.iter().zip(&b.faces).all(|(f, g)| f.verts == g.verts && f.holes == g.holes)
 }
 
 /// Evalúa las formas clave de un objeto cuyas `ops` dan la malla `basis`

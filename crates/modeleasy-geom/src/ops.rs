@@ -279,8 +279,7 @@ pub fn extrude(
         let offset = normal * distance;
         let mut moved: HashMap<u32, u32> = HashMap::new();
         for &f in faces {
-            for i in 0..mesh.faces[f].verts.len() {
-                let v = mesh.faces[f].verts[i];
+            for v in mesh.faces[f].corner_verts() {
                 if let std::collections::hash_map::Entry::Vacant(e) = moved.entry(v) {
                     let p = mesh.positions[v as usize] + offset;
                     mesh.positions.push(p);
@@ -289,17 +288,14 @@ pub fn extrude(
             }
         }
         for &f in faces {
-            let verts = mesh.faces[f].verts.clone();
-            let n = verts.len();
-            for i in 0..n {
-                let (a, b) = (verts[i], verts[(i + 1) % n]);
+            let verts = mesh.faces[f].corner_verts();
+            let corner_edges: Vec<(usize, usize)> = mesh.faces[f].corner_edges().collect();
+            for (i, j) in corner_edges {
+                let (a, b) = (verts[i], verts[j]);
                 let inner = edges[&edge_key(a, b)].iter().any(|&g| g != f && region_of[g] == r);
                 if !inner {
                     // Las paredes heredan el color de la arista, no la UV.
-                    let (ca, cb) = (
-                        mesh.faces[f].corner(i).color_only(),
-                        mesh.faces[f].corner((i + 1) % n).color_only(),
-                    );
+                    let (ca, cb) = (mesh.faces[f].corner(i).color_only(), mesh.faces[f].corner(j).color_only());
                     let mut side = Face::new(Vec::new());
                     side.set_corners(vec![a, b, moved[&b], moved[&a]], &[ca, cb, cb, ca]);
                     side.material = mesh.faces[f].material;
@@ -311,7 +307,7 @@ pub fn extrude(
                 }
             }
             let face = &mut mesh.faces[f];
-            face.verts = verts.iter().map(|v| moved[v]).collect();
+            face.map_verts(|v| moved[&v]);
             if let Some(t) = tag {
                 face.add_tag(t);
             }
@@ -616,7 +612,7 @@ pub fn bisect(
         }
     });
     if fill {
-        fill_planar_holes(mesh, &split.dist, tag)?;
+        fill_planar_holes(mesh, &split.dist, n, tag)?;
     }
     mesh.remove_unused_vertices();
     if mesh.is_empty() {
@@ -758,8 +754,10 @@ fn split_by_plane(mesh: &mut Mesh, mask: &[bool], origin: DVec3, n: DVec3) -> Pl
     out
 }
 
-/// Tapa los bucles de borde que están sobre el plano (distancia 0).
-fn fill_planar_holes(mesh: &mut Mesh, dist: &[f64], tag: Option<&str>) -> Result<(), String> {
+/// Tapa los bucles de borde que están sobre el plano (distancia 0, normal
+/// `n`). Un bucle dentro de otro (el corte de un tubo) es un agujero de la
+/// tapa de fuera.
+fn fill_planar_holes(mesh: &mut Mesh, dist: &[f64], n: DVec3, tag: Option<&str>) -> Result<(), String> {
     let mut count: HashMap<(u32, u32), usize> = HashMap::new();
     for f in &mesh.faces {
         for (a, b) in f.edges() {
@@ -782,6 +780,7 @@ fn fill_planar_holes(mesh: &mut Mesh, dist: &[f64], tag: Option<&str>) -> Result
         k.sort_unstable();
         k
     };
+    let mut loops: Vec<Vec<u32>> = Vec::new();
     for start in starts {
         if visited.contains(&start) {
             continue;
@@ -801,14 +800,63 @@ fn fill_planar_holes(mesh: &mut Mesh, dist: &[f64], tag: Option<&str>) -> Result
             }
         };
         if closed && lp.len() >= 3 {
-            let mut face = Face::new(lp);
-            if let Some(t) = tag_id {
-                face.add_tag(t);
-            }
-            mesh.faces.push(face);
+            loops.push(lp);
         }
     }
+    // Área con signo en el plano: los bucles exteriores giran como el mayor.
+    let (s, t) = crate::attrs::plane_basis(n);
+    let flat = |lp: &[u32]| -> Vec<glam::DVec2> {
+        lp.iter()
+            .map(|&v| {
+                let p = mesh.positions[v as usize];
+                glam::DVec2::new(p.dot(s), p.dot(t))
+            })
+            .collect()
+    };
+    let areas: Vec<f64> = loops.iter().map(|lp| crate::triangulate::signed_area_2d(&flat(lp))).collect();
+    let sign = areas.iter().copied().max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(1.0).signum();
+    let mut holes_of: Vec<Vec<usize>> = vec![Vec::new(); loops.len()];
+    let mut is_hole = vec![false; loops.len()];
+    for h in 0..loops.len() {
+        if areas[h] * sign >= 0.0 {
+            continue;
+        }
+        // El exterior más pequeño que lo contiene.
+        let p = flat(&loops[h][..1])[0];
+        let outer = (0..loops.len())
+            .filter(|&o| {
+                areas[o] * sign > 0.0 && areas[o].abs() > areas[h].abs() && point_in_polygon(p, &flat(&loops[o]))
+            })
+            .min_by(|&a, &b| areas[a].abs().total_cmp(&areas[b].abs()));
+        if let Some(o) = outer {
+            holes_of[o].push(h);
+            is_hole[h] = true;
+        }
+    }
+    for (k, lp) in loops.iter().enumerate() {
+        if is_hole[k] {
+            continue;
+        }
+        let mut face = Face::new(lp.clone());
+        face.holes = holes_of[k].iter().map(|&h| loops[h].clone()).collect();
+        if let Some(t) = tag_id {
+            face.add_tag(t);
+        }
+        mesh.faces.push(face);
+    }
     Ok(())
+}
+
+/// El punto está dentro del polígono (regla par-impar).
+fn point_in_polygon(p: glam::DVec2, poly: &[glam::DVec2]) -> bool {
+    let mut inside = false;
+    for i in 0..poly.len() {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 pub fn mirror(mesh: &mut Mesh, mask: &[bool], axis: usize, origin: f64, bisect: bool) -> Result<(), String> {
@@ -827,19 +875,22 @@ pub fn mirror(mesh: &mut Mesh, mask: &[bool], axis: usize, origin: f64, bisect: 
         for f in (0..mesh.faces.len()).filter(|&f| mask[f]) {
             let d = mesh.face_center(f)[axis] - origin;
             balance += d.signum() * mesh.face_area(f) * (d.abs() > eps) as u8 as f64;
-            for &v in &mesh.faces[f].verts {
+            for v in mesh.faces[f].all_verts() {
                 let d = mesh.positions[v as usize][axis] - origin;
                 crosses.0 |= d > eps;
                 crosses.1 |= d < -eps;
             }
         }
         if crosses.0 && crosses.1 {
+            // Cortar no entiende de agujeros: se parten antes las caras.
+            let origin_face = mesh.split_holes();
+            let split_mask: Vec<bool> = origin_face.iter().map(|&o| mask[o]).collect();
             let keep: i8 = if balance >= 0.0 { 1 } else { -1 };
             let mut normal = DVec3::ZERO;
             normal[axis] = 1.0;
             let mut point = DVec3::ZERO;
             point[axis] = origin;
-            let split = split_by_plane(mesh, mask, point, normal);
+            let split = split_by_plane(mesh, &split_mask, point, normal);
             let mut i = 0;
             let mut selected = Vec::with_capacity(split.selected.len());
             mesh.faces.retain(|_| {
@@ -888,9 +939,7 @@ pub fn mirror(mesh: &mut Mesh, mask: &[bool], axis: usize, origin: f64, bisect: 
         }
         let mut copy = face.clone();
         copy.reverse();
-        for v in &mut copy.verts {
-            *v = map[*v as usize];
-        }
+        copy.map_verts(|v| map[v as usize]);
         copies.push(copy);
     }
     let mut i = 0;
@@ -936,7 +985,7 @@ pub fn array(
         }
         for f in &source {
             let mut copy = f.clone();
-            copy.verts = f.verts.iter().map(|v| map[v]).collect();
+            copy.map_verts(|v| map[&v]);
             mesh.faces.push(copy);
         }
     }
@@ -951,7 +1000,7 @@ pub fn vertex_normals(mesh: &Mesh) -> Vec<DVec3> {
     let mut normals = vec![DVec3::ZERO; mesh.positions.len()];
     for f in 0..mesh.faces.len() {
         let n = mesh.face_normal_raw(f);
-        for &v in &mesh.faces[f].verts {
+        for v in mesh.faces[f].all_verts() {
             normals[v as usize] += n;
         }
     }
@@ -981,17 +1030,15 @@ pub fn solidify(mesh: &mut Mesh, thickness: f64) -> Result<(), String> {
     for face in &mesh.faces {
         let mut inner = face.clone();
         inner.reverse();
-        for v in &mut inner.verts {
-            *v += off;
-        }
+        inner.map_verts(|v| v + off);
         inner.tags.clear();
         inner.add_tag(inner_tag);
         new_faces.push(inner);
-        let m = face.verts.len();
-        for i in 0..m {
-            let (a, b) = (face.verts[i], face.verts[(i + 1) % m]);
+        let verts = face.corner_verts();
+        for (i, j) in face.corner_edges() {
+            let (a, b) = (verts[i], verts[j]);
             if count[&edge_key(a, b)] == 1 {
-                let (ca, cb) = (face.corner(i).color_only(), face.corner((i + 1) % m).color_only());
+                let (ca, cb) = (face.corner(i).color_only(), face.corner(j).color_only());
                 let mut rim = Face::new(Vec::new());
                 rim.set_corners(vec![b, a, a + off, b + off], &[cb, ca, ca, cb]);
                 rim.material = face.material;
@@ -1085,9 +1132,8 @@ pub fn paint(
         }
         let k = 1.0 + jitter * (hash01(mesh.face_center(f)) * 2.0 - 1.0);
         let colors = mesh.faces[f]
-            .verts
-            .iter()
-            .map(|&v| {
+            .all_verts()
+            .map(|v| {
                 // El degradado se mezcla en sRGB, que es como se perciben los colores.
                 let srgb = match to {
                     Some(end) => {
@@ -1166,8 +1212,9 @@ pub fn ambient_occlusion(
             continue;
         }
         let face = &mut mesh.faces[f];
-        let mut colors = face.colors().map(<[_]>::to_vec).unwrap_or_else(|| vec![[1.0; 4]; face.verts.len()]);
-        for (c, &v) in colors.iter_mut().zip(&face.verts) {
+        let mut colors =
+            face.colors().map(<[_]>::to_vec).unwrap_or_else(|| vec![[1.0; 4]; face.corner_count()]);
+        for (c, v) in colors.iter_mut().zip(face.corner_verts()) {
             for k in 0..3 {
                 c[k] *= ao[v as usize];
             }

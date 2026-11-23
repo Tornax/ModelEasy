@@ -82,6 +82,9 @@ pub fn apply_op(mesh: &mut Mesh, op: &Op) -> Result<(), String> {
 /// las rutas de import.
 pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), String> {
     let tools = ctx.tools;
+    if !understands_holes(op) {
+        mesh.split_holes();
+    }
     match op {
         Op::Cube { size, center, rotation, segments, tag } => {
             place(mesh, primitives::cube(*size, *segments)?, *center, *rotation, tag)
@@ -237,7 +240,7 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             require_geometry(mesh)?;
             ops::bisect(mesh, *origin, *normal, *keep, *fill, tag.as_deref())
         }
-        Op::Boolean { operation, tag, object, max_aspect, select } => {
+        Op::Boolean { operation, tag, object, select, .. } => {
             let mask = match object {
                 Some(name) => {
                     if !select.is_all() {
@@ -254,7 +257,7 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
                 }
                 None => select_required(mesh, select)?,
             };
-            crate::boolean::boolean(mesh, &mask, *operation, tag.as_deref(), *max_aspect)
+            crate::boolean::boolean(mesh, &mask, *operation, tag.as_deref())
         }
         Op::Mirror { axis, origin, bisect, select } => {
             let mask = select_required(mesh, select)?;
@@ -344,6 +347,20 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             Ok(())
         }
     }
+}
+
+/// La op trabaja con caras con agujeros (`Face::holes`); a las demás se les
+/// parten antes en polígonos convexos (`Mesh::split_holes`).
+fn understands_holes(op: &Op) -> bool {
+    !matches!(
+        op,
+        Op::Inset { .. }
+            | Op::Bevel { .. }
+            | Op::Subdivide { .. }
+            | Op::Bisect { .. }
+            | Op::Simplify { .. }
+            | Op::Uv { mode: modeleasy_core::UvMode::Unwrap, .. }
+    )
 }
 
 fn require_geometry(mesh: &Mesh) -> Result<(), String> {
@@ -604,7 +621,7 @@ impl EvaluatedScene {
         let mut out: Option<(glam::DVec3, glam::DVec3)> = None;
         for o in self.objects.iter().filter(|o| o.visible) {
             for f in &o.mesh.faces {
-                for &v in &f.verts {
+                for v in f.all_verts() {
                     let p = o.world.transform_point3(o.mesh.positions[v as usize]);
                     out = Some(match out {
                         None => (p, p),

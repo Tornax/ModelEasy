@@ -20,7 +20,7 @@ pub fn world_bbox(scene: &EvaluatedScene, name: &str) -> Option<(DVec3, DVec3)> 
     let o = scene.get(name)?;
     let mut out: Option<(DVec3, DVec3)> = None;
     for f in &o.mesh.faces {
-        for &v in &f.verts {
+        for v in f.all_verts() {
             let p = o.world.transform_point3(o.mesh.positions[v as usize]);
             out = Some(match out {
                 None => (p, p),

@@ -121,11 +121,9 @@ crease_angle (grados: tampoco las aristas más dobladas), sharpness (niveles que
 (tapa el corte), tag (tapa)} both solo añade aristas"),
     ("mirror", "{op: mirror, axis (x|y|z), origin=0, bisect=true (antes quita lo que pasa al otro lado)} copia simétrica soldada"),
     ("boolean", "{op: boolean, operation (union | difference | intersection), tag (caras que vienen de select), object (otro objeto \
-como herramienta, donde esté en el mundo; ocúltalo con visible false), max_aspect=0 (≥ 2: añade vértices \
-en las caras agujereadas, y alineados en sus aristas, para que ningún polígono pase de esa proporción largo/ancho; \
-p. ej. 4 para ao, deformar o subdividir)} select = sólidos \
+como herramienta, donde esté en el mundo; ocúltalo con visible false)} select = sólidos \
 cerrados que hacen de herramienta sobre las piezas cerradas que tocan (difference resta y la herramienta \
-desaparece); sin select, union junta todo e intersection deja lo común"),
+desaparece); sin select, union junta todo e intersection deja lo común. Una cara agujereada sigue siendo una (con contornos interiores)"),
     ("array", "{op: array, count (total), offset=[0,0,0], rotation=[0,0,0] (grados por copia), pivot=[0,0,0], merge=false}"),
     ("solidify", "{op: solidify, thickness} grosor hacia dentro; etiquetas inner y rim"),
     ("smooth", "{op: smooth, iterations=1, factor=0.5}"),

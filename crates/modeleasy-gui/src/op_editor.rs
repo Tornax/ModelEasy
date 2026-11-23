@@ -732,8 +732,8 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             operation,
             tag,
             object,
-            max_aspect,
             select,
+            ..
         } => {
             row(
                 ui,
@@ -766,22 +766,6 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 "Objeto",
                 "object: otro objeto hace de herramienta, donde esté (ocúltalo si solo sirve para cortar)",
                 |ui| w::choose(ui, ed, id.with("object"), object, env.objects, Some("la selección")),
-            );
-            row(
-                ui,
-                "Proporción",
-                "max_aspect: largo/ancho máximo (≥ 2) de los polígonos de una cara agujereada; añade vértices (también en sus aristas)",
-                |ui| {
-                    let was = *max_aspect > 0.0;
-                    let mut on = was;
-                    w::flag(ui, ed, &mut on, "Refinar");
-                    if on != was {
-                        *max_aspect = if on { 4.0 } else { 0.0 };
-                    }
-                    if on {
-                        w::number_in(ui, ed, "max_aspect", max_aspect, 0.1, 2.0..=100.0);
-                    }
-                },
             );
             if object.is_none() {
                 selection(ui, ed, id.with("select"), select, env);

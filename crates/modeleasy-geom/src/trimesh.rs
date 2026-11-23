@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use glam::DVec3;
 
 use crate::mesh::Mesh;
-use crate::triangulate::triangulate;
 use crate::uv::box_uv;
 
 #[derive(Clone, Debug, Default)]
@@ -40,6 +39,19 @@ pub(crate) fn corner_angle(pts: &[DVec3], i: usize) -> f64 {
     a.dot(b).clamp(-1.0, 1.0).acos()
 }
 
+/// Ángulo de cada esquina de la cara (todos sus contornos, en el orden de
+/// `Face::corner_verts`).
+pub(crate) fn corner_angles(mesh: &Mesh, f: usize) -> Vec<f64> {
+    let face = &mesh.faces[f];
+    let pts = mesh.corner_points(f);
+    let mut out = Vec::with_capacity(pts.len());
+    for r in face.loop_ranges() {
+        let lp = &pts[r];
+        out.extend((0..lp.len()).map(|i| corner_angle(lp, i)));
+    }
+    out
+}
+
 /// Normal de cada esquina de cada cara: la media (por ángulo de esquina) de
 /// las caras del vértice de su mismo grupo de suavizado que no se doblan
 /// respecto a ella más que el ángulo de las dos (`Face::shading`; el de las
@@ -48,7 +60,7 @@ pub fn corner_normals(mesh: &Mesh, smooth_angle: Option<f64>) -> Vec<Vec<DVec3>>
     let face_normals: Vec<DVec3> = (0..mesh.faces.len()).map(|f| mesh.face_normal(f)).collect();
     let angles: Vec<f64> = mesh.faces.iter().map(|f| f.shading.angle_or(smooth_angle)).collect();
     if angles.iter().all(|a| *a <= 0.0) {
-        return mesh.faces.iter().zip(&face_normals).map(|(f, n)| vec![*n; f.verts.len()]).collect();
+        return mesh.faces.iter().zip(&face_normals).map(|(f, n)| vec![*n; f.corner_count()]).collect();
     }
     // Para cada vértice, las caras suaves que lo usan con el ángulo de esa esquina.
     let mut incident: Vec<Vec<(usize, f64)>> = vec![Vec::new(); mesh.positions.len()];
@@ -56,9 +68,8 @@ pub fn corner_normals(mesh: &Mesh, smooth_angle: Option<f64>) -> Vec<Vec<DVec3>>
         if angles[fi] <= 0.0 {
             continue;
         }
-        let pts = mesh.face_points(fi);
-        for (i, &v) in f.verts.iter().enumerate() {
-            incident[v as usize].push((fi, corner_angle(&pts, i)));
+        for (v, angle) in f.all_verts().zip(corner_angles(mesh, fi)) {
+            incident[v as usize].push((fi, angle));
         }
     }
     let limit = |a: f64| a.to_radians().cos() - 1e-9;
@@ -68,12 +79,11 @@ pub fn corner_normals(mesh: &Mesh, smooth_angle: Option<f64>) -> Vec<Vec<DVec3>>
         .map(|(fi, f)| {
             let nf = face_normals[fi];
             if angles[fi] <= 0.0 {
-                return vec![nf; f.verts.len()];
+                return vec![nf; f.corner_count()];
             }
             let group = f.shading.group;
-            f.verts
-                .iter()
-                .map(|&v| {
+            f.all_verts()
+                .map(|v| {
                     let sum: DVec3 = incident[v as usize]
                         .iter()
                         .filter(|(g, _)| {
@@ -106,7 +116,7 @@ pub fn build_trimesh(mesh: &Mesh, smooth_angle: Option<f64>) -> TriMesh {
     let mut lookup: HashMap<CornerKey, u32> = HashMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let nf = mesh.face_normal(fi);
-        let pts = mesh.face_points(fi);
+        let pts = mesh.corner_points(fi);
         let uvs: Vec<[f32; 2]> = match f.uvs() {
             Some(uv) => uv.iter().map(|p| p.as_vec2().to_array()).collect(),
             None => pts.iter().map(|p| box_uv(*p, nf, 1.0).as_vec2().to_array()).collect(),
@@ -116,10 +126,9 @@ pub fn build_trimesh(mesh: &Mesh, smooth_angle: Option<f64>) -> TriMesh {
             None => vec![[1.0; 4]; pts.len()],
         };
         let corner_ids: Vec<u32> = f
-            .verts
-            .iter()
+            .all_verts()
             .enumerate()
-            .map(|(i, &v)| {
+            .map(|(i, v)| {
                 let n = normals[fi][i];
                 let (uv, color) = (uvs[i], colors[i]);
                 let key = (
@@ -141,7 +150,7 @@ pub fn build_trimesh(mesh: &Mesh, smooth_angle: Option<f64>) -> TriMesh {
                 })
             })
             .collect();
-        for t in triangulate(&pts, nf) {
+        for t in mesh.face_corner_tris(fi) {
             out.indices.push([corner_ids[t[0]], corner_ids[t[1]], corner_ids[t[2]]]);
             out.tri_face.push(fi as u32);
             out.tri_material.push(f.material);

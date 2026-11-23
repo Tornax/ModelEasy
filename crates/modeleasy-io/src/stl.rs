@@ -1,7 +1,6 @@
 //! STL binario, en milímetros y en coordenadas del mundo.
 
 use glam::DVec3;
-use modeleasy_geom::triangulate::triangulate;
 use modeleasy_geom::EvaluatedScene;
 
 /// Los programas de impresión 3D interpretan STL en milímetros.
@@ -13,13 +12,8 @@ pub fn write_stl(scene: &EvaluatedScene) -> (Vec<u8>, u32) {
         let mesh = &obj.mesh;
         let flip = obj.world.determinant() < 0.0;
         for f in 0..mesh.faces.len() {
-            let pts: Vec<DVec3> = mesh
-                .face_points(f)
-                .iter()
-                .map(|p| obj.world.transform_point3(*p) * MM)
-                .collect();
-            for t in triangulate(&mesh.face_points(f), mesh.face_normal(f)) {
-                let mut tri = [pts[t[0]], pts[t[1]], pts[t[2]]];
+            for t in mesh.face_triangles(f) {
+                let mut tri = t.map(|v| obj.world.transform_point3(mesh.positions[v as usize]) * MM);
                 if flip {
                     tri.swap(1, 2);
                 }

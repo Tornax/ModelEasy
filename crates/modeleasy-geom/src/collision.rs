@@ -109,6 +109,7 @@ pub fn report(doc: &Document, scene: &EvaluatedScene, index: usize) -> Option<St
 }
 
 fn compute(mesh: &Mesh, c: &Collision) -> CollisionShapes {
+    let mesh = &*mesh.without_holes();
     let volume = crate::analyze(mesh).volume.filter(|v| *v > 0.0);
     let parts: Vec<Mesh> = match c.shape {
         CollisionShape::Mesh => vec![mesh.clone()],
