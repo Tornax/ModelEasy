@@ -346,6 +346,10 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             ops::material(mesh, &mask, name);
             Ok(())
         }
+        Op::Sculpt { surface, offsets } => {
+            crate::surface::sculpt(mesh, surface, offsets);
+            Ok(())
+        }
     }
 }
 
@@ -393,6 +397,19 @@ pub fn evaluate_in(doc: &Document, index: usize, upto: Option<usize>) -> Result<
     let o = &doc.objects[index];
     let ops = &o.ops[..upto.unwrap_or(o.ops.len()).min(o.ops.len())];
     with_scene_context(doc, index, |ctx| evaluate_ops_with(ops, ctx))
+}
+
+/// La forma clave `key` del objeto `index` entera (peso 1) sin lo esculpido
+/// a mano en ella: la superficie en la que se esculpe.
+pub fn shape_surface(doc: &Document, index: usize, key: &str) -> Result<Mesh, String> {
+    let index = mesh_source(doc, index);
+    let o = &doc.objects[index];
+    let k = o.shape_keys.iter().find(|k| k.name == key).ok_or_else(|| format!("no existe la forma clave '{key}'"))?;
+    let plain = modeleasy_core::ShapeKey { sculpt: None, ..k.clone() };
+    with_scene_context(doc, index, |ctx| {
+        let basis = run(&o.ops, ctx, &[])?.0;
+        Ok(crate::shape::compute(&[plain], &o.ops, basis, ctx)?.morph(&[1.0]))
+    })
 }
 
 /// El objeto cuyas ops hacen la malla de `i` (el de instance_of o él mismo).

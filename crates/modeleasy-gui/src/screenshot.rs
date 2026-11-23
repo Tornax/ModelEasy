@@ -9,7 +9,8 @@
 //! `MODELEASY_SCREENSHOT_RENDER=16` traza la vista en la ventana Render con esas muestras
 //! (`MODELEASY_SCREENSHOT_ASPECT=16:9` elige la proporción),
 //! `MODELEASY_SCREENSHOT_ANIM=andar@0.25` pone esa pose y `MODELEASY_SCREENSHOT_BONES=0`
-//! oculta los huesos.
+//! oculta los huesos. `MODELEASY_SCREENSHOT_BRUSH=sculpt|weights|cage` abre con el
+//! pincel activo en ese modo (pesos: el del hueso elegido con `objeto/hueso`).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +68,12 @@ pub fn aspect() -> Option<String> {
 }
 
 /// Cuadros UV al abrir (`MODELEASY_SCREENSHOT_CHECKER=1`).
+/// Modo del pincel con que se abre (`MODELEASY_SCREENSHOT_BRUSH=weights`).
+pub fn brush() -> Option<String> {
+    std::env::var_os("MODELEASY_SCREENSHOT")?;
+    std::env::var("MODELEASY_SCREENSHOT_BRUSH").ok()
+}
+
 pub fn checker() -> bool {
     std::env::var_os("MODELEASY_SCREENSHOT").is_some()
         && std::env::var("MODELEASY_SCREENSHOT_CHECKER").is_ok_and(|v| v == "1")

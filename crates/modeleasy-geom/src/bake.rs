@@ -1081,8 +1081,16 @@ impl Rays {
             .iter()
             .map(|n| (normal_m * glam::Vec3::from(*n).as_dvec3()).normalize_or_zero())
             .collect();
+        // Lo retocado a mano: distancia de cada vértice de la triangulación.
+        let extra = bake.cage_offsets.as_ref().map(|c| {
+            let per_vertex = crate::surface::cage_offsets(&low.mesh, Some(c));
+            tm.source.iter().map(|&v| per_vertex[v as usize]).collect::<Vec<f64>>()
+        });
+        let reach = |i: usize| (distance + extra.as_ref().map_or(0.0, |e| e[i])).max(distance * 0.02).max(eps * 4.0);
         let cage = match bake.cage_object() {
-            _ if bake.cage.is_empty() => None,
+            _ if bake.cage.is_empty() => extra.as_ref().map(|_| {
+                (0..pos.len()).map(|i| pos[i] + nrm[i] * reach(i)).collect()
+            }),
             Some(name) => {
                 let c = scene.get(name).ok_or_else(|| format!("no existe la jaula '{name}'"))?;
                 if !same_topology(&low.mesh, &c.mesh) {
@@ -1105,7 +1113,7 @@ impl Rays {
                         .enumerate()
                         .map(|(i, &v)| {
                             let n = normal_m * avg[v as usize];
-                            pos[i] + n.normalize_or_zero() * (avg[v as usize].length() * distance)
+                            pos[i] + n.normalize_or_zero() * (avg[v as usize].length() * reach(i))
                         })
                         .collect(),
                 )
@@ -1130,6 +1138,33 @@ impl Rays {
         let n = at(&self.nrm).normalize_or_zero();
         (p + n * self.distance, -n, self.distance * 2.0)
     }
+}
+
+/// La jaula de `bake` del objeto `index` para dibujarla: un punto por
+/// vértice de su malla, en el mundo (sin `cage` vacío, por la normal media del
+/// vértice: la de verdad se parte en las aristas duras). None si no hornea
+/// desde otros objetos o la jaula es un objeto.
+pub fn cage_preview(doc: &Document, scene: &EvaluatedScene, index: usize) -> Option<Vec<DVec3>> {
+    let o = scene.objects.iter().find(|o| o.index == index)?;
+    let bake = doc.objects[o.mesh_source].bake.as_ref().filter(|b| !b.from.is_empty() && b.cage_object().is_none())?;
+    let world: Vec<DVec3> = o.mesh.positions.iter().map(|p| o.world.transform_point3(*p)).collect();
+    let lo = world.iter().copied().fold(DVec3::splat(f64::INFINITY), DVec3::min);
+    let hi = world.iter().copied().fold(DVec3::splat(f64::NEG_INFINITY), DVec3::max);
+    let diag = (hi - lo).length().max(1e-9);
+    let distance = if bake.distance > 0.0 { bake.distance } else { diag * 0.05 };
+    let extra = crate::surface::cage_offsets(&o.mesh, bake.cage_offsets.as_ref());
+    let dirs = if bake.cage == Bake::SMOOTH_CAGE { averaged_normals(&o.mesh) } else { crate::surface::vertex_normals(&o.mesh) };
+    let normal_m = DMat3::from_mat4(o.world).inverse().transpose();
+    Some(
+        world
+            .iter()
+            .enumerate()
+            .map(|(v, p)| {
+                let reach = (distance + extra[v]).max(distance * 0.02);
+                *p + (normal_m * dirs[v]).normalize_or_zero() * dirs[v].length() * reach
+            })
+            .collect(),
+    )
 }
 
 /// Desplazamiento de cada vértice de la malla para la jaula `smooth`: la
@@ -1505,6 +1540,31 @@ mod tests {
         let sc = crate::evaluate(&moved).unwrap();
         let back = bake_object(&moved, &sc, 0, None).unwrap();
         assert!(back.misses() < 0.001 && (blue(&back) - 0.5).abs() < 0.03, "{}", back.summary());
+    }
+
+    #[test]
+    fn cage_offsets_reach_further_where_painted() {
+        // El alto está 0.3 por encima y distance es 0.1: sin retoque no se
+        // encuentra; con la jaula subida 0.3 en la mitad x > 0, allí sí.
+        let json = r#"{"name": "x", "objects": [
+            {"name": "bajo", "bake": {"from": ["alto"], "size": 64, "maps": ["normal"], "distance": 0.1},
+             "ops": [{"op": "plane", "size": [2, 2], "segments": [8, 8]}, {"op": "uv", "mode": "unwrap"}]},
+            {"name": "alto", "visible": false, "position": [0, 0.3, 0], "ops": [{"op": "plane", "size": [2, 2]}]}]}"#;
+        let (mut doc, sc) = scene(json);
+        assert!(bake_object(&doc, &sc, 0, None).unwrap().misses() > 0.99);
+        let mesh = &sc.objects[0].mesh;
+        let offsets: Vec<f64> = mesh.positions.iter().map(|p| if p.x > 0.01 { 0.3 } else { 0.0 }).collect();
+        doc.objects[0].bake.as_mut().unwrap().cage_offsets = crate::surface::cage_from(mesh, &offsets);
+        assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+        let sc = crate::evaluate(&doc).unwrap();
+        let maps = bake_object(&doc, &sc, 0, None).unwrap();
+        // La mitad, menos la franja de transición entre x = 0 y la primera columna.
+        assert!(maps.misses() > 0.5 && maps.misses() < 0.6, "{}", maps.summary());
+        let report = crate::report::edits_report(&doc, &sc, "bajo").unwrap();
+        assert!(report.contains("jaula retocada") && !report.contains('!'), "{report}");
+        // Con una jaula objeto no vale.
+        doc.objects[0].bake.as_mut().unwrap().cage = "alto".into();
+        assert!(doc.validate().iter().any(|e| e.contains("cage_offsets")), "{:?}", doc.validate());
     }
 
     #[test]

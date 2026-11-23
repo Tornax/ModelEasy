@@ -342,6 +342,9 @@ fn run(args: &[String]) -> Result<String, String> {
                 if let Some(r) = modeleasy_geom::report::shape_report(&scene, name) {
                     out.push_str(&format!("{r}\n"));
                 }
+                if let Some(r) = modeleasy_geom::report::edits_report(&doc, &scene, name) {
+                    out.push_str(&format!("{r}\n"));
+                }
             }
             Ok(out + &target.unwrap_or_default())
         }

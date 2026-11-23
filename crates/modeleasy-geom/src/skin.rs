@@ -43,6 +43,8 @@ pub struct Skin {
     pub hidden: usize,
     /// Lado de los vóxeles con `weights: voxel` (0 en los demás modos).
     pub voxel: f64,
+    /// Vértices con pesos pintados a mano (`Skeleton::paint`).
+    pub painted: usize,
     pub seconds: f64,
 }
 
@@ -53,6 +55,26 @@ impl Skin {
             .map(move |k| (self.joints[v][k] as usize, self.weights[v][k]))
             .filter(|(_, w)| *w > 0.0)
     }
+}
+
+/// Peso del hueso `name` (con sus segmentos de giro) en cada vértice.
+pub fn bone_weights(skeleton: &Skeleton, skin: &Skin, name: &str) -> Option<Vec<f32>> {
+    let b = skeleton.bone_index(name)?;
+    let twists = skeleton.twist_segments();
+    let count = skeleton.bones.len();
+    let owner = |j: usize| if j < count { j } else { twists.get(j - count).map_or(usize::MAX, |t| t.bone) };
+    Some((0..skin.joints.len()).map(|v| skin.influences(v).filter(|(j, _)| owner(*j) == b).map(|e| e.1).sum()).collect())
+}
+
+/// Color (lineal) de un peso (0 a 1) en los mapas de calor: azul, verde,
+/// amarillo, rojo.
+pub fn heat_color(x: f32) -> [f32; 3] {
+    let x = x.clamp(0.0, 1.0);
+    let stops: [[f32; 3]; 4] = [[0.1, 0.2, 0.75], [0.2, 0.8, 0.35], [0.98, 0.88, 0.2], [0.92, 0.18, 0.1]];
+    let t = x * 3.0;
+    let k = (t.floor() as usize).min(2);
+    let f = t - k as f32;
+    std::array::from_fn(|c| (stops[k][c] * (1.0 - f) + stops[k + 1][c] * f).powf(2.2))
 }
 
 /// Distancia de `p` al segmento [a, b].
@@ -494,6 +516,32 @@ pub fn compute_with(
         }
     }
 
+    // Lo pintado a mano manda donde lo dice su máscara.
+    let mut painted = 0;
+    if let Some(paint) = &skeleton.paint {
+        let cols: Vec<Option<usize>> =
+            paint.bones.iter().map(|name| bones.iter().position(|&b| skeleton.bones[b].name == *name)).collect();
+        for (v, got) in crate::surface::painted(mesh, paint).into_iter().enumerate() {
+            let Some((mask, w)) = got else { continue };
+            let mut pw = vec![0.0; bones.len()];
+            for (c, x) in cols.iter().zip(w) {
+                if let Some(l) = c {
+                    pw[*l] += x;
+                }
+            }
+            let total: f64 = pw.iter().sum();
+            if total <= 1e-9 {
+                continue;
+            }
+            let auto: f64 = (0..bones.len()).map(|b| weights[b][v].max(0.0)).sum();
+            for b in 0..bones.len() {
+                let a = if auto > 1e-12 { weights[b][v].max(0.0) / auto } else { 0.0 };
+                weights[b][v] = a * (1.0 - mask) + pw[b] / total * mask;
+            }
+            painted += used[v] as usize;
+        }
+    }
+
     // Los huesos con segmentos de giro reparten su peso entre ellos.
     let split = TwistSplit::new(skeleton);
     // Las 4 influencias mayores de cada vértice, normalizadas (índices de `rig`).
@@ -503,6 +551,7 @@ pub fn compute_with(
         bone_vertices: vec![0; split.len],
         hidden,
         voxel: voxel_size,
+        painted,
         seconds: 0.0,
     };
     for v in 0..n {
@@ -738,7 +787,7 @@ pub(crate) fn vertex_sources(from: &Mesh, to: &Mesh) -> Vec<Source> {
 
 /// Coordenadas baricéntricas del punto del triángulo más cercano a `p`
 /// (Ericson, «Real-Time Collision Detection», 5.1.5).
-fn closest_on_triangle(p: DVec3, [a, b, c]: [DVec3; 3]) -> [f64; 3] {
+pub(crate) fn closest_on_triangle(p: DVec3, [a, b, c]: [DVec3; 3]) -> [f64; 3] {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {
@@ -778,14 +827,14 @@ fn closest_on_triangle(p: DVec3, [a, b, c]: [DVec3; 3]) -> [f64; 3] {
 }
 
 /// Rejilla de puntos para buscar los más cercanos a uno dado.
-struct PointGrid {
+pub(crate) struct PointGrid {
     min: DVec3,
     cell: f64,
     cells: HashMap<[i64; 3], Vec<u32>>,
 }
 
 impl PointGrid {
-    fn new(points: &[DVec3]) -> PointGrid {
+    pub(crate) fn new(points: &[DVec3]) -> PointGrid {
         let min = points.iter().copied().fold(DVec3::splat(f64::MAX), DVec3::min);
         let max = points.iter().copied().fold(DVec3::splat(f64::MIN), DVec3::max);
         // Unos pocos puntos por celda.
@@ -804,7 +853,7 @@ impl PointGrid {
 
     /// Hasta `k` puntos cercanos a `p` (todos los de las capas de celdas
     /// alrededor hasta juntar `k`, y una capa más), del más cercano al más lejano.
-    fn nearest(&self, points: &[DVec3], p: DVec3, k: usize) -> Vec<usize> {
+    pub(crate) fn nearest(&self, points: &[DVec3], p: DVec3, k: usize) -> Vec<usize> {
         let c = self.cell_of(p);
         let mut found: Vec<usize> = Vec::new();
         let mut extra = None;
@@ -845,6 +894,7 @@ pub fn transfer(from: &Mesh, skin: &Skin, to: &Mesh) -> Skin {
         bone_vertices: skin.bone_vertices.clone(),
         hidden: 0,
         voxel: skin.voxel,
+        painted: 0,
         seconds: 0.0,
     };
     for src in vertex_sources(from, to) {

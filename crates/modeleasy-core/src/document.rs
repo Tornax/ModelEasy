@@ -555,6 +555,11 @@ pub struct Bake {
     /// con ese nombre; las demás, solo lo que no está en ningún grupo.
     #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
     pub match_groups: Vec<String>,
+    /// La jaula retocada a mano (pincel de la interfaz): metros de más o de
+    /// menos sobre `distance` en cada punto de la superficie. Con `cage`
+    /// vacío o `smooth`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cage_offsets: Option<crate::CageOffsets>,
     /// Lo que añade una op ao con texture (no se guarda: sale de las ops,
     /// ver `Object::baking`).
     #[serde(skip)]
@@ -586,6 +591,7 @@ impl Bake {
             samples: 0,
             cage: String::new(),
             match_groups: Vec::new(),
+            cage_offsets: None,
             ao_texture: None,
         }
     }
@@ -634,8 +640,14 @@ impl Bake {
         if self.from.is_empty() && self.maps.contains(&BakeMap::Normal) {
             return Err("el mapa normal necesita from (los objetos de alto detalle)".into());
         }
-        if self.from.is_empty() && (!self.cage.is_empty() || !self.match_groups.is_empty()) {
-            return Err("cage y match necesitan from (los objetos de alto detalle)".into());
+        if self.from.is_empty() && (!self.cage.is_empty() || !self.match_groups.is_empty() || self.cage_offsets.is_some()) {
+            return Err("cage, cage_offsets y match necesitan from (los objetos de alto detalle)".into());
+        }
+        if let Some(c) = &self.cage_offsets {
+            if self.cage_object().is_some() {
+                return Err("cage_offsets retoca la jaula por normales: no va con una jaula objeto (muévela a ella)".into());
+            }
+            c.validate().map_err(|e| format!("cage_offsets: {e}"))?;
         }
         if let Some(g) = self.match_groups.iter().find(|g| g.trim().is_empty()) {
             return Err(format!("match: nombre vacío ('{g}')"));
@@ -1258,6 +1270,9 @@ impl Document {
                 a.bone = new.to_string();
             }
         }
+        if let Some(p) = &mut sk.paint {
+            p.rename_bone(old, new);
+        }
         // Las restricciones sin name se llaman como su hueso: sus pesos animados lo siguen.
         let renamed_id = sk.constraints.iter().any(|c| c.named_by_bone() && c.bone() == old);
         for c in &mut sk.constraints {
@@ -1346,6 +1361,18 @@ impl Document {
                 mul(&mut b.head);
                 mul(&mut b.tail);
             }
+            if let Some(p) = &mut sk.paint {
+                p.surface.scale(s);
+            }
+        }
+        // Lo esculpido de las formas y la jaula retocada van después de la escala.
+        for k in &mut o.shape_keys {
+            if let Some(sc) = &mut k.sculpt {
+                sc.scale(s);
+            }
+        }
+        if let Some(c) = o.bake.as_mut().and_then(|b| b.cage_offsets.as_mut()) {
+            c.scale(s);
         }
         let mut children = Vec::new();
         for c in self.objects.iter_mut().filter(|c| c.parent.as_deref() == Some(name)) {
@@ -1610,7 +1637,10 @@ impl Document {
                     ));
                 }
             }
-            for op in &o.ops {
+            for (k, op) in o.ops.iter().enumerate() {
+                if let Err(e) = op.validate() {
+                    problems.push(format!("{who}: op {k} ({}): {e}", op.name()));
+                }
                 for tool in op.object_refs() {
                     if tool == o.name {
                         problems.push(format!("{who}: {} no puede usar el propio objeto", op.name()));

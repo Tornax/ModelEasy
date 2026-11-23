@@ -1,14 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-23.** Última tarea: Fase 10 e), pila de restricciones en el rig.
-`constraints` en el esqueleto (`ik`, `look_at` a un hueso u objeto con `axis`,
-`copy_rotation`) con peso animable en la pista del objeto, `limits` por hueso
-que respetan claves, IK y restricciones, y el gizmo sobre una cadena IK mueve
-su objetivo. El campo `ik` de antes se sigue leyendo.
+**2026-11-23.** Última tarea: Fase 10 f), ediciones a mano guardadas sobre la
+superficie. Un trozo de superficie con valores por punto (`SurfacePatch`)
+guarda lo esculpido (op `sculpt`, `sculpt` de una forma clave), los pesos
+pintados (`skeleton.paint`) y la jaula retocada (`bake.cage_offsets`); pincel
+en el visor y `brush` en `update_object`, y `render_views weights`.
 
-**Siguiente:** Fase 10 f), ediciones a mano proyectadas sobre la superficie.
-Siguen sin ejecutar los tests de motores (9.5).
+**Siguiente:** los arreglos sueltos de la Fase 10. Siguen sin ejecutar los
+tests de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -54,6 +54,9 @@ diario completo que había aquí).
   rígidas animadas de glTF y rig de la biblioteca.
 - **Fase 10 e):** pila de restricciones (`ik`, `look_at`, `copy_rotation`) con
   pesos animables, límites de giro por hueso y gizmo que mueve el objetivo IK.
+- **Fase 10 f):** ediciones a mano sobre la superficie (no por índice): op y
+  formas clave esculpidas, pesos pintados y jaula de `bake` retocada, con
+  pincel en la interfaz y por MCP (`brush`), y vista de pesos.
 
 ## Pendiente
 
@@ -71,10 +74,6 @@ diario completo que había aquí).
 - [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
   por vértice (deformar con caída, grafo de nodos) y `assign` como op que
   marca caras, en vez de selecciones en el esqueleto).
-- [ ] f) Ediciones a mano que sobreviven a la lista de ops, guardadas
-  proyectadas sobre la superficie (punto más cercano), no por índice: formas
-  clave esculpidas, pesos pintados, jaula de `bake` editable. (Identidad
-  estable de vértices es el problema del nombrado topológico: evitarlo.)
 - [ ] Arreglos sueltos: tangentes en los morph targets del `.glb`,
   `JOINTS_1`, `normalTexture.scale`/`occlusionTexture.strength` y un
   `uv_transform` por mapa; `twist_segments` siguiendo el ángulo en el tiempo
@@ -156,8 +155,8 @@ diario completo que había aquí).
   `from` pueden proyectarse donde no tocan (para eso, `match`); los píxeles que
   no encuentran nada se avisan en `analyze` y en la vista `bake`. La jaula
   `smooth` inclina los rayos cerca de las aristas duras y limita su
-  alargamiento en aristas muy cerradas (×4); la jaula de un objeto no se edita
-  a mano (se hace con ops, escalando o con una instancia). El primer horneado
+  alargamiento en aristas muy cerradas (×4); `cage_offsets` la retoca a mano
+  (no con una jaula objeto, que se hace con ops). El primer horneado
   de cada versión tarda (≈0.5 s por objeto a 1024 px); la caché en disco
   guarda solo los 8 más recientes.
 - La descomposición `convex` es voraz: corta solo por planos (los de las
@@ -274,8 +273,8 @@ diario completo que había aquí).
   caras de `assign` se fijan sin suavizar el resto alrededor. Un grupo de
   vóxeles al que no llega ningún hueso toma cada vóxel del más cercano en
   línea recta. Tarda más que `heat` (~0.3 s un brazo; crece con el volumen).
-- Formas clave: solo mueven vértices (misma topología); se describen con ops,
-  así que no se pueden esculpir a mano. Cada forma con `params` rehace las ops
+- Formas clave: solo mueven vértices (misma topología); se describen con ops
+  y, después, con lo esculpido a mano (`sculpt`). Cada forma con `params` rehace las ops
   desde la primera que cambia: las de un modelo importado cambian la op 0 y lo
   rehacen todo (el archivo leído sí sale de la caché del import). Una forma con `ops` impide `apply_scale` (sus ops irían en
   otras medidas). El `.glb` no lleva tangentes en los morph targets (los mapas
@@ -284,3 +283,16 @@ diario completo que había aquí).
 - En la interfaz, el gizmo sobre la pose de un hueso de una cadena IK activa
   mueve su objetivo, y uno que gira del todo un `look_at` o `copy_rotation` no
   se posa (lo dice la barra de estado: baja su peso).
+- Ediciones a mano (`sculpt`, `paint`, `cage_offsets`): cada vértice toma el
+  valor del punto más cercano del trozo guardado si está a menos de media
+  arista (la mayor del triángulo) y mira al mismo lado; si la superficie se
+  aleja más (una op de debajo la mueve), esa parte deja de aplicarse
+  (`analyze` lo avisa) y, al volver a pintar, el trozo se rehace sobre la malla
+  de ese momento (lo que no casaba se pierde). Esculpir mueve la superficie en
+  la que se pintaron los pesos (se esculpe después de las ops; los pesos se
+  pintan en la malla sin formas). Los desplazamientos van en los ejes del
+  objeto (no siguen a la superficie si una op de debajo la gira). El pincel de
+  la interfaz trabaja en reposo y sobre la malla que se ve (con una forma clave
+  a medias, el punto no es el de la forma entera); los pesos pintados
+  sustituyen a los calculados donde la máscara es 1 (la columna de un hueso
+  borrado o que no deforma se ignora).

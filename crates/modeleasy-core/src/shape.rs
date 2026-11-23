@@ -42,11 +42,14 @@ pub struct ShapeKey {
     /// Ediciones que se aplican después de las ops del objeto.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ops: Vec<Op>,
+    /// Lo esculpido a mano (pincel de la interfaz), después de `ops`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sculpt: Option<crate::Sculpt>,
 }
 
 impl ShapeKey {
     pub fn new(name: impl Into<String>) -> ShapeKey {
-        ShapeKey { name: name.into(), weight: 0.0, params: Vec::new(), ops: Vec::new() }
+        ShapeKey { name: name.into(), weight: 0.0, params: Vec::new(), ops: Vec::new(), sculpt: None }
     }
 
     /// Las ops del objeto con los cambios de `params` y las de la forma al final.
@@ -80,6 +83,12 @@ impl ShapeKey {
             if c.set.contains_key("op") {
                 return Err(format!("params: op {}: set no puede cambiar el tipo de op", c.op));
             }
+        }
+        if let Some(s) = &self.sculpt {
+            s.validate().map_err(|e| format!("sculpt: {e}"))?;
+        }
+        for (i, op) in self.ops.iter().enumerate() {
+            op.validate().map_err(|e| format!("op {i} ({}): {e}", op.name()))?;
         }
         let ops = self.apply_to(base)?;
         // Las referencias a otros objetos deciden el orden de evaluación de la

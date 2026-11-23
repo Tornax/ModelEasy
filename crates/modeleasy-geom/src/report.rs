@@ -213,10 +213,14 @@ pub fn scene_summary(doc: &Document, scene: Option<&EvaluatedScene>, with_ops: b
                     }
                 }
                 for k in &o.shape_keys {
-                    out.push_str(&format!(
-                        "{pad}  forma clave {}\n",
-                        serde_json::to_string(k).unwrap_or_default()
-                    ));
+                    // Lo esculpido a mano, resumido (no se escribe a mano).
+                    let plain = modeleasy_core::ShapeKey { sculpt: None, ..k.clone() };
+                    let mut line = serde_json::to_string(&plain).unwrap_or_default();
+                    if let Some(sc) = &k.sculpt {
+                        line.pop();
+                        line.push_str(&format!(r#","sculpt":"{}"}}"#, sc.surface.summary()));
+                    }
+                    out.push_str(&format!("{pad}  forma clave {line}\n"));
                 }
             }
             walk(doc, scene, with_ops, Some(&o.name), depth + 1, out);
@@ -330,7 +334,9 @@ pub fn skin_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option
     } else {
         String::new()
     };
-    let mut s = format!("esqueleto: {} huesos, pesos {}{voxels} en {time}", sk.bones.len(), sk.weights.name());
+    let painted = if skin.painted > 0 { format!(", {} vértices pintados a mano", skin.painted) } else { String::new() };
+    let mut s =
+        format!("esqueleto: {} huesos, pesos {}{voxels}{painted} en {time}", sk.bones.len(), sk.weights.name());
     let rig = sk.rig();
     let counts: Vec<String> = rig
         .bones
@@ -391,6 +397,62 @@ pub fn skin_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option
         s.push_str(&format!("\n  segmentos de giro: {}", twists.join("; ")));
     }
     s.push_str(&constraints_report(sk));
+    Some(s)
+}
+
+/// Ediciones a mano del objeto (lo esculpido, los pesos pintados y la
+/// jaula retocada) y dónde se han perdido porque la superficie se movió.
+pub fn edits_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option<String> {
+    let o = scene.get(name)?;
+    let src = &doc.objects[o.mesh_source];
+    let mut items = Vec::new();
+    let mut warnings = Vec::new();
+    let mut check = |what: String, patch: &modeleasy_core::SurfacePatch, mesh: &crate::mesh::Mesh, edited: &dyn Fn(usize) -> bool| {
+        let (lost, total) = crate::surface::lost(patch, mesh, edited);
+        items.push(format!("{what} ({total} puntos)"));
+        if lost > 0 {
+            warnings.push(format!(
+                "! {what}: {lost} de {total} puntos editados ya no tienen la superficie cerca (la malla se movió \
+                 ahí): esa parte no se aplica"
+            ));
+        }
+    };
+    for (k, op) in src.ops.iter().enumerate() {
+        if let modeleasy_core::Op::Sculpt { surface, offsets } = op {
+            if let Ok(input) = crate::eval::evaluate_in(doc, o.mesh_source, Some(k)) {
+                check(format!("sculpt (op {k})"), surface, &input, &|p| offsets[p] != [0.0; 3]);
+            }
+        }
+    }
+    for key in &src.shape_keys {
+        if let Some(sc) = &key.sculpt {
+            // La forma sin lo esculpido es la superficie en la que se esculpió.
+            if let Ok(m) = crate::eval::shape_surface(doc, o.mesh_source, &key.name) {
+                check(format!("forma '{}' esculpida", key.name), &sc.surface, &m, &|p| sc.offsets[p] != [0.0; 3]);
+            }
+        }
+    }
+    if let Some(p) = src.skeleton.as_ref().and_then(|sk| sk.paint.as_ref()) {
+        check(format!("pesos pintados ({})", p.bones.join(", ")), &p.surface, o.basis(), &|i| p.mask[i] > 0.0);
+    }
+    if let Some(c) = src.bake.as_ref().and_then(|b| b.cage_offsets.as_ref()) {
+        check("jaula retocada".to_string(), &c.surface, &o.mesh, &|i| c.offsets[i] != 0.0);
+    }
+    if let Some(sk) = &src.skeleton {
+        if let Some(p) = &sk.paint {
+            let gone: Vec<&str> = p.bones.iter().filter(|b| sk.bone(b).is_none_or(|b| !b.deform)).map(String::as_str).collect();
+            if !gone.is_empty() {
+                warnings.push(format!("! pesos pintados de huesos que no existen o no deforman: {}", gone.join(", ")));
+            }
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut s = format!("a mano: {}", items.join("; "));
+    for w in warnings {
+        s.push_str(&format!("\n  {w}"));
+    }
     Some(s)
 }
 

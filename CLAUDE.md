@@ -77,6 +77,12 @@ MODELEASY_SCREENSHOT=/tmp/gui.png target/release/modeleasy-gui examples/casa.jso
   `SceneFile::edit_gesture` (un paso de deshacer por gesto).
 - Booleanas con `manifold-rust` (Rust puro): cada triángulo lleva su cara original
   en `face_id` para recuperar polígonos, etiquetas y materiales (`geom/src/boolean.rs`).
+- Ediciones a mano (`core/src/surface.rs`, `geom/src/surface.rs`): se guardan como
+  `SurfacePatch` (trozo de superficie) con valores por punto, nunca por índice de
+  vértice, y se leen con `surface::locate_all`. Los pinceles (`geom/src/brush.rs`,
+  sesiones y `*_start`/`*_store`) los comparten la interfaz (`app/brush.rs`) y MCP
+  (`update_object` `brush`); MCP conserva `paint`, `cage_offsets` y `sculpt` al
+  reemplazar esqueleto, bake o formas sin nombrarlos.
 - `modeleasy-render`: el path tracer (`trace.rs`) usa los triángulos de `preview::prepare`;
   una propiedad nueva de material debe leerse en `rasterize` y en `TraceScene::surface`.
   Pruébalo con escenas pequeñas (64 px, pocas muestras) y mira la imagen con `--quality`.

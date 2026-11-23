@@ -14,6 +14,7 @@ pub mod ops;
 pub mod rig;
 pub mod selection;
 pub mod shape;
+pub mod surface;
 
 pub use color::Color;
 pub use document::{AlphaMode, AoTexture, Bake, BakeMap, Camera, Collision, CollisionShape, Document, EnvPreset, Environment, Lod, Material, Object, Pattern, Pivot, PivotAnchor, Texture, UvTransform, FORMAT_VERSION, VIEW_NAMES};
@@ -24,6 +25,7 @@ pub use rig::{
 };
 pub use selection::Selection;
 pub use shape::{ParamChange, ShapeKey};
+pub use surface::{BrushEdit, BrushTarget, CageOffsets, Sculpt, SurfacePatch, WeightPaint};
 
 use glam::{DMat4, DQuat, DVec3};
 

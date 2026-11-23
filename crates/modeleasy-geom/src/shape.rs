@@ -75,6 +75,14 @@ pub fn compute(keys: &[ShapeKey], ops: &[Op], basis: Arc<Mesh>, ctx: Context) ->
             let list = k.apply_to(ops).map_err(|e| format!("{who}: {e}"))?;
             evaluate_ops_with(&list, ctx).map_err(|e| format!("{who}: {e}"))?
         };
+        let shaped = match &k.sculpt {
+            Some(sc) => {
+                let mut m = shaped;
+                crate::surface::sculpt(&mut m, &sc.surface, &sc.offsets);
+                m
+            }
+            None => shaped,
+        };
         if !same_topology(&basis, &shaped) {
             return Err(format!(
                 "{who}: cambia la topología ({} vértices y {} caras frente a {} y {}): solo puede mover \
@@ -127,7 +135,7 @@ pub fn transfer(shapes: &Shapes, from: &Mesh, to: &Mesh) -> Shapes {
 /// ¿Iguales salvo los pesos? (entonces las formas evaluadas sirven).
 pub fn same_but_weights(a: &[ShapeKey], b: &[ShapeKey]) -> bool {
     a.len() == b.len()
-        && a.iter().zip(b).all(|(x, y)| x.name == y.name && x.params == y.params && x.ops == y.ops)
+        && a.iter().zip(b).all(|(x, y)| x.name == y.name && x.params == y.params && x.ops == y.ops && x.sculpt == y.sculpt)
 }
 
 #[cfg(test)]

@@ -214,6 +214,9 @@ pub struct PreviewOptions {
     pub pose: Option<(String, f64)>,
     /// Dibuja los huesos de los esqueletos encima de todo.
     pub bones: bool,
+    /// Mapa de calor por vértice (pesos de un hueso, de 0 a 1) en vez del
+    /// color de estos objetos.
+    pub weights: Vec<(String, Vec<f32>)>,
     /// Encuadre fijo (caja del mundo) en vez del de lo que se ve: para que
     /// varios fotogramas compartan escala.
     pub bounds: Option<(DVec3, DVec3)>,
@@ -236,6 +239,7 @@ impl Default for PreviewOptions {
             pose: None,
             bones: false,
             bounds: None,
+            weights: Vec::new(),
         }
     }
 }
@@ -468,6 +472,11 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
             .as_ref()
             .filter(|(name, _)| *name == obj.name && lod_mesh.is_none())
             .map(|(_, mask)| mask);
+        let heat = opts
+            .weights
+            .iter()
+            .find(|(name, w)| *name == obj.name && lod_mesh.is_none() && w.len() == mesh.positions.len())
+            .map(|(_, w)| w);
         let default_texture = texture_index(obj.material.as_deref(), bake, &mut out.textures);
         let face_textures: Vec<Option<usize>> = mesh
             .material_names
@@ -528,6 +537,14 @@ pub(crate) fn prepare(doc: &Document, scene: &EvaluatedScene, opts: &PreviewOpti
                 Some(m) => face_optics[m as usize],
                 None => default_optics,
             };
+            if let Some(w) = heat {
+                color = [1.0; 3];
+                vcolor = Some(idx.map(|i| modeleasy_geom::skin::heat_color(w[tm.source[i as usize] as usize])));
+                opacity = 1.0;
+                texture = None;
+                alpha.0 = AlphaMode::Opaque;
+                glass = None;
+            }
             if let Some(mask) = highlight {
                 if mask.get(tm.tri_face[t] as usize).copied().unwrap_or(false) {
                     color = HIGHLIGHT;

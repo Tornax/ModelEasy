@@ -59,7 +59,8 @@ presupuesto de triángulos, collision mallas de colisión y pivot el origen (bas
 7. Animación: skeleton en el objeto (huesos dentro de la malla: los pesos salen solos; constraints: ik para \
 piernas y brazos, mirar a un objeto, copiar giros, y limits en los huesos: op_doc constraints), bone pega otro objeto a un hueso, shape_keys guarda formas clave (morph targets: op_doc shape_keys), set_animation guarda claves (y \
 pesos de formas) y render_views con animation (y bones) muestra las poses; el .glb lleva esqueletos, formas y \
-animaciones.
+animaciones. Retoques a mano (pesos donde los calculados fallan, bultos en una forma clave, la jaula de bake): \
+update_object brush (op_doc brush) y render_views weights para ver los pesos de un hueso.
 
 Las ediciones confirman con un resumen (tamaño, caras, problemas); get_scene lista todo con las ops numeradas.";
 
@@ -76,7 +77,7 @@ object): malla editable, piezas etiquetadas con su nombre. EDICIONES (sobre sele
 | rotate degrees | scale factor | extrude distance, tag, side_tag | inset amount | bevel amount, segments | \
 subdivide levels | bisect origin, normal, keep, fill | mirror axis | boolean operation, select u object (herramienta) \
 | array count, offset, rotation | solidify thickness | smooth | merge | simplify ratio o triangles | delete | flip | \
-tag name | shade angle, sharp: sombreado por caras | material name | uv mode | paint color | ao distance: oclusión en el color por vértice. select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
+tag name | shade angle, sharp: sombreado por caras | material name | uv mode | paint color | ao distance: oclusión en el color por vértice | sculpt (del pincel). select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
 max, material}.";
 
 /// Detalle de cada operación (y de select) para op_doc; campo=valor por
@@ -166,6 +167,16 @@ para apuntar ahí (cabeza, ojos, cañón). copy_rotation: {from (hueso), axes=\"
 (los que copia), space=local (lo que gira from desde su reposo) | world (su orientación final), add=false (suma al \
 suyo)}. En un hueso, limits: {min: [x,y,z], max} grados en los ejes de sus claves: claves y restricciones no lo giran \
 fuera (la IK llega lo más cerca que le dejan; rodilla: solo X). El .glb lleva los giros horneados."),
+    ("sculpt", "{op: sculpt, surface: {points, triangles}, offsets} lo esculpido a mano (pincel de la interfaz o \
+brush): un trozo de la superficie con el desplazamiento de cada punto; cada vértice se mueve como el punto más \
+cercano (a menos de media arista y del mismo lado), así sobrevive a cambios en otras ops. No se escribe a mano: usa brush"),
+    ("brush", "campo brush de update_object: toques de pincel a mano, guardados sobre la superficie (no por \
+vértice: siguen valiendo si cambian otras ops; analyze avisa si la superficie se movió). {edit: sculpt (op sculpt al \
+final de ops, o la forma shape_key) | weights (skeleton.paint: manda sobre los pesos calculados) | cage (bake.cage_offsets: \
+separa más o menos la jaula de bake; no con cage objeto), tool (sculpt: inflate | deflate | smooth | erase; weights: \
+add | subtract | erase (vuelve a los calculados), con bone; cage: push | pull | erase), radius (m), strength=0.5, \
+strokes: [[x,y,z], ...] (toques, en el espacio del objeto, llevados a la superficie)}. Mira los pesos con \
+render_views bones. Al cambiar skeleton, bake o shape_keys sin paint, cage_offsets o sculpt se conservan los de antes"),
     ("select", "una etiqueta (\"top\") o {tags: [...] (alguna), not_tags, normal: [x,y,z], angle=30 (grados), \
 min: [x,y,z], max: [x,y,z] (caja que contiene el centro de la cara; null deja libre un eje), material}; \
 todas las condiciones a la vez."),
@@ -558,6 +569,10 @@ pub struct UpdateObjectArgs {
     /// true: pasa su escala a la malla y a sus hijos (queda en 1, nada se mueve).
     #[serde(default)]
     pub apply_scale: bool,
+    /// Pincel a mano (pesos, esculpir, jaula): op_doc brush.
+    #[serde(default)]
+    #[schemars(schema_with = "texture_schema")]
+    pub brush: Option<Value>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -670,6 +685,8 @@ pub struct RenderArgs {
     pub times: Option<Vec<f64>>,
     /// Dibuja los huesos.
     pub bones: Option<bool>,
+    /// Colorea por el peso de este hueso (azul 0, rojo 1).
+    pub weights: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -736,6 +753,9 @@ fn object_status(doc: &Document, scene: &EvaluatedScene, name: &str, with_ops: b
         s.push_str(&format!("\n{r}"));
     }
     if let Some(r) = modeleasy_geom::report::shape_report(scene, name) {
+        s.push_str(&format!("\n{r}"));
+    }
+    if let Some(r) = modeleasy_geom::report::edits_report(doc, scene, name) {
         s.push_str(&format!("\n{r}"));
     }
     if with_ops {
@@ -1237,7 +1257,14 @@ impl ModelEasyServer {
             }
             match &a.bake {
                 Some(Value::String(t)) if t.is_empty() => o.bake = None,
-                Some(v) => o.bake = Some(parse_bake(v.clone())?),
+                Some(v) => {
+                    let mut b = parse_bake(v.clone())?;
+                    // Lo retocado a mano no se escribe: se conserva si no se nombra.
+                    if v.get("cage_offsets").is_none() && !b.from.is_empty() && b.cage_object().is_none() {
+                        b.cage_offsets = o.bake.as_mut().and_then(|old| old.cage_offsets.take());
+                    }
+                    o.bake = Some(b);
+                }
                 None => {}
             }
             match &a.lod {
@@ -1257,7 +1284,13 @@ impl ModelEasyServer {
             }
             match &a.skeleton {
                 Some(Value::String(t)) if t.is_empty() => o.skeleton = None,
-                Some(v) => o.skeleton = Some(parse_skeleton(v.clone())?),
+                Some(v) => {
+                    let mut sk = parse_skeleton(v.clone())?;
+                    if v.get("paint").is_none() {
+                        sk.paint = o.skeleton.as_mut().and_then(|old| old.paint.take());
+                    }
+                    o.skeleton = Some(sk);
+                }
                 None => {}
             }
             match a.bone.as_deref() {
@@ -1266,12 +1299,26 @@ impl ModelEasyServer {
                 None => {}
             }
             if let Some(v) = &a.shape_keys {
-                o.shape_keys = parse_shape_keys(v.clone())?;
+                let mut keys = parse_shape_keys(v.clone())?;
+                let named = |k: usize| v.get(k).and_then(|k| k.get("sculpt")).is_some();
+                for (k, key) in keys.iter_mut().enumerate() {
+                    if !named(k) {
+                        key.sculpt = o.shape_keys.iter_mut().find(|x| x.name == key.name).and_then(|x| x.sculpt.take());
+                    }
+                }
+                o.shape_keys = keys;
             }
+            let name = a.rename.as_deref().unwrap_or(&a.name);
+            let mut notes = Vec::new();
             if a.apply_scale {
-                return doc.apply_scale(a.rename.as_deref().unwrap_or(&a.name)).map(Some);
+                notes.push(doc.apply_scale(name)?);
             }
-            Ok(None)
+            if let Some(v) = &a.brush {
+                let e: modeleasy_core::BrushEdit = serde_json::from_value(v.clone()).map_err(|e| format!("brush: {e}"))?;
+                let scene = evaluate(doc)?;
+                notes.push(modeleasy_geom::brush::apply(doc, &scene, name, &e)?);
+            }
+            Ok((!notes.is_empty()).then(|| notes.join("\n")))
         })?;
         let note = note.map(|n| format!("{n}\n")).unwrap_or_default();
         Ok(format!("{note}Actualizado {}", object_status(&doc, &scene, &final_name, false)))
@@ -1427,6 +1474,9 @@ impl ModelEasyServer {
                 if let Some(r) = modeleasy_geom::report::shape_report(&scene, &name) {
                     s.push_str(&format!("{r}\n"));
                 }
+                if let Some(r) = modeleasy_geom::report::edits_report(&doc, &scene, &name) {
+                    s.push_str(&format!("{r}\n"));
+                }
                 if source.pivot.is_some() {
                     let p = modeleasy_geom::engine::object_pivot(&doc, &scene, i);
                     s.push_str(&format!("Pivote: {} en la malla\n", modeleasy_geom::analysis::fmt_vec(p)));
@@ -1521,6 +1571,18 @@ impl ModelEasyServer {
                     h.object
                 ));
                 opts.highlight = Some((h.object.clone(), mask));
+            }
+            if let Some(bone) = &a.weights {
+                for e in &scene.objects {
+                    let sk = doc.objects[e.mesh_source].skeleton.as_ref();
+                    if let Some(w) = sk.zip(e.skin.as_deref()).and_then(|(sk, skin)| modeleasy_geom::skin::bone_weights(sk, skin, bone)) {
+                        opts.weights.push((e.name.clone(), w));
+                    }
+                }
+                if opts.weights.is_empty() {
+                    return Err(format!("weights: ningún objeto con esqueleto tiene el hueso '{bone}'"));
+                }
+                notes.push(format!("pesos de '{bone}': azul 0, verde, amarillo, rojo 1"));
             }
             let (img, legends) = match (&a.animation, &times) {
                 (Some(name), Some(times)) => {
@@ -2019,6 +2081,55 @@ mod tests {
             assert!(OPS_DOC.iter().any(|(k, _)| *k == name), "falta '{name}' en OPS_DOC");
             assert!(OPS_SUMMARY.contains(&format!("{name} ")), "falta '{name}' en OPS_SUMMARY");
         }
+    }
+
+    #[tokio::test]
+    async fn brush_edits_live_on_the_surface() {
+        let root = temp_root("pincel");
+        let s = ModelEasyServer::new(root.clone());
+        let p = "barra.json";
+        s.create_scene(args(json!({"path": p}))).await.unwrap();
+        let skeleton = json!({"bones": [{"name": "abajo", "head": [0, 0, 0], "tail": [0, 1, 0]},
+            {"name": "arriba", "parent": "abajo", "head": [0, 1, 0], "tail": [0, 2, 0]}]});
+        s.add_object(args(json!({"path": p, "name": "barra", "skeleton": skeleton,
+            "ops": [{"op": "cube", "size": [0.2, 2, 0.2], "center": [0, 1, 0], "segments": [2, 10, 2]}]})))
+            .await
+            .unwrap();
+        // Lo de arriba pasa a 'abajo'.
+        let strokes: Vec<[f64; 3]> = (0..5).map(|k| [0.0, 1.6 + 0.1 * k as f64, 0.0]).collect();
+        let out = s
+            .update_object(args(json!({"path": p, "name": "barra", "brush": {"edit": "weights", "tool": "add",
+                "bone": "abajo", "radius": 0.3, "strength": 1, "strokes": strokes}})))
+            .await
+            .unwrap();
+        assert!(out.contains("Pincel: 5 toques") && out.contains("vértices pintados a mano"), "{out}");
+        assert!(out.contains("a mano: pesos pintados (abajo"), "{out}");
+        let img = s.render_views(args(json!({"path": p, "views": ["front"], "size": 96, "weights": "arriba"}))).await.unwrap();
+        assert!(serde_json::to_string(&img).unwrap().contains("pesos de 'arriba'"));
+        let err = s.render_views(args(json!({"path": p, "weights": "nada"}))).await.unwrap_err();
+        assert!(err.contains("'nada'"), "{err}");
+        // Cambiar el esqueleto sin paint conserva lo pintado.
+        let mut sk2 = skeleton.clone();
+        sk2["weights"] = json!("voxel");
+        let out = s.update_object(args(json!({"path": p, "name": "barra", "skeleton": sk2}))).await.unwrap();
+        assert!(out.contains("pesos voxel") && out.contains("pesos pintados"), "{out}");
+        // Esculpir añade una op sculpt; una op que se inserta antes no la estropea.
+        let out = s
+            .update_object(args(json!({"path": p, "name": "barra", "brush": {"edit": "sculpt", "tool": "inflate",
+                "radius": 0.3, "strength": 1, "strokes": [[0.1, 1, 0], [0.1, 1, 0]]}})))
+            .await
+            .unwrap();
+        assert!(out.contains("op sculpt ("), "{out}");
+        let out = s.edit_ops(args(json!({"path": p, "object": "barra", "at": 1, "ops": [{"op": "tag", "name": "x"}]}))).await.unwrap();
+        assert!(out.contains("sculpt (op 2)") && !out.contains("! sculpt"), "{out}");
+        let scene = s.get_scene(args(json!({"path": p}))).await.unwrap();
+        assert!(scene.contains(r#"2: {"op":"sculpt","surface":""#) && scene.len() < 3000, "{scene}");
+        let err = s
+            .update_object(args(json!({"path": p, "name": "barra", "brush": {"edit": "cage", "tool": "push", "radius": 0.3,
+                "strokes": [[0, 1, 0]]}})))
+            .await
+            .unwrap_err();
+        assert!(err.contains("bake con from"), "{err}");
     }
 
     #[tokio::test]

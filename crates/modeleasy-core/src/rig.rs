@@ -208,6 +208,9 @@ pub struct Skeleton {
     /// las claves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub constraints: Vec<Constraint>,
+    /// Pesos pintados a mano (pincel de la interfaz), sobre los calculados.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<crate::WeightPaint>,
 }
 
 /// El esqueleto como se lee: las escenas de antes guardaban las cadenas IK
@@ -225,13 +228,15 @@ struct SkeletonFile {
     ik: Vec<IkChain>,
     #[serde(default)]
     constraints: Vec<Constraint>,
+    #[serde(default)]
+    paint: Option<crate::WeightPaint>,
 }
 
 impl From<SkeletonFile> for Skeleton {
     fn from(f: SkeletonFile) -> Skeleton {
         let mut constraints: Vec<Constraint> = f.ik.into_iter().map(Constraint::Ik).collect();
         constraints.extend(f.constraints);
-        Skeleton { bones: f.bones, weights: f.weights, assign: f.assign, constraints }
+        Skeleton { bones: f.bones, weights: f.weights, assign: f.assign, constraints, paint: f.paint }
     }
 }
 
@@ -646,6 +651,7 @@ impl Skeleton {
     pub fn same_weights(&self, other: &Skeleton) -> bool {
         self.weights == other.weights
             && self.assign == other.assign
+            && self.paint == other.paint
             && self.bones.len() == other.bones.len()
             && self.bones.iter().zip(&other.bones).all(|(a, b)| Bone { limits: None, ..a.clone() } == Bone { limits: None, ..b.clone() })
     }
@@ -734,6 +740,11 @@ impl Skeleton {
             if let Some(l) = &b.limits {
                 l.validate().map_err(|e| format!("hueso '{}': {e}", b.name))?;
             }
+        }
+        // Los huesos pintados que ya no existen (o no deforman) se ignoran:
+        // así un import que rehace los suyos no invalida la pintura.
+        if let Some(p) = &self.paint {
+            p.validate().map_err(|e| format!("paint: {e}"))?;
         }
         let mut ids = HashSet::new();
         for (k, c) in self.constraints.iter().enumerate() {
@@ -1451,6 +1462,7 @@ mod tests {
             weights: WeightMode::Heat,
             assign: Vec::new(),
             constraints: Vec::new(),
+            paint: None,
         };
         assert!(s.validate().is_ok());
         assert_eq!(s.order(), vec![0, 1]);

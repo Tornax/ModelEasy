@@ -322,6 +322,9 @@ pub struct ViewOptions {
     pub lod: usize,
     /// Las piezas de colisión, en verde translúcido.
     pub collision: bool,
+    /// Mapa de calor de los pesos de un hueso: (índice del objeto, del hueso
+    /// en su esqueleto). Para el pincel de pesos.
+    pub weights: Option<(usize, usize)>,
 }
 
 /// Triángulos (en verde translúcido) de las piezas de colisión de los objetos
@@ -462,6 +465,16 @@ impl SceneGeometry {
                 result.ok()
             });
             let baked = maps.as_ref().map(|m| (obj.mesh_source, m));
+            // Pesos del hueso elegido, en vez de los colores (en la malla sin LOD).
+            let heat = view
+                .weights
+                .filter(|(o, _)| *o == obj.index && Arc::ptr_eq(&mesh, &obj.mesh))
+                .and_then(|(_, b)| {
+                    let sk = doc.objects[obj.mesh_source].skeleton.as_ref()?;
+                    let skin = rest_obj?.skin.as_ref()?;
+                    modeleasy_geom::skin::bone_weights(sk, skin, &sk.bones.get(b)?.name)
+                })
+                .filter(|w| w.len() == mesh.positions.len());
             let default = resolve(doc, obj.material.as_deref(), &mut layers, baked);
             let face_shades: Vec<Shade> = obj
                 .mesh
@@ -496,6 +509,12 @@ impl SceneGeometry {
                                 color[k] *= c[k];
                             }
                         }
+                        let (mut emissive, mut layer, mut alpha) = (s.emissive, s.layer, s.alpha);
+                        if let Some(w) = &heat {
+                            let c = modeleasy_geom::skin::heat_color(w[tm.source[i as usize] as usize]);
+                            color = [c[0], c[1], c[2], 1.0];
+                            (emissive, layer, alpha) = ([0.0; 3], -1.0, [0.0, 0.5]);
+                        }
                         let [u, v] = tm.uvs[i as usize];
                         let tex_uv = s.uv.map_or([u, v], |t| t.apply([u, v]));
                         let own_uv = mesh.faces[tm.tri_face[t] as usize].uvs().is_some();
@@ -505,10 +524,10 @@ impl SceneGeometry {
                             pos: wp.to_array(),
                             normal: n.normalize_or_zero().as_vec3().to_array(),
                             color,
-                            emissive: s.emissive,
+                            emissive,
                             pbr: s.pbr,
                             uv: [u, v, own_uv as u8 as f32],
-                            layer: s.layer,
+                            layer,
                             tangent: {
                                 let t = tangent.normalize_or_zero().as_vec3();
                                 // Un espejo en la transformación invierte la dirección de +v.
@@ -516,7 +535,7 @@ impl SceneGeometry {
                                 [t.x, t.y, t.z, w]
                             },
                             tex_uv,
-                            alpha: s.alpha,
+                            alpha,
                         });
                         (out.vertices.len() - 1) as u32
                     })
@@ -586,6 +605,24 @@ impl SceneGeometry {
 
     pub fn object(&self, name: &str) -> Option<&ObjectSpan> {
         self.objects.iter().find(|o| o.name == name)
+    }
+
+    /// Dónde corta el rayo al objeto `name`: distancia y normal del triángulo.
+    pub fn pick_on(&self, name: &str, origin: Vec3, dir: Vec3) -> Option<(f32, Vec3)> {
+        let o = self.object(name)?;
+        if !ray_hits_box(origin, dir, o.lo, o.hi) {
+            return None;
+        }
+        let mut best: Option<(f32, Vec3)> = None;
+        for tri in self.indices[o.indices.start as usize..o.indices.end as usize].chunks(3) {
+            let p = [0, 1, 2].map(|k| Vec3::from(self.vertices[tri[k] as usize].pos));
+            if let Some(t) = ray_triangle(origin, dir, p) {
+                if best.is_none_or(|(b, _)| t < b) {
+                    best = Some((t, (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero()));
+                }
+            }
+        }
+        best
     }
 
     /// Objeto más cercano que corta el rayo, con la distancia.
@@ -970,6 +1007,10 @@ mod tests {
             "a"
         );
         assert!(geo.pick(Vec3::new(0.0, 5.0, 10.0), -Vec3::Z).is_none());
+        // Sobre un objeto concreto (el pincel): aunque otro tape, con la normal.
+        let (t, n) = geo.pick_on("b", Vec3::new(-10.0, 0.5, 0.0), Vec3::X).unwrap();
+        assert!((t - 12.5).abs() < 1e-4 && (n + Vec3::X).length() < 1e-5, "{t} {n}");
+        assert!(geo.pick_on("a", Vec3::new(3.0, 0.5, 10.0), -Vec3::Z).is_none());
     }
 
     #[test]

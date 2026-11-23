@@ -743,6 +743,15 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
+    /// Lo esculpido a mano (pincel de la interfaz): mueve cada vértice como
+    /// el punto más cercano de `surface` (a menos de media arista y mirando
+    /// al mismo lado; si no, no lo toca). Sobrevive a cambios de la malla
+    /// que no muevan esa superficie.
+    Sculpt {
+        surface: crate::SurfacePatch,
+        /// Desplazamiento [dx, dy, dz] de cada punto de `surface`.
+        offsets: Vec<[f32; 3]>,
+    },
     /// Asigna un material de la escena a las caras.
     Material {
         name: String,
@@ -787,6 +796,7 @@ impl Op {
             Op::Paint { .. } => "paint",
             Op::Ao { .. } => "ao",
             Op::Shade { .. } => "shade",
+            Op::Sculpt { .. } => "sculpt",
             Op::Material { .. } => "material",
         }
     }
@@ -903,9 +913,20 @@ impl Op {
                 .any(|s| s.material.as_deref() == Some(material))
     }
 
-    /// Una línea JSON compacta para mostrar la operación.
+    /// Una línea JSON compacta para mostrar la operación (lo esculpido, resumido).
     pub fn to_line(&self) -> String {
-        serde_json::to_string(self).unwrap_or_default()
+        match self {
+            Op::Sculpt { surface, .. } => format!(r#"{{"op":"sculpt","surface":"{}"}}"#, surface.summary()),
+            _ => serde_json::to_string(self).unwrap_or_default(),
+        }
+    }
+
+    /// Comprobaciones propias de la op que no necesitan evaluar la malla.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Op::Sculpt { surface, offsets } => crate::Sculpt::check(surface, offsets),
+            _ => Ok(()),
+        }
     }
 }
 

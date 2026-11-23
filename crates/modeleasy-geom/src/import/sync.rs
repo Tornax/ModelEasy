@@ -138,7 +138,7 @@ fn sync_skeleton(doc: &mut Document, i: usize, builds: &[Arc<Built>], old: &[Str
         None if derived == 0 => {}
         None => {
             o.skeleton =
-                Some(Skeleton { bones, weights: WeightMode::Imported, assign: Vec::new(), constraints: Vec::new() });
+                Some(Skeleton { bones, weights: WeightMode::Imported, assign: Vec::new(), constraints: Vec::new(), paint: None });
         }
         Some(sk) => {
             let names: Vec<String> = bones.iter().map(|b| b.name.clone()).collect();

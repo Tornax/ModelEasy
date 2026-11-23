@@ -71,6 +71,7 @@ pub fn template(name: &str, materials: &[String]) -> Result<Op, String> {
         "delete" => r#"{"op":"delete","select":"top"}"#.into(),
         "tag" => r#"{"op":"tag","name":"nueva"}"#.into(),
         "paint" => r##"{"op":"paint","color":"#4caf50"}"##.into(),
+        "sculpt" => r#"{"op":"sculpt","surface":{"points":[],"triangles":[]},"offsets":[]}"#.into(),
         "material" => serde_json::json!({
             "op": "material",
             "name": materials.first().cloned().unwrap_or_default(),
@@ -1025,6 +1026,14 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             });
             row(ui, "", "sharp: el borde de la selección queda vivo", |ui| w::flag(ui, ed, sharp, "Borde vivo"));
             selection(ui, ed, id.with("select"), select, env);
+        }
+        Op::Sculpt { surface, offsets } => {
+            ui.weak(format!("Lo esculpido a mano: {}. Se edita con el pincel (Esculpir) del inspector.", surface.summary()));
+            if !surface.is_empty() && ui.button("Quitar lo esculpido").clicked() {
+                *surface = modeleasy_core::SurfacePatch::default();
+                offsets.clear();
+                ed.discrete();
+            }
         }
         Op::Material { name, select } => {
             let mut value = Some(name.clone());

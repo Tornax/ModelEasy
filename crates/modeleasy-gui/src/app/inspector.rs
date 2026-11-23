@@ -183,6 +183,7 @@ impl ModelEasyApp {
             self.collision_section(ui, ed, doc, index);
             self.skeleton_section(ui, ed, doc, index);
             self.shape_keys_section(ui, ed, doc, index, &materials);
+            self.brush_section(ui, ed, doc, index);
         }
 
         self.mesh_report(ui, &new_name);
@@ -629,6 +630,7 @@ impl ModelEasyApp {
                                         weights: WeightMode::Heat,
                                         assign: Vec::new(),
                                         constraints: Vec::new(),
+                                        paint: None,
                                     }
                                 });
                                 ed.discrete();

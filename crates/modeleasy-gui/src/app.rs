@@ -1,5 +1,6 @@
 //! Estado de la aplicación y distribución de la ventana.
 
+mod brush;
 mod inspector;
 mod timeline;
 
@@ -230,6 +231,10 @@ pub struct ModelEasyApp {
     key_menu: Option<timeline::KeyRef>,
     /// Nombre en edición de la animación (menú de la línea de tiempo).
     anim_rename: String,
+    /// Pincel del visor: ajustes, trazo en curso y punto bajo el ratón (mundo, normal).
+    brush: brush::BrushSettings,
+    brush_stroke: Option<brush::Stroke>,
+    brush_hover: Option<(glam::DVec3, Vec3)>,
 }
 
 impl ModelEasyApp {
@@ -294,6 +299,9 @@ impl ModelEasyApp {
             key_drag: None,
             key_menu: None,
             anim_rename: String::new(),
+            brush: brush::BrushSettings::default(),
+            brush_stroke: None,
+            brush_hover: None,
         };
         if let Some(path) = path {
             app.open(path);
@@ -327,6 +335,14 @@ impl ModelEasyApp {
             }
             if let Some(mode) = crate::screenshot::gizmo_mode() {
                 app.gizmo_mode = mode;
+            }
+            if let Some(mode) = crate::screenshot::brush() {
+                app.brush.active = true;
+                app.brush.mode = match mode.as_str() {
+                    "weights" => brush::Mode::Weights,
+                    "cage" => brush::Mode::Cage,
+                    _ => brush::Mode::Sculpt,
+                };
             }
         } else {
             app.status = "Arrastra una escena .json a la ventana para abrirla".into();
@@ -366,7 +382,11 @@ impl ModelEasyApp {
 
     /// Encarga la evaluación de la escena si cambió y recoge lo terminado.
     fn sync_scene(&mut self, frame: &eframe::Frame) {
-        let view = crate::geometry::ViewOptions { lod: self.lod_view, collision: self.show_collision };
+        let view = crate::geometry::ViewOptions {
+            lod: self.lod_view,
+            collision: self.show_collision,
+            weights: self.brush_view(),
+        };
         // La animación elegida puede haber desaparecido de la escena.
         if self.anim.as_ref().is_some_and(|a| self.file.doc.as_ref().is_none_or(|d| d.animation(a).is_none())) {
             self.anim = None;
@@ -718,6 +738,8 @@ impl ModelEasyApp {
         if !self.lines_dirty {
             return;
         }
+        let mut cage = Vec::new();
+        self.cage_lines(&mut cage);
         let (Some(rs), Some(vp)) = (frame.wgpu_render_state(), &mut self.viewport) else {
             return;
         };
@@ -737,6 +759,7 @@ impl ModelEasyApp {
         if let Some((_, edges)) = &self.highlight {
             highlight_lines(edges, &mut overlay);
         }
+        overlay.extend(cage);
         vp.set_overlay(rs, &overlay);
     }
 
@@ -1022,7 +1045,8 @@ impl ModelEasyApp {
         let radius = self.geometry.bbox().map_or(1.0, |(lo, hi)| {
             (hi - lo).length() * 0.5 + lo.abs().max(hi.abs()).length()
         });
-        let gizmo_active = self.gizmo_input(ui, &response, rect, radius);
+        let brushing = self.brush_input(ui, &response, rect, radius);
+        let gizmo_active = brushing || (self.brush_target().is_none() && self.gizmo_input(ui, &response, rect, radius));
 
         // Cámara: botón izquierdo gira, derecho/central (o Mayús+izquierdo) desplaza, rueda acerca.
         let shift = ui.input(|i| i.modifiers.shift);
@@ -1103,7 +1127,10 @@ impl ModelEasyApp {
         }
 
         self.paint_bones(ui, rect, radius);
-        self.paint_gizmo(ui, rect, radius);
+        if self.brush_target().is_none() {
+            self.paint_gizmo(ui, rect, radius);
+        }
+        self.paint_brush(ui, rect, radius);
         self.overlays(ui, rect);
     }
 
