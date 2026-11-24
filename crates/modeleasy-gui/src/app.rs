@@ -237,6 +237,8 @@ pub struct ModelEasyApp {
     brush: brush::BrushSettings,
     brush_stroke: Option<brush::Stroke>,
     brush_hover: Option<(glam::DVec3, Vec3)>,
+    /// Diálogo «Abrir…» del sistema en curso.
+    open_dialog: crate::open::OpenDialog,
 }
 
 impl ModelEasyApp {
@@ -305,6 +307,7 @@ impl ModelEasyApp {
             brush: brush::BrushSettings::default(),
             brush_stroke: None,
             brush_hover: None,
+            open_dialog: Default::default(),
         };
         if let Some(path) = path {
             app.open(path);
@@ -352,7 +355,7 @@ impl ModelEasyApp {
                 };
             }
         } else {
-            app.status = "Arrastra una escena .json a la ventana para abrirla".into();
+            app.status = "Abre una escena con «Abrir…» (Ctrl+O) o arrastra un .json a la ventana".into();
         }
         app
     }
@@ -383,7 +386,10 @@ impl ModelEasyApp {
         self.pending_frame = true;
         self.status = match &self.file.load_error {
             Some(e) => e.clone(),
-            None => format!("Abierto {}", path.display()),
+            None => {
+                crate::open::remember(&path);
+                format!("Abierto {}", path.display())
+            }
         };
     }
 
@@ -630,6 +636,9 @@ impl ModelEasyApp {
         if pressed(Key::Home, none) {
             self.frame_all();
         }
+        if pressed(Key::O, ctrl) {
+            self.open_dialog(ctx);
+        }
         for (key, front, back) in [
             (Key::Num1, Preset::Front, Preset::Back),
             (Key::Num3, Preset::Right, Preset::Left),
@@ -772,8 +781,21 @@ impl ModelEasyApp {
 
     // ---- Paneles ---------------------------------------------------------------
 
+    /// Pide una escena con el diálogo del sistema, en la carpeta de la actual.
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let dir = self.file.path.as_deref().and_then(|p| p.parent()).map(PathBuf::from);
+        self.open_dialog.start(ctx, dir);
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!self.open_dialog.busy(), egui::Button::new("Abrir…"))
+                .on_hover_text("Abrir una escena .json (Ctrl+O)")
+                .clicked()
+            {
+                self.open_dialog(&ui.ctx().clone());
+            }
             let mut name = RichText::new(self.file.file_name()).strong();
             if self.file.is_dirty() {
                 name = RichText::new(format!("{} •", self.file.file_name())).strong();
@@ -1346,7 +1368,7 @@ impl ModelEasyApp {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Arrastra aquí una escena .json\no ábrela con: modeleasy-gui escena.json",
+                "Abre una escena con «Abrir…» (Ctrl+O)\no arrastra aquí un archivo .json",
                 egui::FontId::proportional(18.0),
                 Color32::from_gray(170),
             );
@@ -1441,6 +1463,11 @@ impl eframe::App for ModelEasyApp {
             ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
         {
             self.open(path);
+        }
+        match self.open_dialog.poll() {
+            Some(Some(path)) => self.open(path),
+            Some(None) => self.status = "No se abrió ninguna escena".into(),
+            None => {}
         }
         if let Some(msg) = self.file.poll() {
             self.status = msg;

@@ -1,17 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: los campos como nodos. Junto a cada campo del
-inspector, «Nodos» abre una ventana con su árbol (`field::Tree`) como grafo:
-números dentro de las entradas, cables con el color del tipo y menús para
-cambiar, envolver o quitar nodos; cada cambio reescribe el texto. Con esto y
-las máscaras pintadas se cierra la fase 8.
+**2026-11-24.** Última tarea: lanzador de escritorio. `scripts/install.sh`
+instala la interfaz y la CLI en `~/.local/bin` con un `.desktop` e icono
+(`assets/`); la interfaz tiene «Abrir…» (Ctrl+O, diálogo del portal con `rfd`)
+y sin argumento reabre la última escena.
 
 **Siguiente:** Pendiente ya no tiene tareas abiertas: hay que decidir con el
 usuario la próxima fase (p. ej. vista previa de valores en los nodos).
-
-El historial de cada sesión está en `git log` (el primer commit conserva el
-diario completo que había aquí).
 
 ## Hecho
 - **Fase 0, cimientos:** escena JSON v1, malla de n-gonos con etiquetas y
@@ -78,6 +74,8 @@ diario completo que había aquí).
   `brush` `edit: mask`) y vista de máscaras en el visor.
 - **Fase 8, campos como nodos:** ventana de nodos de cada campo en la
   interfaz (`field_nodes.rs`) sobre `field::Tree`.
+- **Escritorio:** lanzador e icono (`scripts/install.sh`), «Abrir…» y última
+  escena en la interfaz.
 
 ## Pendiente
 
@@ -106,7 +104,9 @@ diario completo que había aquí).
   tobillo del pantalón hacia el zapato; hay que exigir el mismo hueso más
   cercano.
 - Dependencias en Rust puro: no hay cmake en esta máquina (manifold-rust, LSCM
-  propio en vez de xatlas, crate `exr`).
+  propio en vez de xatlas, crate `exr`). El diálogo «Abrir…» usa `rfd` solo con
+  `xdg-portal` (carga libdbus al ejecutar, sin gtk); no asociar el `.desktop` a
+  `application/json`: sin otra aplicación GNOME lo hace la de todos los JSON.
 - Caras agujereadas de `boolean`: refinarlas (`max_aspect`, Ruppert) para que
   no salieran polígonos alargados obligaba a partir el borde y meter vértices
   alineados en las caras vecinas; se quitó al guardar los agujeros en la cara.

@@ -57,7 +57,7 @@ $B library examples -o assets.png                # assets de una carpeta (medida
 $B import salon.json -i examples/biblioteca/muebles.json --object silla   # un objeto de otra escena
 $B render examples/comedor.json --views perspective   # mesa, banco y mesita del plugin examples/plugins/mesa.json
 $B plugins examples/comedor.json                 # plugins que ve la escena, con sus parámetros
-target/release/modeleasy-gui examples/casa.json  # visor en vivo (también se puede arrastrar un .json)
+target/release/modeleasy-gui examples/casa.json  # visor en vivo (también «Abrir…» o arrastrar un .json)
 cargo test
 ```
 
@@ -65,6 +65,13 @@ La compilación va a `~/.cache/modeleasy-target` (ver `.cargo/config.toml`)
 porque la ruta del proyecto tiene espacios y algunas herramientas nativas no los
 admiten; `target` es un enlace simbólico. Todas las dependencias son Rust puro
 (no hace falta cmake ni un compilador de C++).
+
+**En el menú de aplicaciones.** `sh scripts/install.sh` compila y copia
+`modeleasy` y `modeleasy-gui` a `~/.local/bin`, y añade el lanzador
+«ModelEasy» con su icono (`assets/`) para GNOME y otros escritorios
+(`--desinstalar` lo quita). Sin argumento, la interfaz reabre la última escena
+(`~/.local/state/modeleasy/ultima-escena`); «Abrir…» (`Ctrl+O`) abre otra con
+el diálogo de archivos del sistema.
 
 ## Convenciones
 
