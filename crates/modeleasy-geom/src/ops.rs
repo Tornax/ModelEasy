@@ -162,6 +162,29 @@ pub fn translate(
     transform_selection(mesh, mask, |_, w| DMat4::from_translation(d * w), None, falloff, weight)
 }
 
+/// Mueve los vértices de las caras seleccionadas según el campo `by`: un
+/// número, a lo largo de la normal del vértice; un vector, tal cual.
+pub fn displace(mesh: &mut Mesh, mask: &[bool], by: &modeleasy_core::Field) -> Result<(), String> {
+    use modeleasy_core::field::Value;
+    let prog = crate::field::compile(mesh, by, "by", &[])?;
+    let moved = selected_vertices(mesh, mask);
+    let values = crate::field::vertex_values(mesh, &prog);
+    let normals = match prog.kind() {
+        modeleasy_core::field::Kind::Number => vertex_normals(mesh),
+        modeleasy_core::field::Kind::Vector => Vec::new(),
+    };
+    for (v, value) in values.into_iter().enumerate() {
+        if !moved[v] {
+            continue;
+        }
+        mesh.positions[v] += match value {
+            Value::Number(d) => normals[v] * d,
+            Value::Vector(d) => d,
+        };
+    }
+    Ok(())
+}
+
 pub fn rotate(
     mesh: &mut Mesh,
     mask: &[bool],
@@ -1137,6 +1160,7 @@ fn hash01(p: DVec3) -> f64 {
 
 /// Pinta las esquinas de las caras: `color` (sRGB), o un degradado hasta `to`
 /// a lo largo de `axis` en la caja de la selección.
+#[allow(clippy::too_many_arguments)]
 pub fn paint(
     mesh: &mut Mesh,
     mask: &[bool],
@@ -1144,10 +1168,22 @@ pub fn paint(
     to: Option<modeleasy_core::Color>,
     axis: usize,
     jitter: f64,
+    field: Option<&modeleasy_core::Field>,
 ) -> Result<(), String> {
     if !(0.0..=1.0).contains(&jitter) {
         return Err("jitter va de 0 a 1".into());
     }
+    use modeleasy_core::field::{Kind, Value};
+    let values = match field {
+        Some(f) => {
+            let prog = crate::field::compile(mesh, f, "field", &[])?;
+            if prog.kind() == Kind::Vector && to.is_some() {
+                return Err("field da un color (vector): no lleva to (usa un número para mezclar de color a to)".into());
+            }
+            Some(crate::field::corner_values(mesh, &prog, mask))
+        }
+        None => None,
+    };
     let verts = selected_vertices(mesh, mask);
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     for (v, used) in verts.iter().enumerate() {
@@ -1164,16 +1200,27 @@ pub fn paint(
         let k = 1.0 + jitter * (hash01(mesh.face_center(f)) * 2.0 - 1.0);
         let colors = mesh.faces[f]
             .all_verts()
-            .map(|v| {
+            .enumerate()
+            .map(|(c, v)| {
+                let at = values.as_ref().map(|vals| vals[f][c]);
                 // El degradado se mezcla en sRGB, que es como se perciben los colores.
-                let srgb = match to {
-                    Some(end) => {
-                        let t = ((mesh.positions[v as usize][axis] - lo) / span) as f32;
+                let srgb = match (to, at) {
+                    (Some(end), _) => {
+                        let t = match at {
+                            Some(x) => x.number().clamp(0.0, 1.0) as f32,
+                            None => ((mesh.positions[v as usize][axis] - lo) / span) as f32,
+                        };
                         modeleasy_core::Color([0, 1, 2].map(|i| color.0[i] + (end.0[i] - color.0[i]) * t))
                     }
-                    None => color,
+                    _ => color,
                 };
-                let [r, g, b] = srgb.linear().map(|c| (c * k as f32).clamp(0.0, 1.0));
+                let tint = match (to, at) {
+                    (None, Some(Value::Number(x))) => [x as f32; 3],
+                    (None, Some(Value::Vector(c))) => [c.x as f32, c.y as f32, c.z as f32],
+                    _ => [1.0; 3],
+                };
+                let lin = srgb.linear();
+                let [r, g, b] = [0, 1, 2].map(|i| (lin[i] * tint[i] * k as f32).clamp(0.0, 1.0));
                 [r, g, b, 1.0]
             })
             .collect();
@@ -1196,7 +1243,11 @@ pub fn mask(
     to: Option<f64>,
     axis: usize,
     falloff: Option<f64>,
+    field: Option<&modeleasy_core::Field>,
 ) -> Result<(), String> {
+    if field.is_some() && to.is_some() {
+        return Err("usa field o to, no los dos".into());
+    }
     for (field, x) in [("value", Some(value)), ("to", to)] {
         if x.is_some_and(|x| !(0.0..=1.0).contains(&x)) {
             return Err(format!("{field} va de 0 a 1"));
@@ -1222,6 +1273,15 @@ pub fn mask(
         None => value,
     };
     let weights = falloff.map(|r| falloff_weights(mesh, &verts, r));
+    // El campo en las esquinas que se escriben (con falloff, también alrededor).
+    let values = match field {
+        Some(f) => {
+            let prog = crate::field::compile(mesh, f, "field", &[modeleasy_core::field::Kind::Number])?;
+            let faces: Vec<bool> = if weights.is_some() { vec![true; mesh.faces.len()] } else { selected.to_vec() };
+            Some(crate::field::corner_values(mesh, &prog, &faces))
+        }
+        None => None,
+    };
     for f in 0..mesh.faces.len() {
         let face = &mesh.faces[f];
         let corners = face.corner_verts();
@@ -1233,12 +1293,16 @@ pub fn mask(
         if w.iter().all(|w| *w <= 0.0) {
             continue;
         }
-        let mut values = face.masks().map_or_else(|| vec![[0.0; crate::attrs::MAX_MASKS]; corners.len()], <[_]>::to_vec);
-        for ((m, &v), w) in values.iter_mut().zip(&corners).zip(&w) {
+        let mut stored = face.masks().map_or_else(|| vec![[0.0; crate::attrs::MAX_MASKS]; corners.len()], <[_]>::to_vec);
+        for (c, ((m, &v), w)) in stored.iter_mut().zip(&corners).zip(&w).enumerate() {
             let old = m[channel] as f64;
-            m[channel] = (old + (target(mesh.positions[v as usize]) - old) * w) as f32;
+            let goal = match &values {
+                Some(vals) => value * vals[f][c].number().clamp(0.0, 1.0),
+                None => target(mesh.positions[v as usize]),
+            };
+            m[channel] = (old + (goal - old) * w) as f32;
         }
-        mesh.faces[f].mask = values;
+        mesh.faces[f].mask = stored;
     }
     Ok(())
 }

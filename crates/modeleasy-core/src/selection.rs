@@ -8,6 +8,8 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::Field;
+
 /// Ángulo máximo por defecto entre la normal de una cara y la pedida.
 pub const DEFAULT_ANGLE: f64 = 30.0;
 
@@ -30,6 +32,8 @@ struct SelectionRepr {
     material: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mask: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    field: Option<Field>,
 }
 
 /// Qué caras afecta una operación. Vacía = todas.
@@ -52,6 +56,9 @@ pub struct Selection {
     pub material: Option<String>,
     /// Caras en las que esta máscara (op mask) vale de media 0.5 o más.
     pub mask: Option<String>,
+    /// Caras en las que este campo (op_doc fields, en el centro de la cara)
+    /// vale 0.5 o más.
+    pub field: Option<Field>,
 }
 
 impl Selection {
@@ -80,6 +87,7 @@ impl Selection {
             max: self.max,
             material: self.material.clone(),
             mask: self.mask.clone(),
+            field: self.field.clone(),
         }
     }
 
@@ -93,6 +101,7 @@ impl Selection {
             max: r.max,
             material: r.material,
             mask: r.mask,
+            field: r.field,
         }
     }
 }
@@ -133,7 +142,7 @@ impl JsonSchema for Selection {
             "type": ["string", "object"],
             "description": "Caras a las que afecta: una etiqueta (\"top\") o {tags: [cualquiera de], not_tags, \
                 normal: [x,y,z], angle: 30 (grados de tolerancia con normal), min: [x,y,z], max: [x,y,z] \
-                (caja que contiene el centro de la cara; null deja libre un eje), material, mask (≥ 0.5)}. \
+                (caja que contiene el centro de la cara; null deja libre un eje), material, mask y field (≥ 0.5)}. \
                 Todas las condiciones a la vez; vacía = todas las caras.",
             "properties": {
                 "tags": {"type": "array", "items": {"type": "string"}},
@@ -143,7 +152,8 @@ impl JsonSchema for Selection {
                 "min": {"type": "array", "items": {"type": ["number", "null"]}},
                 "max": {"type": "array", "items": {"type": ["number", "null"]}},
                 "material": {"type": "string"},
-                "mask": {"type": "string"}
+                "mask": {"type": "string"},
+                "field": {"type": ["string", "number"]}
             }
         })
     }

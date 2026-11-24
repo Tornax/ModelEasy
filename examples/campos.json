@@ -1,0 +1,34 @@
+{
+  "format": 1,
+  "name": "campos",
+  "environment": {"preset": "sky", "rotation": 140, "background": true},
+  "cameras": [{"name": "isla", "position": [7.2, 4.6, 8.6], "target": [0, 0.1, 0], "fov": 40}],
+  "materials": [
+    {"name": "tierra", "color": "#ffffff", "roughness": 0.95},
+    {"name": "roca", "color": "#8d8a84", "roughness": 0.85},
+    {"name": "hierba", "color": "#5b8f3a", "roughness": 0.8}
+  ],
+  "objects": [
+    {"name": "isla", "material": "tierra", "ops": [
+      {"op": "cube", "size": [6, 0.6, 6], "center": [0, -0.3, 0], "segments": [40, 1, 40]},
+      {"op": "displace", "select": "top",
+       "by": "vec(0, 0.9 * smoothstep(2.9, 0.6, length(vec(p.x, 0, p.z))) * (0.75 + 0.35 * fbm(p * 0.6, 4)), 0)"},
+      {"op": "mask", "name": "musgo",
+       "field": "smoothstep(0.8, 0.95, n.y) * smoothstep(-0.15, 0.25, fbm(p * 1.2 + 4, 3))"},
+      {"op": "paint", "color": "#8c6a48", "to": "#557a35", "field": "mask('musgo')"},
+      {"op": "scatter", "object": "mata", "density": 7, "seed": 1, "tag": "hierba", "select": "top",
+       "weight": "mask('musgo')", "rotation": "360 * random(p)", "scale": "0.6 + 0.8 * random(p + 3)"},
+      {"op": "scatter", "object": "piedra", "density": 0.8, "seed": 2, "spacing": 0.3, "tag": "piedras",
+       "select": {"tags": ["top"], "field": "p.y > 0.1"}, "weight": "1 - mask('musgo')",
+       "rotation": "vec(0, 360 * random(p), 0)", "scale": "vec(1, 0.7, 1) * (0.6 + 0.9 * random(p + 7))"}
+    ]},
+    {"name": "mata", "material": "hierba", "visible": false, "position": [5, 0, 0], "ops": [
+      {"op": "cylinder", "radius": 0.035, "radius_top": 0, "height": 0.22, "segments": 5, "center": [0, 0.1, 0]},
+      {"op": "cylinder", "radius": 0.03, "radius_top": 0, "height": 0.16, "segments": 5, "center": [0.04, 0.07, 0.02], "rotation": [0, 0, -20]}
+    ]},
+    {"name": "piedra", "material": "roca", "visible": false, "position": [-5, 0, 0], "ops": [
+      {"op": "sphere", "radius": 0.14, "segments": 12, "rings": 7, "center": [0, 0.05, 0]},
+      {"op": "displace", "by": "0.035 * noise(p * 9)"}
+    ]}
+  ]
+}

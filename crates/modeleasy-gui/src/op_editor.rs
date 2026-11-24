@@ -7,7 +7,7 @@
 use std::sync::OnceLock;
 
 use eframe::egui::{self, Id, Ui};
-use modeleasy_core::{Axis, BoolOp, Keep, LoftSection, OnConflict, Op, Selection, UvMode, WidthMode};
+use modeleasy_core::{Align, Axis, BoolOp, Keep, LoftSection, OnConflict, Op, Selection, UvMode, WidthMode};
 
 use crate::widgets::{self as w, row, Ed};
 
@@ -42,7 +42,7 @@ pub fn info(name: &str) -> Option<&'static OpInfo> {
 }
 
 /// Una op nueva con valores de partida razonables.
-pub fn template(name: &str, materials: &[String]) -> Result<Op, String> {
+pub fn template(name: &str, materials: &[String], objects: &[String]) -> Result<Op, String> {
     let json = match name {
         "prism" => {
             r#"{"op":"prism","points":[[-0.5,-0.5],[0.5,-0.5],[0.5,0.5],[-0.5,0.5]]}"#.into()
@@ -72,6 +72,14 @@ pub fn template(name: &str, materials: &[String]) -> Result<Op, String> {
         "tag" => r#"{"op":"tag","name":"nueva"}"#.into(),
         "mask" => r#"{"op":"mask","name":"mascara"}"#.into(),
         "paint" => r##"{"op":"paint","color":"#4caf50"}"##.into(),
+        "displace" => r#"{"op":"displace","by":"0.05 * fbm(p * 4)"}"#.into(),
+        "scatter" => serde_json::json!({
+            "op": "scatter",
+            "object": objects.first().cloned().unwrap_or_default(),
+            "count": 20,
+            "rotation": "360 * random(p)",
+        })
+        .to_string(),
         "sculpt" => r#"{"op":"sculpt","surface":{"points":[],"triangles":[]},"offsets":[]}"#.into(),
         "material" => serde_json::json!({
             "op": "material",
@@ -841,6 +849,39 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             });
             selection(ui, ed, id.with("select"), select, env);
         }
+        Op::Scatter { object, count, density, weight, spacing, seed, align, rotation, scale, tag, select } => {
+            let mut value = Some(object.clone());
+            row(ui, "Objeto", "object: su malla (sus ops, sin su transformación) se copia en cada punto; ocúltalo", |ui| {
+                w::choose(ui, ed, id.with("object"), &mut value, env.objects, None)
+            });
+            if let Some(v) = value {
+                *object = v;
+            }
+            row(ui, "Puntos", "count: puntos al azar que se prueban", |ui| {
+                w::optional(ui, ed, count, 20, |ui, ed, n| w::count(ui, ed, "count", n, 1))
+            });
+            row(ui, "Densidad", "density: puntos por metro cuadrado (en vez de count)", |ui| {
+                w::optional(ui, ed, density, 10.0, |ui, ed, d| w::number_in(ui, ed, "density", d, 0.1, 0.001..=100000.0))
+            });
+            row(ui, "Peso", "weight (op_doc fields): probabilidad de 0 a 1 de que quede una copia en cada punto", |ui| {
+                w::opt_field(ui, ed, id.with("weight"), weight, "todos")
+            });
+            row(ui, "Separación", "spacing: distancia mínima entre copias, en metros", |ui| {
+                w::number_in(ui, ed, "spacing", spacing, 0.005, 0.0..=1000.0)
+            });
+            row(ui, "Semilla", "seed: otro número, otro reparto", |ui| w::integer(ui, ed, "seed", seed, 0));
+            row(ui, "Orientar", "align: hacia dónde mira el +Y de cada copia", |ui| {
+                w::choose_enum(ui, ed, id.with("align"), align, &[(Align::Normal, "normal"), (Align::Up, "arriba")])
+            });
+            row(ui, "Giro", "rotation (op_doc fields): grados; un número gira sobre el +Y de la copia, un vector es X→Y→Z", |ui| {
+                w::opt_field(ui, ed, id.with("rotation"), rotation, "0")
+            });
+            row(ui, "Escala", "scale (op_doc fields): un número escala la copia entera; un vector, cada eje", |ui| {
+                w::opt_field(ui, ed, id.with("scale"), scale, "1")
+            });
+            tag_row(ui, ed, id.with("tag"), "Etiqueta", "tag: para las caras de las copias", tag);
+            selection(ui, ed, id.with("select"), select, env);
+        }
         Op::Solidify { thickness } => {
             row(ui, "Grosor", "thickness: hacia dentro", |ui| {
                 w::number(ui, ed, "thickness", thickness, 0.002)
@@ -859,6 +900,12 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 w::number_in(ui, ed, "factor", factor, 0.01, 0.0..=1.0)
             });
             mask_row(ui, ed, id, mask);
+            selection(ui, ed, id.with("select"), select, env);
+        }
+        Op::Displace { by, select } => {
+            row(ui, "Desplazar", "by (op_doc fields): un número mueve cada vértice por su normal; un vector, en los ejes del objeto", |ui| {
+                w::field(ui, ed, id.with("by"), by, "0.05 * fbm(p * 4)")
+            });
             selection(ui, ed, id.with("select"), select, env);
         }
         Op::Simplify {
@@ -982,6 +1029,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             to,
             axis,
             jitter,
+            field,
             select,
         } => {
             row(ui, "Color", "color: multiplica al del material", |ui| {
@@ -990,7 +1038,10 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             row(ui, "Hasta", "to: degradado hasta este color a lo largo del eje", |ui| {
                 w::optional(ui, ed, to, *color, |ui, ed, c| w::color(ui, ed, "to", c))
             });
-            if to.is_some() {
+            row(ui, "Campo", "field (op_doc fields): con to, un número de 0 a 1 que mezcla los dos colores; sin to, multiplica el color (un número o un vector RGB lineal)", |ui| {
+                w::opt_field(ui, ed, id.with("field"), field, "ninguno")
+            });
+            if to.is_some() && field.is_none() {
                 row(ui, "Eje", "axis del degradado", |ui| {
                     w::choose_enum(
                         ui,
@@ -1049,16 +1100,21 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 ed.discrete();
             }
         }
-        Op::Mask { name, value, to, axis, falloff, select } => {
+        Op::Mask { name, value, to, axis, falloff, field, select } => {
             row(ui, "Máscara", "name: hasta 4 por objeto", |ui| {
                 w::text(ui, ed, id.with("name"), name, "nombre")
             });
             row(ui, "Valor", "value: de 0 a 1 (0 borra)", |ui| {
                 w::number_in(ui, ed, "value", value, 0.01, 0.0..=1.0)
             });
-            row(ui, "Hasta", "to: degradado hasta este valor a lo largo del eje", |ui| {
-                w::optional(ui, ed, to, 0.0, |ui, ed, t| w::number_in(ui, ed, "to", t, 0.01, 0.0..=1.0))
+            row(ui, "Campo", "field (op_doc fields): valor de 0 a 1 en cada esquina, por value (en vez de to)", |ui| {
+                w::opt_field(ui, ed, id.with("field"), field, "ninguno")
             });
+            if field.is_none() {
+                row(ui, "Hasta", "to: degradado hasta este valor a lo largo del eje", |ui| {
+                    w::optional(ui, ed, to, 0.0, |ui, ed, t| w::number_in(ui, ed, "to", t, 0.01, 0.0..=1.0))
+                });
+            }
             if to.is_some() {
                 row(ui, "Eje", "axis del degradado", |ui| {
                     w::choose_enum(ui, ed, id.with("axis"), axis, &[(Axis::X, "X"), (Axis::Y, "Y"), (Axis::Z, "Z")])
@@ -1167,6 +1223,9 @@ fn selection(ui: &mut Ui, ed: &mut Ed, id: Id, sel: &mut Selection, env: &OpEnv)
                 row(ui, "Máscara", "mask: caras en las que esta máscara (op mask) vale 0.5 o más", |ui| {
                     w::opt_text(ui, ed, id.with("mask"), &mut sel.mask, "ninguna")
                 });
+                row(ui, "Campo", "field (op_doc fields): caras en las que vale 0.5 o más en su centro (n.y > 0.7, random(p) < 0.3)", |ui| {
+                    w::opt_field(ui, ed, id.with("field"), &mut sel.field, "ninguno")
+                });
             });
         });
 }
@@ -1191,7 +1250,7 @@ mod tests {
         assert!(!info("translate").unwrap().primitive);
         assert!(!info("bisect").unwrap().primitive);
         for i in catalog() {
-            let op = template(&i.name, &["madera".into()]).unwrap();
+            let op = template(&i.name, &["madera".into()], &["otro".into()]).unwrap();
             assert_eq!(op.name(), i.name);
             assert!(!i.doc.is_empty(), "{} sin descripción", i.name);
         }
@@ -1203,7 +1262,7 @@ mod tests {
     fn drawing_without_input_changes_nothing() {
         let mut ops: Vec<Op> = catalog()
             .iter()
-            .map(|i| template(&i.name, &["madera".into()]).unwrap())
+            .map(|i| template(&i.name, &["madera".into()], &["otro".into()]).unwrap())
             .collect();
         ops.push(
             serde_json::from_str(
@@ -1248,7 +1307,7 @@ mod tests {
             // import necesita un archivo (sus tests están en modeleasy-geom).
             .filter(|i| i.primitive && i.name != "plane" && i.name != "import")
         {
-            let op = template(&i.name, &[]).unwrap();
+            let op = template(&i.name, &[], &[]).unwrap();
             let mesh = modeleasy_geom::eval::evaluate_ops(&[op]).unwrap();
             let r = modeleasy_geom::analyze(&mesh);
             assert!(r.issues().is_empty(), "{}: {:?}", i.name, r.issues());

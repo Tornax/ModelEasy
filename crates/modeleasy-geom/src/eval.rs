@@ -39,19 +39,39 @@ fn place(
     Ok(())
 }
 
-/// Da la malla de otro objeto (herramienta de boolean con object) ya colocada
-/// en el espacio local del objeto que se evalúa.
-pub type Tools<'a> = &'a dyn Fn(&str) -> Result<Mesh, String>;
-
-/// Clave en la caché (`crate::cache`) de la malla de otro objeto colocada
-/// como la da `Tools`; None si no se sabe (la op no se guarda).
-pub type ToolKeys<'a> = &'a dyn Fn(&str) -> Option<Key>;
-
-fn no_tools(name: &str) -> Result<Mesh, String> {
-    Err(format!("boolean con object '{name}' necesita la escena entera"))
+/// En qué espacio da `Tools` la malla de otro objeto.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolSpace {
+    /// Colocada en el espacio local del objeto que se evalúa (boolean, ao).
+    Placed,
+    /// En el suyo, sin su transformación, y con su material en las caras
+    /// que no tienen uno (las copias de scatter).
+    Own,
 }
 
-fn no_keys(_: &str) -> Option<Key> {
+impl ToolSpace {
+    /// El espacio en que lee `op` los objetos de `Op::object_refs`.
+    pub fn of(op: &Op) -> ToolSpace {
+        match op {
+            Op::Scatter { .. } => ToolSpace::Own,
+            _ => ToolSpace::Placed,
+        }
+    }
+}
+
+/// Da la malla de otro objeto (herramienta de boolean con object, copias de
+/// scatter) en el espacio pedido.
+pub type Tools<'a> = &'a dyn Fn(&str, ToolSpace) -> Result<Mesh, String>;
+
+/// Clave en la caché (`crate::cache`) de la malla de otro objeto como la da
+/// `Tools`; None si no se sabe (la op no se guarda).
+pub type ToolKeys<'a> = &'a dyn Fn(&str, ToolSpace) -> Option<Key>;
+
+fn no_tools(name: &str, _: ToolSpace) -> Result<Mesh, String> {
+    Err(format!("la op con object '{name}' necesita la escena entera"))
+}
+
+fn no_keys(_: &str, _: ToolSpace) -> Option<Key> {
     None
 }
 
@@ -250,7 +270,7 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
                         return Err("usa object o select, no los dos".into());
                     }
                     require_geometry(mesh)?;
-                    let tool = tools(name)?;
+                    let tool = tools(name, ToolSpace::Placed)?;
                     if tool.is_empty() {
                         return Err(format!("'{name}' no tiene malla"));
                     }
@@ -270,6 +290,22 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             let mask = select_required(mesh, select)?;
             ops::array(mesh, &mask, *count, *offset, *rotation, *pivot, *merge)
         }
+        Op::Scatter { object, count, density, weight, spacing, seed, align, rotation, scale, tag, select } => {
+            let mask = select_required(mesh, select)?;
+            let source = tools(object, ToolSpace::Own)?;
+            let params = crate::scatter::Params {
+                count: *count,
+                density: *density,
+                weight: weight.as_ref(),
+                spacing: *spacing,
+                seed: *seed,
+                align: *align,
+                rotation: rotation.as_ref(),
+                scale: scale.as_ref(),
+                tag: tag.as_deref(),
+            };
+            crate::scatter::scatter(mesh, &mask, &source, &params).map(|_| ())
+        }
         Op::Solidify { thickness } => {
             require_geometry(mesh)?;
             ops::solidify(mesh, *thickness)
@@ -278,6 +314,10 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             let mask = select_required(mesh, select)?;
             let weight = weight.as_deref().map(|m| vertex_mask(mesh, m)).transpose()?;
             ops::smooth(mesh, &mask, *iterations, *factor, weight.as_deref())
+        }
+        Op::Displace { by, select } => {
+            let mask = select_required(mesh, select)?;
+            ops::displace(mesh, &mask, by)
         }
         Op::Simplify { ratio, triangles, error, attributes, select } => {
             require_geometry(mesh)?;
@@ -325,15 +365,15 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
                 crate::uv::project(mesh, &mask, opts)
             }
         }
-        Op::Paint { color, to, axis, jitter, select } => {
+        Op::Paint { color, to, axis, jitter, field, select } => {
             let mask = select_required(mesh, select)?;
-            ops::paint(mesh, &mask, *color, *to, axis.index(), *jitter)
+            ops::paint(mesh, &mask, *color, *to, axis.index(), *jitter, field.as_ref())
         }
         Op::Ao { distance, samples, strength, objects, texture, select } => {
             let mask = select_required(mesh, select)?;
             let mut others = Mesh::new();
             for name in objects {
-                others.append(&tools(name)?);
+                others.append(&tools(name, ToolSpace::Placed)?);
             }
             if *texture {
                 // Se hornea con el objeto (`Object::baking`): aquí solo se comprueba.
@@ -350,12 +390,12 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             ops::material(mesh, &mask, name);
             Ok(())
         }
-        Op::Mask { name, value, to, axis, falloff, select } => {
+        Op::Mask { name, value, to, axis, falloff, field, select } => {
             if name.trim().is_empty() {
                 return Err("la máscara necesita un nombre".into());
             }
             let mask = select_required(mesh, select)?;
-            ops::mask(mesh, &mask, name, *value, *to, axis.index(), *falloff)
+            ops::mask(mesh, &mask, name, *value, *to, axis.index(), *falloff, field.as_ref())
         }
         Op::Sculpt { surface, offsets } => {
             crate::surface::sculpt(mesh, surface, offsets);
@@ -431,14 +471,14 @@ fn mesh_source(doc: &Document, i: usize) -> usize {
 /// Llama a `f` con el contexto de las ops del objeto `host`, que evalúa cada
 /// herramienta entera (con la caché, las que no han cambiado salen de ella).
 fn with_scene_context<T>(doc: &Document, host: usize, f: impl FnOnce(Context) -> T) -> T {
-    let tools = |name: &str| -> Result<Mesh, String> {
+    let tools = |name: &str, space: ToolSpace| -> Result<Mesh, String> {
         let j = doc.object_index(name).ok_or_else(|| format!("no existe el objeto '{name}'"))?;
         let mesh = object_mesh(doc, j).map_err(|e| format!("herramienta '{name}': {e}"))?;
-        Ok(tool_in_local(doc, host, j, &mesh))
+        Ok(tool_in(doc, host, j, &mesh, space))
     };
-    let keys = |name: &str| -> Option<Key> {
+    let keys = |name: &str, space: ToolSpace| -> Option<Key> {
         let j = doc.object_index(name)?;
-        Some(placed_key(doc, host, j, object_key(doc, j, 0)?))
+        Some(tool_key(doc, host, j, object_key(doc, j, 0)?, space))
     };
     f(Context { tools: &tools, tool_keys: &keys, base_dir: doc.base_dir.as_deref() })
 }
@@ -464,9 +504,9 @@ fn object_key(doc: &Document, i: usize, depth: usize) -> Option<Key> {
     }
     let i = mesh_source(doc, i);
     let o = &doc.objects[i];
-    let keys = |name: &str| -> Option<Key> {
+    let keys = |name: &str, space: ToolSpace| -> Option<Key> {
         let j = doc.object_index(name)?;
-        Some(placed_key(doc, i, j, object_key(doc, j, depth + 1)?))
+        Some(tool_key(doc, i, j, object_key(doc, j, depth + 1)?, space))
     };
     let ctx = Context { tools: &no_tools, tool_keys: &keys, base_dir: doc.base_dir.as_deref() };
     with_shapes(ops_key(&o.ops, ctx)?, &o.shape_keys)
@@ -480,18 +520,36 @@ fn with_shapes(key: Key, shapes: &[modeleasy_core::ShapeKey]) -> Option<Key> {
     Some(cache::key_of((key, serde_json::to_string(shapes).ok()?)))
 }
 
-/// La clave de la herramienta `tool` (con clave `key`) llevada al espacio de `host`.
-fn placed_key(doc: &Document, host: usize, tool: usize, key: Key) -> Key {
-    let m = doc.world_matrix(host).0.inverse() * doc.world_matrix(tool).0;
-    cache::key_of((key, m.to_cols_array().map(f64::to_bits)))
+/// La clave de la herramienta `tool` (con clave `key`) como la da `tool_in`.
+fn tool_key(doc: &Document, host: usize, tool: usize, key: Key, space: ToolSpace) -> Key {
+    match space {
+        ToolSpace::Placed => {
+            let m = doc.world_matrix(host).0.inverse() * doc.world_matrix(tool).0;
+            cache::key_of((key, m.to_cols_array().map(f64::to_bits)))
+        }
+        ToolSpace::Own => cache::key_of((key, "own", doc.objects[tool].material.clone())),
+    }
 }
 
-/// La malla del objeto `tool` llevada al espacio local del objeto `host`.
-fn tool_in_local(doc: &Document, host: usize, tool: usize, mesh: &Mesh) -> Mesh {
-    let (host_world, _) = doc.world_matrix(host);
-    let (tool_world, _) = doc.world_matrix(tool);
+/// La malla del objeto `tool` para el objeto `host`: llevada a su espacio
+/// local o en el suyo con su material (`ToolSpace`).
+fn tool_in(doc: &Document, host: usize, tool: usize, mesh: &Mesh, space: ToolSpace) -> Mesh {
     let mut out = mesh.clone();
-    out.transform(host_world.inverse() * tool_world);
+    match space {
+        ToolSpace::Placed => {
+            let (host_world, _) = doc.world_matrix(host);
+            let (tool_world, _) = doc.world_matrix(tool);
+            out.transform(host_world.inverse() * tool_world);
+        }
+        ToolSpace::Own => {
+            if let Some(m) = &doc.objects[tool].material {
+                let id = out.material_id(m);
+                for f in out.faces.iter_mut().filter(|f| f.material.is_none()) {
+                    f.material = Some(id);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -500,7 +558,7 @@ fn tool_in_local(doc: &Document, host: usize, tool: usize, mesh: &Mesh) -> Mesh 
 pub fn op_key(prev: Key, op: &Op, ctx: Context) -> Option<Key> {
     let mut parts = vec![serde_json::to_string(op).ok()?];
     for name in op.object_refs() {
-        parts.push(format!("{name}={}", (ctx.tool_keys)(name)?));
+        parts.push(format!("{name}={}", (ctx.tool_keys)(name, ToolSpace::of(op))?));
     }
     if let Op::Import { path, .. } = op {
         let p = crate::import::resolve(ctx.base_dir, path);
@@ -764,16 +822,16 @@ fn evaluate_with(
         if o.instance_of.is_some() {
             continue;
         }
-        let resolve = |name: &str| -> Result<Mesh, String> {
+        let resolve = |name: &str, space: ToolSpace| -> Result<Mesh, String> {
             let j = doc.object_index(name).ok_or_else(|| format!("no existe el objeto '{name}'"))?;
             let mesh = meshes[mesh_source(doc, j)]
                 .as_ref()
                 .ok_or_else(|| format!("la herramienta '{name}' tiene errores"))?;
-            Ok(tool_in_local(doc, i, j, mesh))
+            Ok(tool_in(doc, i, j, mesh, space))
         };
-        let tool_keys = |name: &str| -> Option<Key> {
+        let tool_keys = |name: &str, space: ToolSpace| -> Option<Key> {
             let j = doc.object_index(name)?;
-            Some(placed_key(doc, i, j, keys[mesh_source(doc, j)]?))
+            Some(tool_key(doc, i, j, keys[mesh_source(doc, j)]?, space))
         };
         let ctx = Context { tools: &resolve, tool_keys: &tool_keys, base_dir: doc.base_dir.as_deref() };
         if let Some((mesh, s)) = reusable(i, o) {
@@ -1228,5 +1286,116 @@ mod tests {
         for f in picked {
             assert!(m.face_normal(f).x > 0.99 && (m.face_center(f).x - 0.75).abs() < 1e-9, "{}", m.face_center(f));
         }
+    }
+
+    fn op_list(json: &str) -> Vec<Op> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn displace_moves_along_normals_and_stays_closed() {
+        let sphere = r#"{"op":"sphere","radius":1,"segments":32,"rings":16}"#;
+        let m = evaluate_ops(&op_list(&format!(r#"[{sphere},{{"op":"displace","by":0.1}}]"#))).unwrap();
+        // Las normales de los vértices de la esfera apuntan hacia fuera: radio 1.1.
+        for p in &m.positions {
+            assert!((p.length() - 1.1).abs() < 1e-3, "{}", p.length());
+        }
+        let m = evaluate_ops(&op_list(&format!(r#"[{sphere},{{"op":"displace","by":"0.1 * noise(p * 3)"}}]"#))).unwrap();
+        let r = analyze(&m);
+        assert!(r.issues().is_empty(), "{:?}", r.issues());
+        let radii: Vec<f64> = m.positions.iter().map(|p| p.length()).collect();
+        assert!(radii.iter().any(|r| *r > 1.02) && radii.iter().any(|r| *r < 0.98), "el ruido sube y baja");
+        // Un vector mueve en los ejes del objeto; solo la selección (y sus bordes).
+        let m = evaluate_ops(&op_list(
+            r#"[{"op":"cube","size":[1,1,1],"segments":[2,2,2]},
+                {"op":"displace","by":"vec(0, rel.x * 0.5, 0)","select":"top"}]"#,
+        ))
+        .unwrap();
+        let top = m.positions.iter().filter(|p| p.y > 0.4).map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+        assert!((top - 1.0).abs() < 1e-9, "{top}");
+        assert!(m.positions.iter().filter(|p| p.y < 0.0).all(|p| p.y == -0.5));
+        let err = evaluate_ops(&op_list(r#"[{"op":"cube"},{"op":"displace","by":"noise(p"}]"#)).unwrap_err();
+        assert!(err.contains("op 1 (displace): by: falta ')'"), "{err}");
+    }
+
+    #[test]
+    fn fields_drive_mask_paint_and_select() {
+        let m = evaluate_ops(&op_list(
+            r##"[{"op":"cube","size":[1,2,1],"segments":[1,4,1]},
+                {"op":"mask","name":"alto","field":"rel.y"},
+                {"op":"paint","color":"#000000","to":"#ffffff","field":"mask('alto')"},
+                {"op":"tag","name":"arriba","select":{"field":"n.y > 0.7"}},
+                {"op":"tag","name":"azar","select":{"field":"random(p) < 0.5"}}]"##,
+        ))
+        .unwrap();
+        let ch = m.find_mask("alto").unwrap();
+        for f in &m.faces {
+            for (v, (mask, color)) in f.all_verts().zip(f.masks().unwrap().iter().zip(f.colors().unwrap())) {
+                let rel = m.positions[v as usize].y / 2.0 + 0.5;
+                assert!((mask[ch] as f64 - rel).abs() < 1e-6);
+                // Mezcla en sRGB: el gris de en medio es 0.5 sRGB.
+                let srgb = modeleasy_core::Color([rel as f32; 3]).linear()[0];
+                assert!((color[0] - srgb).abs() < 1e-4, "{} {srgb}", color[0]);
+            }
+        }
+        let arriba = m.find_tag("arriba").unwrap();
+        let top = m.find_tag("top").unwrap();
+        assert!(m.faces.iter().all(|f| f.has_tag(arriba) == f.has_tag(top)));
+        let azar = m.find_tag("azar").unwrap();
+        let picked = m.faces.iter().filter(|f| f.has_tag(azar)).count();
+        assert!(picked > 2 && picked < m.faces.len() - 2, "{picked} de {}", m.faces.len());
+        // Errores con el nombre del campo.
+        let err = evaluate_ops(&op_list(r#"[{"op":"cube"},{"op":"tag","name":"x","select":{"field":"p"}}]"#)).unwrap_err();
+        assert!(err.contains("select.field debe dar un número"), "{err}");
+        let err = evaluate_ops(&op_list(r#"[{"op":"cube"},{"op":"mask","name":"x","field":"mask('y')"}]"#)).unwrap_err();
+        assert!(err.contains("no existe la máscara 'y'"), "{err}");
+        let err = evaluate_ops(&op_list(r##"[{"op":"cube"},{"op":"paint","to":"#000000","field":"n"}]"##)).unwrap_err();
+        assert!(err.contains("no lleva to"), "{err}");
+        let op: Op = serde_json::from_str(r#"{"op":"displace","by":"sin(","select":{"field":"1 +"}}"#).unwrap();
+        assert!(op.validate().unwrap_err().starts_with("by:"));
+        assert_eq!(op.fields().len(), 2);
+    }
+
+    #[test]
+    fn scatter_copies_another_object_in_its_own_space() {
+        let mut doc = Document::from_json(
+            r##"{"name": "x", "materials": [{"name": "roca", "color": "#777777"}, {"name": "hierba", "color": "#3a7d2c"}],
+                "objects": [
+                {"name": "suelo", "material": "hierba", "ops": [
+                    {"op": "plane", "size": [4, 4]},
+                    {"op": "scatter", "object": "piedra", "density": 3, "seed": 2, "tag": "piedras",
+                     "rotation": "360 * random(p)", "scale": "0.5 + random(p + 1)"}]},
+                {"name": "piedra", "material": "roca", "position": [9, 0, 0], "visible": false,
+                 "ops": [{"op": "sphere", "radius": 0.1}]}]}"##,
+        )
+        .unwrap();
+        let scene = evaluate(&doc).unwrap();
+        let suelo = &scene.get("suelo").unwrap().mesh;
+        let tag = suelo.find_tag("piedras").unwrap();
+        let roca = suelo.material_names.iter().position(|m| m == "roca").unwrap() as u16;
+        let copies: Vec<&crate::mesh::Face> = suelo.faces.iter().filter(|f| f.has_tag(tag)).collect();
+        let sphere_faces = evaluate_in(&doc, 1, None).unwrap().faces.len();
+        assert!(!copies.is_empty() && copies.len().is_multiple_of(sphere_faces));
+        assert!((40..56).contains(&(copies.len() / sphere_faces)), "{}", copies.len() / sphere_faces);
+        assert!(copies.iter().all(|f| f.material == Some(roca)));
+        // Las copias están sobre el suelo (no donde está la piedra).
+        let (lo, hi) = suelo.bbox().unwrap();
+        assert!(hi.x < 2.2 && lo.x > -2.2, "{lo} {hi}");
+        // Mover la piedra no cambia el suelo; cambiar su malla, sí.
+        let old = doc.clone();
+        doc.objects[1].position = [0.0, 5.0, 0.0];
+        let moved = evaluate_reusing(&doc, Some((&old, &scene))).unwrap();
+        assert_eq!(*moved.get("suelo").unwrap().mesh, **suelo);
+        doc.objects[1].ops = op_list(r#"[{"op": "cube", "size": [0.1, 0.1, 0.1]}]"#);
+        let changed = evaluate_reusing(&doc, Some((&old, &scene))).unwrap();
+        let faces = changed.get("suelo").unwrap().mesh.faces.iter().filter(|f| f.has_tag(tag)).count();
+        assert_eq!(faces % 6, 0);
+        assert_ne!(faces, copies.len());
+        // Renombrar la piedra sigue la referencia; no se reparte el propio objeto.
+        doc.rename_object("piedra", "canto").unwrap();
+        assert!(evaluate(&doc).is_ok());
+        doc.objects[0].ops[1] = serde_json::from_str(r#"{"op": "scatter", "object": "suelo", "count": 3}"#).unwrap();
+        let err = evaluate(&doc).unwrap_err();
+        assert!(err.contains("propio objeto"), "{err}");
     }
 }

@@ -1,13 +1,12 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: tests de motores ejecutados por primera vez
-(gltf-validator, three.js y Godot 4.7.2): la malla con skin del `.glb` va
-ahora en la raíz (el validador avisaba) y se corrigieron los propios tests
-(caja en Godot fuera del árbol, reposo sin restricciones, vidrio fino, formas clave).
+**2026-11-24.** Última tarea: Fase 8, campos (el grafo de nodos escrito como
+expresiones por punto: posición, normal, UV, color, máscaras, ruido): op
+`displace`, op `scatter` (copias de otro objeto por la superficie) y `field`
+en `mask`, `paint` y las selecciones. Ejemplo `examples/campos.json`.
 
-**Siguiente:** el grafo de nodos (Fase 8), que ya tiene atributos que leer.
-Pendiente menor: pintar máscaras con el pincel y verlas en la interfaz.
+**Siguiente:** plugins (Fase 8) o las mejoras menores de Pendiente.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -43,6 +42,9 @@ diario completo que había aquí).
   rápidas y visor, y el sol en el `.glb`; el suelo del trazado, difuso en los
   rebotes y con la luz rebotada de los objetos; filtro guiado por la sombra
   del sol y entorno sin puntos sueltos.
+- **Fase 8, campos:** expresiones por punto (`modeleasy_core::field`: ruido
+  Perlin, fbm, Voronoi, máscaras) en `displace`, `scatter`, `mask`, `paint` y
+  `select`.
 - **Fase 9.5, motores:** `tests/motores.rs` importa los ejemplos en
   gltf-validator, three.js y Godot (`sh crates/modeleasy-io/tests/motores/instalar.sh`
   y `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`).
@@ -71,8 +73,11 @@ diario completo que había aquí).
 ## Pendiente
 
 **Fase 8, ecosistema**
-- [ ] Grafo de nodos
 - [ ] Plugins
+- [ ] Menores: pintar máscaras con el pincel y verlas en la interfaz; los
+  campos como nodos en la interfaz (hoy, texto con su error debajo);
+  `scatter` como instancias en el `.glb` (EXT_mesh_gpu_instancing) en vez de
+  copias en la malla
 
 **Fase 10, reestructuración contra las limitaciones**
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
@@ -302,6 +307,16 @@ diario completo que había aquí).
   selección `mask` toma las caras con media ≥ 0.5. Los atributos `_NOMBRE` del
   `.glb` son propios de la aplicación: three.js los lee; cada motor decide.
   Sin pincel ni vista en la interfaz (sí `render_views weights`).
+- Campos: el ruido tiene periodo 1 en los ejes del objeto (se escala `p`) y
+  `random` depende del valor (el mismo punto da lo mismo). La normal `n` de
+  una esquina es la del sombreado de su cara (sin él, suave entre caras de
+  menos de 45°; el `smooth_angle` del objeto no llega a las ops); en un
+  vértice, la media de sus caras, y en un punto de `scatter`, la de su cara.
+  `displace` solo mueve vértices: hace falta malla (segments, subdivide).
+- `scatter`: las copias van en la malla del objeto (no como instancias), así
+  que muchas copias pesan en el `.glb` (hasta 200 000 puntos y 2 millones de
+  caras); el reparto es al azar uniforme por área (sin `spacing`, puede
+  amontonar) y cambia entero si cambia la superficie de debajo.
 - Ediciones a mano (`sculpt`, `paint`, `cage_offsets`): cada vértice toma el
   valor del punto más cercano del trozo guardado si está a menos de media
   arista (la mayor del triángulo) y mira al mismo lado; si la superficie se

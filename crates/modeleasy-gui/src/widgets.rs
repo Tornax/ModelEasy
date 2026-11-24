@@ -236,6 +236,33 @@ pub fn opt_text(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut Option<String>, hi
     }
 }
 
+/// Campo (expresión por punto, op_doc fields): se aplica como `text` y,
+/// debajo, dice en rojo lo que no se entiende.
+pub fn field(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut modeleasy_core::Field, hint: &str) {
+    ui.vertical(|ui| {
+        text(ui, ed, id, &mut value.0, hint);
+        field_error(ui, Some(&*value));
+    });
+}
+
+/// Campo opcional: vacío = sin campo.
+pub fn opt_field(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut Option<modeleasy_core::Field>, hint: &str) {
+    ui.vertical(|ui| {
+        let mut s = value.as_ref().map(|f| f.0.clone()).unwrap_or_default();
+        if text(ui, ed, id, &mut s, hint) {
+            *value = (!s.is_empty()).then_some(modeleasy_core::Field(s));
+        }
+        field_error(ui, value.as_ref());
+    });
+}
+
+fn field_error(ui: &mut Ui, value: Option<&modeleasy_core::Field>) {
+    if let Some(Err(e)) = value.map(modeleasy_core::Field::check) {
+        let color = ui.visuals().error_fg_color;
+        ui.add(egui::Label::new(RichText::new(e).color(color).small()).wrap());
+    }
+}
+
 /// Lista de textos separados por comas (etiquetas).
 pub fn text_list(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut Vec<String>, hint: &str) {
     let mut s = value.join(", ");

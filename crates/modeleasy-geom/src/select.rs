@@ -1,6 +1,7 @@
 //! Resuelve una `Selection` sobre una malla.
 
 use glam::DVec3;
+use modeleasy_core::field::Kind;
 use modeleasy_core::Selection;
 
 use crate::mesh::Mesh;
@@ -16,6 +17,8 @@ pub fn select_mask(mesh: &Mesh, sel: &Selection) -> Vec<bool> {
     let mask = sel.mask.as_ref().map(|m| mesh.find_mask(m));
     let normal = sel.normal.map(|n| DVec3::from(n).normalize_or_zero());
     let cos_limit = sel.angle_or_default().to_radians().cos();
+    // Un campo que no compila no selecciona nada (select_required da el error).
+    let field = sel.field.as_ref().map(|f| crate::field::compile(mesh, f, "select.field", &[Kind::Number]).ok());
 
     (0..mesh.faces.len())
         .map(|fi| {
@@ -33,6 +36,11 @@ pub fn select_mask(mesh: &Mesh, sel: &Selection) -> Vec<bool> {
             }
             if let Some(m) = mask {
                 if m.is_none_or(|m| mesh.face_mask(fi, m) < 0.5) {
+                    return false;
+                }
+            }
+            if let Some(f) = &field {
+                if f.as_ref().is_none_or(|f| f.number(&crate::field::face_inputs(mesh, fi)) < 0.5) {
                     return false;
                 }
             }
@@ -65,6 +73,9 @@ pub fn select_mask(mesh: &Mesh, sel: &Selection) -> Vec<bool> {
 pub fn select_required(mesh: &Mesh, sel: &Selection) -> Result<Vec<bool>, String> {
     if mesh.is_empty() {
         return Err("la malla está vacía: empieza con una primitiva".into());
+    }
+    if let Some(f) = &sel.field {
+        crate::field::compile(mesh, f, "select.field", &[Kind::Number])?;
     }
     let mask = select_mask(mesh, sel);
     if mask.iter().any(|m| *m) {

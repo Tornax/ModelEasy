@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{is_false, is_true, is_zero3, one3, yes, Color, Selection};
+use crate::{is_false, is_true, is_zero3, one3, yes, Color, Field, Selection};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +98,33 @@ pub enum BoolOp {
     Difference,
     /// Deja solo lo que está a la vez en la selección y en cada pieza que toca.
     Intersection,
+}
+
+/// Hacia dónde mira el +Y de cada copia de `scatter`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Align {
+    /// La normal de la cara en la que cae.
+    #[default]
+    Normal,
+    /// El +Y del objeto (de pie aunque la cara esté inclinada).
+    Up,
+}
+
+fn is_normal(a: &Align) -> bool {
+    *a == Align::Normal
+}
+
+fn white() -> Color {
+    Color([1.0; 3])
+}
+
+fn is_white(c: &Color) -> bool {
+    *c == white()
+}
+
+fn is_zero_u(x: &u32) -> bool {
+    *x == 0
 }
 
 /// Cómo calcula `uv` las coordenadas de textura.
@@ -621,6 +648,41 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
+    /// Reparte copias de la malla de otro objeto (sus ops, sin su
+    /// transformación) en puntos al azar de las caras: hierba, piedras,
+    /// remaches. Las copias conservan sus etiquetas y materiales (las caras
+    /// sin material toman el de ese objeto).
+    Scatter {
+        object: String,
+        /// Puntos que se prueban (en vez de density).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        count: Option<u32>,
+        /// Puntos por metro cuadrado.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        density: Option<f64>,
+        /// Campo: probabilidad (0 a 1) de que quede una copia en cada punto.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        weight: Option<Field>,
+        /// Distancia mínima entre copias en metros.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        spacing: f64,
+        #[serde(default, skip_serializing_if = "is_zero_u")]
+        seed: u32,
+        #[serde(default, skip_serializing_if = "is_normal")]
+        align: Align,
+        /// Campo en grados: un número gira la copia sobre su +Y; un vector,
+        /// Euler X→Y→Z en sus ejes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rotation: Option<Field>,
+        /// Campo: un número escala la copia entera; un vector, cada eje.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scale: Option<Field>,
+        /// Etiqueta extra para las caras de las copias.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tag: Option<String>,
+        #[serde(default, skip_serializing_if = "Selection::is_all")]
+        select: Selection,
+    },
     /// Da grosor a una superficie: copia hacia dentro (contra la normal) y cierra
     /// los bordes. Etiquetas: inner y rim.
     Solidify { thickness: f64 },
@@ -633,6 +695,14 @@ pub enum Op {
         /// Máscara (op mask) que escala el cambio en cada vértice.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mask: Option<String>,
+        #[serde(default, skip_serializing_if = "Selection::is_all")]
+        select: Selection,
+    },
+    /// Mueve cada vértice de la selección según un campo (op_doc fields): un
+    /// número lo lleva a lo largo de su normal (relieve, ruido); un vector,
+    /// en los ejes del objeto.
+    Displace {
+        by: Field,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
@@ -707,8 +777,10 @@ pub enum Op {
     },
     /// Color por vértice: multiplica al del material (con un material blanco
     /// es el color final). Varios colores en un solo material, como en el
-    /// low-poly. Con `to`, degradado a lo largo de `axis` en la selección.
+    /// low-poly. Con `to`, degradado a lo largo de `axis` en la selección
+    /// (o según `field`).
     Paint {
+        #[serde(default = "white", skip_serializing_if = "is_white")]
         color: Color,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to: Option<Color>,
@@ -717,6 +789,10 @@ pub enum Op {
         /// Variación reproducible del brillo de cada cara (0 a 1).
         #[serde(default, skip_serializing_if = "is_zero")]
         jitter: f64,
+        /// Campo en cada esquina: un número mezcla de color a to (sin to,
+        /// multiplica el color); un vector es un color RGB lineal que lo multiplica.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<Field>,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
@@ -782,6 +858,9 @@ pub enum Op {
         /// suavemente; sin él, solo las caras seleccionadas.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         falloff: Option<f64>,
+        /// Campo en cada esquina (0 a 1) en vez de value y to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        field: Option<Field>,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
@@ -818,8 +897,10 @@ impl Op {
             Op::Boolean { .. } => "boolean",
             Op::Mirror { .. } => "mirror",
             Op::Array { .. } => "array",
+            Op::Scatter { .. } => "scatter",
             Op::Solidify { .. } => "solidify",
             Op::Smooth { .. } => "smooth",
+            Op::Displace { .. } => "displace",
             Op::Simplify { .. } => "simplify",
             Op::Merge { .. } => "merge",
             Op::Delete { .. } => "delete",
@@ -840,6 +921,7 @@ impl Op {
         match self {
             Op::Boolean { object, .. } => object.iter().map(String::as_str).collect(),
             Op::Ao { objects, .. } => objects.iter().map(String::as_str).collect(),
+            Op::Scatter { object, .. } => vec![object],
             _ => Vec::new(),
         }
     }
@@ -849,6 +931,7 @@ impl Op {
         let refs: Vec<&mut String> = match self {
             Op::Boolean { object, .. } => object.iter_mut().collect(),
             Op::Ao { objects, .. } => objects.iter_mut().collect(),
+            Op::Scatter { object, .. } => vec![object],
             _ => Vec::new(),
         };
         for o in refs {
@@ -880,6 +963,8 @@ impl Op {
             | Op::Bevel { select, .. }
             | Op::Mirror { select, .. }
             | Op::Smooth { select, .. }
+            | Op::Displace { select, .. }
+            | Op::Scatter { select, .. }
             | Op::Simplify { select, .. }
             | Op::Delete { select }
             | Op::Flip { select }
@@ -907,6 +992,8 @@ impl Op {
             | Op::Bevel { select, .. }
             | Op::Mirror { select, .. }
             | Op::Smooth { select, .. }
+            | Op::Displace { select, .. }
+            | Op::Scatter { select, .. }
             | Op::Simplify { select, .. }
             | Op::Delete { select }
             | Op::Flip { select }
@@ -957,8 +1044,28 @@ impl Op {
         }
     }
 
+    /// Los campos de la op (y de sus selecciones) con su nombre.
+    pub fn fields(&self) -> Vec<(&'static str, &Field)> {
+        let mut out: Vec<(&'static str, &Field)> = match self {
+            Op::Displace { by, .. } => vec![("by", by)],
+            Op::Scatter { weight, rotation, scale, .. } => {
+                [("weight", weight), ("rotation", rotation), ("scale", scale)]
+                    .into_iter()
+                    .filter_map(|(n, f)| Some((n, f.as_ref()?)))
+                    .collect()
+            }
+            Op::Paint { field, .. } | Op::Mask { field, .. } => field.iter().map(|f| ("field", f)).collect(),
+            _ => Vec::new(),
+        };
+        out.extend(self.selections().into_iter().filter_map(|s| Some(("select.field", s.field.as_ref()?))));
+        out
+    }
+
     /// Comprobaciones propias de la op que no necesitan evaluar la malla.
     pub fn validate(&self) -> Result<(), String> {
+        for (name, f) in self.fields() {
+            f.check().map_err(|e| format!("{name}: {e}"))?;
+        }
         match self {
             Op::Sculpt { surface, offsets } => crate::Sculpt::check(surface, offsets),
             _ => Ok(()),

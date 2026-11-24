@@ -233,6 +233,43 @@ Con `sharp`, las caras de la selección pasan a otro grupo de suavizado y su
 borde con el resto queda vivo aunque se doble poco (como una arista marcada
 *sharp* en Blender).
 
+### Máscaras y campos (lo procedural)
+
+Una **máscara** es un valor de 0 a 1 en cada vértice, con nombre, que siguen
+las ops siguientes (como la UV y el color). La pone la op `mask` y la leen
+las selecciones (`mask`), `translate`, `rotate`, `scale` y `smooth` (escalan el
+cambio), el `assign` del esqueleto, el `.glb` (atributo `_NOMBRE`, para el
+shader del motor) y `render_views weights`. Hasta 4 por objeto.
+
+Un **campo** es una expresión que da un número o un vector en cada punto de la
+malla: el grafo de nodos de ModelEasy, escrito como texto (cada función es un
+nodo). Lee la posición `p` (ejes del objeto), la normal `n`, `uv`, `color`,
+`rel` (la posición en la caja de la malla, de 0 a 1) y `mask("nombre")`, con
+aritmética, comparaciones (0 o 1), `.x .y .z`, funciones como `mix`,
+`smoothstep`, `clamp` o `if`, y ruido de periodo 1: `noise` (Perlin), `fbm`
+(fractal), `voronoi`/`cell` (celdas) y `random` (MCP: `op_doc fields`).
+
+```json
+{"op": "cube", "size": [6, 0.6, 6], "center": [0, -0.3, 0], "segments": [40, 1, 40]},
+{"op": "displace", "select": "top", "by": "vec(0, 0.9 * smoothstep(2.9, 0.6, length(vec(p.x, 0, p.z))) * (0.75 + 0.35 * fbm(p * 0.6, 4)), 0)"},
+{"op": "mask", "name": "musgo", "field": "smoothstep(0.8, 0.95, n.y) * smoothstep(-0.15, 0.25, fbm(p * 1.2 + 4, 3))"},
+{"op": "paint", "color": "#8c6a48", "to": "#557a35", "field": "mask('musgo')"},
+{"op": "scatter", "object": "mata", "density": 7, "weight": "mask('musgo')", "select": "top",
+ "rotation": "360 * random(p)", "scale": "0.6 + 0.8 * random(p + 3)", "tag": "hierba"}
+```
+`displace` mueve cada vértice de la selección: un número, a lo largo de su
+normal (relieve, rocas); un vector, en los ejes del objeto. `mask` y `paint`
+con `field` lo evalúan en cada esquina (en `paint`, con `to` mezcla los dos
+colores; sin él, multiplica), y una selección con `field` toma las caras en
+las que vale 0.5 o más en su centro (`"n.y > 0.7"`, `"random(p) < 0.3"`).
+`scatter` reparte copias de la malla de otro objeto (sus ops, sin su
+transformación; ocúltalo) en puntos al azar de la selección, reproducibles con
+`seed`: `count` puntos o `density` por m², `weight` la probabilidad de que
+quede una copia en cada uno, `spacing` la distancia mínima entre copias, el
++Y de cada copia por la normal (o de pie, `align: up`) y `rotation` y `scale`
+como campos. Las copias forman parte de la malla (`examples/campos.json`: una
+isla con musgo, hierba y piedras).
+
 ### Importar modelos
 
 ```json

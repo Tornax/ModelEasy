@@ -42,7 +42,7 @@ Convenciones: metros, Y arriba, el frente del modelo mira a +Z. Apoya los objeto
 Flujo recomendado:
 1. create_scene y set_material.
 2. add_object con sus ops (op_doc da los campos de cada una). Un objeto puede juntar varias primitivas (piezas sueltas). Usa objetos distintos \
-para lo que lleve otra transformación o se repita (instance_of reutiliza la malla); para otro material basta la op material. Una zona que usan varias ops (o el shader del motor: viento, desgaste) se marca con la op mask.
+para lo que lleve otra transformación o se repita (instance_of reutiliza la malla); para otro material basta la op material. Una zona que usan varias ops (o el shader del motor: viento, desgaste) se marca con la op mask. Lo procedural va con campos (expresiones por punto con ruido, normal, máscaras: op_doc fields): displace para el relieve, scatter para repartir copias de otro objeto (hierba, piedras), y field en mask, paint y select.
 3. render_views para VER el resultado: vistas ortográficas a la misma escala con rejilla en metros y una \
 perspectiva. Magenta = caras vistas por detrás (normales invertidas o agujeros). highlight pinta en naranja lo \
 que selecciona un select: compruébalo antes de extruir o borrar. Para ver todos los lados, views turntable; \
@@ -70,15 +70,16 @@ const OPS_SUMMARY: &str = "\
 Ops en orden: {op: nombre, campos}. op_doc da los campos y valores por defecto. PRIMITIVAS (añaden una pieza; \
 center, rotation en grados, tag extra): cube size: caras top, bottom, front (+Z), back, right (+X), left | \
 plane size [x,z]: top | cylinder radius, height, radius_top (0 = cono): eje Y; top, bottom, side | sphere radius | \
-torus radius, tube | prism points [[x,z],...], height: contorno visto desde arriba extruido en Y | lathe points \
+torus radius, tube | prism points [[x,z],...], height: planta extruida en Y | lathe points \
 [[radio,y],...]: perfil girado en Y | sweep path [[x,y,z],...] con points (perfil) o radius: tubos, molduras | \
-loft sections [{y, points},...]: une contornos | import path (.glb, .gltf, .obj, .stl o .json de otra escena con \
-object): malla editable, piezas etiquetadas con su nombre. EDICIONES (sobre select; sin él, todo): translate offset \
+loft sections [{y, points},...]: une contornos | import path (.glb, .gltf, .obj, .stl o escena .json con \
+object): malla editable, piezas etiquetadas. EDICIONES (sobre select; sin él, todo): translate offset \
 | rotate degrees | scale factor | extrude distance, tag, side_tag | inset amount | bevel amount, segments | \
 subdivide levels | bisect origin, normal, keep, fill | mirror axis | boolean operation, select u object (herramienta) \
-| array count, offset, rotation | solidify thickness | smooth | merge | simplify ratio o triangles | delete | flip | \
-tag name | shade angle, sharp: sombreado por caras | material name | mask name: máscara por vértice | uv mode | paint color | ao distance: oclusión en el color por vértice | sculpt (del pincel). select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
-max, material, mask}.";
+| array count, offset, rotation | scatter object: copias al azar | solidify thickness | smooth | \
+displace by: relieve | merge | simplify ratio o triangles | delete | flip | \
+tag name | shade angle: sombreado por caras | material name | mask name: máscara por vértice | uv mode | paint color | ao distance: oclusión por vértice | sculpt (del pincel). select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
+max, material, mask, field}. Campos (by, field…): op_doc fields.";
 
 /// Detalle de cada operación (y de select) para op_doc; campo=valor por
 /// defecto. Un test comprueba que no falte ningún campo.
@@ -127,8 +128,25 @@ como herramienta, donde esté en el mundo; ocúltalo con visible false)} select 
 cerrados que hacen de herramienta sobre las piezas cerradas que tocan (difference resta y la herramienta \
 desaparece); sin select, union junta todo e intersection deja lo común. Una cara agujereada sigue siendo una (con contornos interiores)"),
     ("array", "{op: array, count (total), offset=[0,0,0], rotation=[0,0,0] (grados por copia), pivot=[0,0,0], merge=false}"),
+    ("scatter", "{op: scatter, object (otro objeto, oculto: su malla sin su transformación, con su material), count (puntos) \
+o density (puntos por m²), weight (campo: probabilidad 0-1 de quedarse; mask('hierba'), n.y > 0.8), spacing=0 (m entre copias), \
+seed=0, align=normal (+Y de la copia por la normal | up: de pie), rotation (campo, grados: número = sobre su +Y, vector = X→Y→Z), \
+scale (campo: número o vector), tag (caras de las copias)} copias en puntos al azar de select (reproducible): hierba, piedras, \
+remaches. Las copias conservan sus etiquetas. Ej.: rotation \"360 * random(p)\", scale \"0.7 + 0.6 * random(p + 1)\""),
     ("solidify", "{op: solidify, thickness} grosor hacia dentro; etiquetas inner y rim"),
     ("smooth", "{op: smooth, iterations=1, factor=0.5, mask}"),
+    ("displace", "{op: displace, by (campo: número = metros por la normal de cada vértice; vector = en los ejes del objeto)} \
+mueve los vértices de select (y los de su borde): relieve, rocas, terreno. Necesita vértices: subdivide o segments antes. \
+Ej.: \"0.08 * fbm(p * 3)\", \"0.2 * smoothstep(0.4, 0.6, rel.y)\", \"vec(0, 0.3 * sin(p.x * 6), 0)\""),
+    ("fields", "Campo: expresión que da un número o un vector [x,y,z] en cada punto (vértice en displace, esquina en mask y \
+paint, centro de la cara en select, punto en scatter); en JSON, texto o número. Lee: p (posición, ejes del objeto), n (normal), \
+uv, color (lineal; 1 sin color), rel (p en la caja de la malla, 0-1), bbox_min, bbox_max, pi, mask(\"nombre\"). Operadores + - * / ^, \
+< > <= >= == != (dan 0 o 1), .x .y .z; un número con un vector vale en los tres ejes. Funciones: sin cos tan asin acos atan \
+atan2 sqrt abs sign floor ceil round fract exp log pow mod min max clamp(x,lo,hi) mix(a,b,t) step(borde,x) \
+smoothstep(a,b,x) if(cond,sí,no) vec(x,y,z) length distance dot cross normalize, y ruido de periodo 1 (escala p): noise(v) \
+(Perlin, -1 a 1), fbm(v, octavas=5) (fractal, -1 a 1), voronoi(v) (distancia al punto de su celda: 0 a ~0.9), cell(v) \
+(número 0-1 de la celda: piedras, baldosas), random(x) (0-1, igual para el mismo valor). Ej.: musgo arriba \
+\"smoothstep(0.5, 0.9, n.y) * (0.6 + 0.4 * fbm(p * 5))\""),
     ("merge", "{op: merge, distance=0.0001} suelda vértices"),
     ("simplify", "{op: simplify, ratio (fracción de triángulos que quedan), triangles (cuántos quedan), error (desviación máx. en m), \
 attributes=1 (peso de UV y color por vértice frente a la forma; 0 = solo la forma)} menos polígonos sin deformar bordes, costuras UV, \
@@ -138,7 +156,7 @@ materiales ni etiquetas"),
     ("tag", "{op: tag, name, remove=false}"),
     ("material", "{op: material, name} material de la escena para esas caras"),
     ("mask", "{op: mask, name, value=1 (0-1; 0 borra), to (degradado hasta este valor según axis=y en la caja de \
-select), falloff (m: se apaga alrededor)} máscara con nombre: un valor por vértice (hasta 4 por objeto; 0 donde no \
+select), falloff (m: se apaga alrededor), field (campo 0-1 en cada esquina, por value; en vez de to)} máscara con nombre: un valor por vértice (hasta 4 por objeto; 0 donde no \
 se puso) que siguen las ops siguientes. La leen select mask, mask de translate, rotate, scale y smooth, el assign del \
 skeleton (mask: cuánto va con el hueso; 1 = entero) y el .glb (atributo _NOMBRE: viento o desgaste en el shader); \
 render_views weights la muestra"),
@@ -149,12 +167,14 @@ alrededor de axis | sphere | unwrap: islas sin solapes en [0,1], las rejillas de
 rectángulos, para hornear), axis=y, size=1 \
 (m por repetición), fit=false (estira a [0,1] en la caja de select), rotation=0, offset=[0,0], angle=60 y \
 margin=0.01 (unwrap)} coordenadas de textura, tras las ops que cambian la forma"),
-    ("paint", "{op: paint, color (\"#rrggbb\"), to (degradado hasta este color según axis=y), jitter=0 (varía el brillo \
-de cada cara, 0-1)} color por vértice; multiplica al del material (usa uno blanco)"),
+    ("paint", "{op: paint, color=\"#ffffff\", to (degradado hasta este color según axis=y), jitter=0 (varía el brillo \
+de cada cara, 0-1), field (campo en cada esquina: número 0-1 que mezcla color y to, o sin to multiplica; vector = RGB lineal \
+que multiplica)} color por vértice; multiplica al del material (usa uno blanco)"),
     ("ao", "{op: ao, distance (alcance; 1/4 del objeto), samples=64, strength=1, objects (otros que \
 también tapan: suelo, pared), texture=false (true: por píxel, horneada sobre las UV de la malla final como bake; \
 en el .glb, occlusionTexture)} oclusión ambiental en el color por vértice (más vértices, más detalle)"),
-    ("bake", "campo bake del objeto (ver add_object), además: cage (los rayos salen de una jaula a distance por \
+    ("bake", "campo bake del objeto (ver add_object), además: size=1024, distance (m entre superficies; 5 % del \
+objeto), ao_distance (1/4 del objeto), samples=32, cage (los rayos salen de una jaula a distance por \
 la normal interpolada; \"smooth\": por la normal media de cada vértice, sin cortes en las aristas duras de una malla \
 baja facetada; o un objeto oculto con la misma topología, como una instancia escalada: los rayos van de él a esta \
 superficie), match: [grupos] (las caras con esa etiqueta solo ven las de from con esa etiqueta o el objeto de ese \
@@ -185,7 +205,7 @@ strokes: [[x,y,z], ...] (toques, en el espacio del objeto, llevados a la superfi
 render_views bones. Al cambiar skeleton, bake o shape_keys sin paint, cage_offsets o sculpt se conservan los de antes"),
     ("select", "una etiqueta (\"top\") o {tags: [...] (alguna), not_tags, normal: [x,y,z], angle=30 (grados), \
 min: [x,y,z], max: [x,y,z] (caja que contiene el centro de la cara; null deja libre un eje), material, mask \
-(máscara ≥ 0.5)}; todas las condiciones a la vez."),
+(máscara ≥ 0.5), field (campo ≥ 0.5 en el centro de la cara: \"n.y > 0.7\", \"random(p) < 0.3\")}; todas las condiciones a la vez."),
 ];
 
 /// El detalle de las ops pedidas (todas si no se pide ninguna).
@@ -501,8 +521,7 @@ pub struct AddObjectArgs {
     pub ops: Vec<Value>,
     /// Hornea a textura sobre sus UV (acaba las ops con {op: uv, mode: unwrap}): {from: [objetos de alto detalle
     /// superpuestos, ocultos] (sin from, él mismo), maps: [normal | ao | color] (normal y ao; sin from, ao),
-    /// size=1024, distance (m entre superficies; 5 % del objeto), ao_distance (1/4 del objeto), samples=32,
-    /// cage, match (op_doc bake)}.
+    /// size, distance, cage… (op_doc bake)}.
     #[serde(default)]
     #[schemars(schema_with = "object_schema")]
     pub bake: Option<Value>,

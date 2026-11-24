@@ -1076,7 +1076,7 @@ impl ModelEasyApp {
                                     ui.menu_button("+ Edición", |ui| {
                                         for op in ["translate", "rotate", "scale", "smooth"] {
                                             if ui.button(op).clicked() {
-                                                match op_editor::template(op, materials) {
+                                                match op_editor::template(op, materials, &[]) {
                                                     Ok(mut new) => {
                                                         // Con caída, para que se note la deformación suave.
                                                         if let Op::Translate { falloff, .. } | Op::Rotate { falloff, .. } | Op::Scale { falloff, .. } = &mut new {
@@ -1286,7 +1286,7 @@ impl ModelEasyApp {
                 ui.weak(title);
                 for info in op_editor::catalog().iter().filter(|i| i.primitive == primitive) {
                     if ui.button(&info.name).on_hover_text(&info.doc).clicked() {
-                        match op_editor::template(&info.name, materials) {
+                        match op_editor::template(&info.name, materials, &objects) {
                             Ok(op) => {
                                 // La op nueva se abre para editarla.
                                 let mut state =
@@ -1832,7 +1832,7 @@ fn failing_op(error: &str, object: &str) -> Option<(usize, String)> {
 
 /// Objeto nuevo con una primitiva, con nombre libre.
 pub(super) fn new_object(doc: &Document, primitive: &str) -> Result<Object, String> {
-    let op = op_editor::template(primitive, &[])?;
+    let op = op_editor::template(primitive, &[], &[])?;
     let mut o = Object::new(doc.unique_object_name(primitive));
     o.ops.push(op);
     Ok(o)
