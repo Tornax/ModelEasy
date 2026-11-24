@@ -294,6 +294,7 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             let mask = select_required(mesh, select)?;
             let source = tools(object, ToolSpace::Own)?;
             let params = crate::scatter::Params {
+                object,
                 count: *count,
                 density: *density,
                 weight: weight.as_ref(),

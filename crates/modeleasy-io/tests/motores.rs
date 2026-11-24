@@ -73,6 +73,21 @@ impl Export {
         self.scene_nodes().into_iter().filter(|n| has(n)).count()
     }
 
+    /// Copias de los nodos con EXT_mesh_gpu_instancing.
+    fn instance_count(&self) -> usize {
+        self.scene_nodes()
+            .into_iter()
+            .filter_map(|n| n["extensions"]["EXT_mesh_gpu_instancing"]["attributes"]["TRANSLATION"].as_u64())
+            .map(|a| self.json["accessors"][a as usize]["count"].as_u64().unwrap() as usize)
+            .sum()
+    }
+
+    /// Pide extensiones que Godot no lee (EXT_mesh_gpu_instancing): sin
+    /// motor solo se exporta así lo que no va a Godot.
+    fn needs_more_than_godot(&self) -> bool {
+        self.json.get("extensionsRequired").is_some()
+    }
+
     fn animation_names(&self) -> Vec<String> {
         self.json["animations"].as_array().into_iter().flatten().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     }
@@ -265,6 +280,7 @@ fn threejs_loads_and_plays_like_the_preview() {
             "{what}: luces"
         );
         assert_eq!(r["skins"].as_u64().unwrap() as usize, e.count_nodes(|n| n.get("skin").is_some()), "{what}: skins");
+        assert_eq!(r["instances"].as_u64().unwrap() as usize, e.instance_count(), "{what}: copias instanciadas");
         assert_eq!(
             r["collisions"].as_array().unwrap().len(),
             e.count_nodes(|n| n["extras"].get("collision").is_some()),
@@ -302,7 +318,11 @@ fn godot_imports_what_was_exported() {
     let Some(dir) = engines() else { return };
     // Godot lee los sufijos de colisión y bucle; sin motor los nombres de
     // colisión son los mismos.
-    let chosen: Vec<&Export> = exports().iter().filter(|e| matches!(e.target, None | Some(Target::Godot))).collect();
+    let chosen: Vec<&Export> = exports()
+        .iter()
+        .filter(|e| matches!(e.target, None | Some(Target::Godot)) && !e.needs_more_than_godot())
+        .collect();
+    assert!(exports().iter().filter(|e| e.target == Some(Target::Godot)).all(|e| !e.needs_more_than_godot()));
     let project = std::env::temp_dir().join(format!("modeleasy-godot-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&project);
     std::fs::create_dir_all(&project).unwrap();

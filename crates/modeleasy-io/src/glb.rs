@@ -1,6 +1,6 @@
 //! glTF 2.0 binario (.glb).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use modeleasy_core::{euler_quat, AlphaMode, Color, Document};
@@ -334,6 +334,10 @@ fn surface_class(m: Option<&modeleasy_core::Material>) -> (u32, u32, u32, String
 /// Malla glTF: malla fuente, material por defecto, sombreado y nivel de detalle.
 type MeshKey = (usize, Option<String>, Option<u64>, usize);
 
+/// Nivel (en `MeshKey`) de la malla repartida por el primer scatter de un
+/// objeto; los siguientes, `COPIES + k`. Los LOD van de 1 en adelante.
+const COPIES: usize = 1 << 20;
+
 /// Cómo van los niveles de detalle de los objetos con `lod`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LodExport {
@@ -407,6 +411,9 @@ pub struct GlbOptions {
     pub loop_suffix: bool,
     /// Solo 4 huesos por vértice (sin JOINTS_1: three.js y Unity no lo leen).
     pub four_joints: bool,
+    /// Las copias de `scatter` van como caras de la malla del objeto, sin
+    /// EXT_mesh_gpu_instancing (Godot y Unreal no lo leen).
+    pub inline_copies: bool,
 }
 
 impl GlbOptions {
@@ -432,6 +439,7 @@ impl GlbOptions {
             skip_lights: matches!(target, Some(Target::Godot | Target::Unity | Target::Unreal)),
             loop_suffix: target == Some(Target::Godot),
             four_joints: matches!(target, Some(Target::Unity | Target::Threejs)),
+            inline_copies: matches!(target, Some(Target::Godot | Target::Unreal)),
         }
     }
 }
@@ -609,9 +617,64 @@ pub fn write_glb_with(
     let shifts: HashMap<usize, [f32; 3]> =
         crate::exported(scene).map(|o| (o.mesh_source, pivots[&o.index].as_vec3().to_array())).collect();
     let shift_of = |source: usize| -> [f32; 3] { shifts.get(&source).copied().unwrap_or_default() };
+    // Copias de scatter como instancias (EXT_mesh_gpu_instancing): el objeto
+    // se exporta sin ellas y cada scatter da una malla, la del objeto
+    // repartido (nivel `COPIES + k`), y un nodo hijo con sus colocaciones.
+    // Solo las que siguen intactas y en mallas sin huesos, formas clave, LOD
+    // ni bake (esas las deforman, simplifican u hornean enteras).
+    let mut copy_sets: HashMap<usize, Vec<&modeleasy_geom::scatter::Copies>> = HashMap::new();
+    if !options.inline_copies {
+        let mut blocked: HashSet<usize> = HashSet::new();
+        for o in crate::exported(scene) {
+            if o.skin.is_some() || o.shapes.is_some() || lod_ratios.contains_key(&o.index) || bakes.contains_key(&o.mesh_source) {
+                blocked.insert(o.mesh_source);
+            }
+        }
+        for o in crate::exported(scene).filter(|o| !blocked.contains(&o.mesh_source)) {
+            let intact: Vec<_> = o.mesh.copies.iter().filter(|c| c.intact(&o.mesh)).collect();
+            if !intact.is_empty() {
+                copy_sets.entry(o.mesh_source).or_insert(intact);
+            }
+        }
+    }
+    let bases: HashMap<usize, Arc<modeleasy_geom::Mesh>> = copy_sets
+        .iter()
+        .map(|(&source, sets)| {
+            let o = crate::exported(scene).find(|o| o.mesh_source == source).expect("objeto");
+            let mut drop = vec![false; o.mesh.faces.len()];
+            for c in sets {
+                drop[c.faces()].fill(true);
+            }
+            let mut base = (*o.mesh).clone();
+            let mut k = drop.iter();
+            base.faces.retain(|_| !*k.next().unwrap());
+            base.copies.clear();
+            base.remove_unused_vertices();
+            (source, Arc::new(base))
+        })
+        .collect();
+    let split_objects: HashMap<usize, modeleasy_geom::EvaluatedObject> = crate::exported(scene)
+        .filter_map(|o| {
+            let base = bases.get(&o.mesh_source)?;
+            let mut split = o.clone();
+            split.mesh = base.clone();
+            Some((o.index, split))
+        })
+        .collect();
+    let copy_objects: Vec<(modeleasy_geom::EvaluatedObject, usize)> = crate::exported(scene)
+        .flat_map(|o| {
+            copy_sets.get(&o.mesh_source).into_iter().flatten().enumerate().map(move |(k, c)| {
+                let mut copy = o.clone();
+                copy.name = format!("{}_{}", o.name, c.object);
+                copy.mesh = c.source.clone();
+                (copy, COPIES + k)
+            })
+        })
+        .collect();
     let exported: Vec<(&modeleasy_geom::EvaluatedObject, usize)> = crate::exported(scene)
-        .map(|o| (o, 0))
+        .map(|o| (split_objects.get(&o.index).unwrap_or(o), 0))
         .chain(lod_objects.iter().map(|(o, k)| (o, *k)))
+        .chain(copy_objects.iter().map(|(o, k)| (o, *k)))
         .collect();
     // Triangulaciones (una por malla glTF) y, con paleta, el color de cada
     // triángulo de material sin textura.
@@ -813,7 +876,8 @@ pub fn write_glb_with(
                     type Target = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<[f32; 3]>);
                     let mut targets: Vec<Target> = vec![Default::default(); shape_normals.len()];
                     let mut remap: HashMap<(u32, usize, usize), u32> = HashMap::new();
-                    let shift = shift_of(o.mesh_source);
+                    // Las copias van en el espacio del objeto repartido (su nodo compensa el pivote).
+                    let shift = if level >= COPIES { [0.0; 3] } else { shift_of(o.mesh_source) };
                     let (mut pos, mut nrm, mut idx) = (Vec::new(), Vec::new(), Vec::new());
                     let (mut uvs, mut uvs1, mut colors) = (Vec::new(), Vec::new(), Vec::new());
                     // Las máscaras van como atributos propios (_NOMBRE), un número por vértice.
@@ -885,7 +949,7 @@ pub fn write_glb_with(
                             idx.push(new);
                         }
                     }
-                    if level == 0 {
+                    if level == 0 || level >= COPIES {
                         triangles += tris.len();
                     } else {
                         lod_triangles += tris.len();
@@ -943,7 +1007,11 @@ pub fn write_glb_with(
                     primitives.push(primitive);
                 }
                 let src_name = &doc.objects[o.mesh_source].name;
-                let name = if level == 0 { src_name.clone() } else { format!("{src_name}_LOD{level}") };
+                let name = match level {
+                    0 => src_name.clone(),
+                    COPIES.. => format!("{src_name}_{}", copy_sets[&o.mesh_source][level - COPIES].object),
+                    _ => format!("{src_name}_LOD{level}"),
+                };
                 let mut mesh = json!({"name": name, "primitives": primitives});
                 if let Some(s) = &o.shapes {
                     mesh["weights"] = json!(s.weights);
@@ -956,6 +1024,10 @@ pub fn write_glb_with(
             }
         };
 
+        if level >= COPIES {
+            // Su nodo va debajo del del objeto (se crea después).
+            continue;
+        }
         if level > 0 {
             // Nivel de detalle: un nodo sin transformación (ocupa el sitio del LOD0).
             let mut node = json!({"name": o.name});
@@ -1032,6 +1104,40 @@ pub fn write_glb_with(
         if o.shapes.is_some() && own_mesh {
             morph_nodes.entry(o.index).or_default().push(nodes.len() - 1);
         }
+    }
+    // Las copias: un nodo hijo del objeto con la malla repartida y la
+    // colocación de cada copia (en el espacio de la malla, así que deshace el
+    // pivote). Los objetos con la misma malla comparten las colocaciones.
+    let mut placements: HashMap<(usize, usize), Value> = HashMap::new();
+    let mut copy_count = 0usize;
+    for (o, level) in exported.iter().filter(|(_, level)| *level >= COPIES) {
+        let set = copy_sets[&o.mesh_source][level - COPIES];
+        let attributes = placements
+            .entry((o.mesh_source, *level))
+            .or_insert_with(|| {
+                let (mut t, mut r, mut s) = (Vec::new(), Vec::new(), Vec::new());
+                for m in &set.matrices {
+                    let (scale, rot, pos) = m.to_scale_rotation_translation();
+                    t.push(pos.as_vec3().to_array());
+                    r.push(rot.normalize().as_quat().to_array());
+                    s.push(scale.as_vec3().to_array());
+                }
+                json!({"TRANSLATION": b.floats(&t, "VEC3"), "ROTATION": b.floats(&r, "VEC4"), "SCALE": b.floats(&s, "VEC3")})
+            })
+            .clone();
+        let Some(&mesh) = mesh_index.get(&key_of(o, *level)) else { continue };
+        let mut node = json!({"name": o.name, "mesh": mesh,
+            "extensions": {"EXT_mesh_gpu_instancing": {"attributes": attributes}}});
+        let shift = shift_of(o.mesh_source);
+        if shift.iter().any(|x| x.abs() > 0.0) {
+            node["translation"] = json!(shift.map(|x| -x));
+        }
+        nodes.push(node);
+        let child = nodes.len() - 1;
+        let parent = node_of[&o.index];
+        let children = nodes[parent].as_object_mut().unwrap().entry("children").or_insert_with(|| json!([]));
+        children.as_array_mut().unwrap().push(json!(child));
+        copy_count += set.matrices.len();
     }
     for (index, (lod0, levels)) in &lod_nodes {
         match options.lods {
@@ -1249,12 +1355,18 @@ pub fn write_glb_with(
             used.push(ext);
         }
     }
+    // Requerida: quien no la lea vería una sola copia en el origen del objeto.
+    let required: Vec<&str> = if copy_count > 0 { vec!["EXT_mesh_gpu_instancing"] } else { Vec::new() };
+    used.extend(&required);
     if !lights.is_empty() {
         used.push("KHR_lights_punctual");
         gltf["extensions"] = json!({"KHR_lights_punctual": {"lights": lights}});
     }
     if !used.is_empty() {
         gltf["extensionsUsed"] = json!(used);
+    }
+    if !required.is_empty() {
+        gltf["extensionsRequired"] = json!(required);
     }
     if !cameras.is_empty() {
         gltf["cameras"] = json!(cameras);
@@ -1348,6 +1460,9 @@ pub fn write_glb_with(
                 _ => "nodos _LODn",
             }
         );
+    }
+    if copy_count > 0 {
+        summary += &format!(", {copy_count} copias de scatter como instancias (EXT_mesh_gpu_instancing)");
     }
     if palette_texture.is_some() {
         summary += &format!(", paleta de {} colores", palette.flat.len());

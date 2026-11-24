@@ -72,12 +72,26 @@ fn assert_same_normals(original: &Document, imported: &Document, what: &str) {
     // Al juntar los triángulos en polígonos cambia algo el peso de cada cara
     // en la media; suave o viva, la diferencia es mucho mayor.
     let close = |x: &[f32; 3], y: &[f32; 3]| (0..3).map(|k| x[k] * y[k]).sum::<f32>() > 2f32.to_radians().cos();
+    // Las normales de `m` en `p` y en las celdas vecinas (un punto que llega
+    // por otro camino, como una instancia, puede caer al otro lado del redondeo).
+    let near = |m: &HashMap<[i64; 3], Vec<[f32; 3]>>, p: &[i64; 3]| -> Vec<[f32; 3]> {
+        let mut out = Vec::new();
+        for d in 0..27 {
+            let q = [p[0] + d % 3 - 1, p[1] + d / 3 % 3 - 1, p[2] + d / 9 - 1];
+            out.extend(m.get(&q).into_iter().flatten());
+        }
+        out
+    };
     for (p, ns) in &a {
-        let other = b.get(p).unwrap_or_else(|| panic!("{what}: falta el vértice {p:?}"));
+        let other = near(&b, p);
+        assert!(!other.is_empty(), "{what}: falta el vértice {p:?}");
         for n in ns {
             assert!(other.iter().any(|m| close(n, m)), "{what}: en {p:?} la normal {n:?} pasa a {other:?}");
         }
-        for m in other {
+    }
+    for (p, ms) in &b {
+        let ns = near(&a, p);
+        for m in ms {
             assert!(ns.iter().any(|n| close(n, m)), "{what}: en {p:?} sobra la normal {m:?} (eran {ns:?})");
         }
     }
@@ -573,4 +587,58 @@ fn library_assets_bring_their_rig_and_animations() {
     modeleasy_geom::import::refresh(&mut doc, None);
     let (_, after, ..) = posed_surface(&doc, "saludar", 0.5);
     assert!(before.distance(after) > 1e-3, "{before} → {after}");
+}
+
+#[test]
+fn scatter_copies_come_back_from_gpu_instances() {
+    // Con el objeto girado y un pivote: el nodo de las copias deshace el
+    // desplazamiento de la malla.
+    let mut doc = Document::load(examples().join("campos.json")).unwrap();
+    let isla = &mut doc.objects[0];
+    isla.position = [1.0, 0.0, -0.5];
+    isla.rotation = [0.0, 30.0, 0.0];
+    isla.pivot = Some(modeleasy_core::Pivot::Point([0.7, 0.2, -1.1]));
+    // Escala uniforme en las piedras: con una no uniforme, las aristas vivas de
+    // una instancia se deciden antes de escalarla (como en los motores).
+    let Op::Scatter { scale, .. } = &mut isla.ops[5] else { panic!("{:?}", isla.ops[5]) };
+    *scale = Some(modeleasy_core::Field::new("0.6 + 0.9 * random(p + 7)"));
+    let scene = evaluate(&doc).unwrap();
+    let copies: usize = scene.get("isla").unwrap().mesh.copies.iter().map(|c| c.matrices.len()).sum();
+    assert!(copies > 50, "{copies}");
+    let dir = temp_dir("campos");
+    let gltf_json = |name: &str, target| {
+        let options = modeleasy_io::ExportOptions::for_target(target, &scene);
+        let summary = modeleasy_io::export_with(&doc, &scene, &dir.join(name), options).unwrap();
+        let bytes = std::fs::read(dir.join(name)).unwrap();
+        let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        (serde_json::from_slice::<serde_json::Value>(&bytes[20..20 + len]).unwrap(), summary)
+    };
+    let (json, summary) = gltf_json("campos.glb", None);
+    assert!(summary.contains(&format!("{copies} copias de scatter como instancias")), "{summary}");
+    assert_eq!(json["extensionsRequired"], serde_json::json!(["EXT_mesh_gpu_instancing"]));
+    let instanced: Vec<&serde_json::Value> = json["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|n| n["extensions"].get("EXT_mesh_gpu_instancing"))
+        .collect();
+    assert_eq!(instanced.len(), 2);
+    let counted: u64 =
+        instanced.iter().map(|e| json["accessors"][e["attributes"]["TRANSLATION"].as_u64().unwrap() as usize]["count"].as_u64().unwrap()).sum();
+    assert_eq!(counted as usize, copies);
+    // Godot no lee la extensión: copias en la malla.
+    let (json, _) = gltf_json("campos-godot.glb", Some(modeleasy_io::Target::Godot));
+    assert!(json.get("extensionsRequired").is_none() && !json.to_string().contains("EXT_mesh_gpu_instancing"));
+    // Las dos vuelven igual (no exactamente como el original: el terreno
+    // desplazado tiene cuadriláteros que no son planos y se triangulan de otra forma).
+    let (back, inline) = (importing(&dir, "campos.glb"), importing(&dir, "campos-godot.glb"));
+    assert_same_shape(&world_mesh(&inline), &world_mesh(&back), "campos.glb");
+    assert_same_normals(&inline, &back, "campos.glb");
+    assert_eq!(analyze(&world_mesh(&back)).triangles, analyze(&world_mesh(&doc)).triangles);
+    // Una op que cambia las copias después del scatter las deja en la malla.
+    doc.objects[0].ops.push(serde_json::from_str(r##"{"op": "paint", "color": "#ff0000"}"##).unwrap());
+    let scene = evaluate(&doc).unwrap();
+    let options = modeleasy_io::ExportOptions::for_target(None, &scene);
+    let summary = modeleasy_io::export_with(&doc, &scene, &dir.join("pintado.glb"), options).unwrap();
+    assert!(!summary.contains("instancias (EXT"), "{summary}");
 }

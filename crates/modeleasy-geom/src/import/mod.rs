@@ -1040,7 +1040,7 @@ impl AngleStats {
 }
 
 /// Junta los polígonos de una pieza soldando las posiciones repetidas.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Builder {
     mesh: Mesh,
     normals: Vec<Option<Vec<DVec3>>>,
@@ -1148,6 +1148,18 @@ impl Builder {
         self.mesh.faces.retain(|_| *k.next().unwrap());
         let mut k = keep.iter();
         self.normals.retain(|_| *k.next().unwrap());
+        // El sombreado se decide ya colocado: con escala no uniforme cambian
+        // los ángulos entre caras (y las normales van con la inversa traspuesta).
+        for p in &mut self.mesh.positions {
+            *p = transform.transform_point3(*p);
+        }
+        let linear = glam::DMat3::from_mat4(transform);
+        if linear != glam::DMat3::IDENTITY && linear.determinant().abs() > 1e-300 {
+            let normal_matrix = linear.inverse().transpose();
+            for n in self.normals.iter_mut().flatten().flatten() {
+                *n = normal_matrix * *n;
+            }
+        }
         file_shading(&mut self.mesh, &self.normals);
         // Los pesos siguen a los vértices que quedan (en el mismo orden).
         let mut used = vec![false; self.mesh.positions.len()];
@@ -1166,7 +1178,12 @@ impl Builder {
             .map(|e| e.0.iter().map(|d| transform.transform_vector3(*d)).collect())
             .collect();
         self.mesh.remove_unused_vertices();
-        self.mesh.transform(transform);
+        // En espejo, las caras se dan la vuelta (como `Mesh::transform`).
+        if transform.determinant() < 0.0 {
+            for f in &mut self.mesh.faces {
+                f.reverse();
+            }
+        }
         Built { mesh: self.mesh, skin, morph }
     }
 }

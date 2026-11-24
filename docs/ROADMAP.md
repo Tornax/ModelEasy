@@ -1,10 +1,10 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: Fase 8, campos (el grafo de nodos escrito como
-expresiones por punto: posición, normal, UV, color, máscaras, ruido): op
-`displace`, op `scatter` (copias de otro objeto por la superficie) y `field`
-en `mask`, `paint` y las selecciones. Ejemplo `examples/campos.json`.
+**2026-11-24.** Última tarea: las copias de `scatter` van al `.glb` como
+instancias (EXT_mesh_gpu_instancing) mientras ninguna op de después las
+cambie (`Mesh::copies`, `Copies::intact`); con target godot o unreal, en la
+malla. `import` lee la extensión. `campos.glb`: de 782 a 442 KB.
 
 **Siguiente:** plugins (Fase 8) o las mejoras menores de Pendiente.
 
@@ -44,7 +44,7 @@ diario completo que había aquí).
   del sol y entorno sin puntos sueltos.
 - **Fase 8, campos:** expresiones por punto (`modeleasy_core::field`: ruido
   Perlin, fbm, Voronoi, máscaras) en `displace`, `scatter`, `mask`, `paint` y
-  `select`.
+  `select`; las copias de `scatter`, instancias en el `.glb`.
 - **Fase 9.5, motores:** `tests/motores.rs` importa los ejemplos en
   gltf-validator, three.js y Godot (`sh crates/modeleasy-io/tests/motores/instalar.sh`
   y `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`).
@@ -75,9 +75,7 @@ diario completo que había aquí).
 **Fase 8, ecosistema**
 - [ ] Plugins
 - [ ] Menores: pintar máscaras con el pincel y verlas en la interfaz; los
-  campos como nodos en la interfaz (hoy, texto con su error debajo);
-  `scatter` como instancias en el `.glb` (EXT_mesh_gpu_instancing) en vez de
-  copias en la malla
+  campos como nodos en la interfaz (hoy, texto con su error debajo)
 
 **Fase 10, reestructuración contra las limitaciones**
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
@@ -313,10 +311,16 @@ diario completo que había aquí).
   menos de 45°; el `smooth_angle` del objeto no llega a las ops); en un
   vértice, la media de sus caras, y en un punto de `scatter`, la de su cara.
   `displace` solo mueve vértices: hace falta malla (segments, subdivide).
-- `scatter`: las copias van en la malla del objeto (no como instancias), así
-  que muchas copias pesan en el `.glb` (hasta 200 000 puntos y 2 millones de
-  caras); el reparto es al azar uniforme por área (sin `spacing`, puede
-  amontonar) y cambia entero si cambia la superficie de debajo.
+- `scatter`: las copias van en la malla del objeto (hasta 200 000 puntos y 2
+  millones de caras) y en el `.glb` como instancias (EXT_mesh_gpu_instancing,
+  requerida) solo si siguen como las dejó: una op de después que las toque o
+  que cambie cuántas caras hay delante, escala negativa, huesos, formas
+  clave, `lod`, `bake` o target godot/unreal (no la leen) las dejan en la
+  malla. En una instancia con escala no uniforme, las aristas vivas se
+  deciden antes de escalar (como en los motores; el visor, después), y sin UV
+  la proyección de caja sale de la malla repartida, no del sitio de la copia.
+  El reparto es al azar uniforme por área (sin `spacing`, puede amontonar) y
+  cambia entero si cambia la superficie de debajo.
 - Ediciones a mano (`sculpt`, `paint`, `cage_offsets`): cada vértice toma el
   valor del punto más cercano del trozo guardado si está a menos de media
   arista (la mayor del triángulo) y mira al mismo lado; si la superficie se

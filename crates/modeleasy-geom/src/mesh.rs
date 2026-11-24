@@ -261,6 +261,9 @@ pub struct Mesh {
     pub material_names: Vec<String>,
     /// Nombres de las máscaras (`Face::mask`), como mucho `MAX_MASKS`.
     pub mask_names: Vec<String>,
+    /// Copias que puso `scatter` (el `.glb` las lleva como instancias si
+    /// siguen como quedaron: `Copies::intact`).
+    pub copies: Vec<crate::scatter::Copies>,
 }
 
 fn newell_term(a: DVec3, b: DVec3) -> DVec3 {

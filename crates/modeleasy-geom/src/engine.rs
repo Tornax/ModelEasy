@@ -381,6 +381,24 @@ pub fn check(doc: &Document, scene: &EvaluatedScene, target: Target) -> EngineRe
         };
         notes.extend(note.map(String::from));
     }
+    // Copias de scatter: instancias en el .glb donde el motor las lee.
+    let copies: usize = exported
+        .iter()
+        .flat_map(|o| o.mesh.copies.iter().filter(|c| c.intact(&o.mesh)))
+        .map(|c| c.matrices.len())
+        .sum();
+    if copies > 0 {
+        notes.push(match target {
+            Target::Godot | Target::Unreal => format!(
+                "scatter: {} no lee EXT_mesh_gpu_instancing; las {copies} copias van como caras de la malla",
+                target.label()
+            ),
+            Target::Unity => format!("scatter: {copies} copias como instancias (EXT_mesh_gpu_instancing; glTFast 5 o posterior)"),
+            Target::Threejs => {
+                format!("scatter: {copies} copias como instancias (EXT_mesh_gpu_instancing): GLTFLoader las carga como InstancedMesh")
+            }
+        });
+    }
     // Esqueletos y animaciones.
     for o in &exported {
         let Some(sk) = doc.skeleton_of(o.index) else {
@@ -475,6 +493,19 @@ mod tests {
         let mut doc2 = doc.clone();
         doc2.objects[0].pivot = Some(Pivot::Anchor(PivotAnchor::Top));
         assert_eq!(object_pivot(&doc2, &scene, 0), DVec3::new(1.0, 5.0, 0.0));
+    }
+
+    #[test]
+    fn scatter_copies_are_instances_where_the_engine_reads_them() {
+        let (doc, scene) = scene(
+            r#"{"name": "x", "objects": [
+            {"name": "suelo", "ops": [{"op": "plane", "size": [4, 4]},
+                {"op": "scatter", "object": "poste", "count": 12, "select": "top"}]},
+            {"name": "poste", "visible": false, "ops": [{"op": "cube", "size": [0.1, 0.5, 0.1]}]}]}"#,
+        );
+        assert!(report(&doc, &scene, Target::Godot).contains("Godot no lee EXT_mesh_gpu_instancing; las 12 copias"));
+        assert!(report(&doc, &scene, Target::Unreal).contains("Unreal no lee EXT_mesh_gpu_instancing"));
+        assert!(report(&doc, &scene, Target::Threejs).contains("12 copias como instancias"));
     }
 
     #[test]

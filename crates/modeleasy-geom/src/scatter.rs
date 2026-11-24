@@ -1,12 +1,14 @@
 //! `scatter`: copias de una malla repartidas al azar por la superficie.
 
 use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
 
 use glam::{DMat4, DQuat, DVec3, IVec3};
 use modeleasy_core::field::{Inputs, Kind, Program, Value};
 use modeleasy_core::{Align, Field};
 
-use crate::mesh::{Mesh, MAX_MASKS};
+use crate::mesh::{Face, Mesh, MAX_MASKS};
 
 /// Puntos que se pueden probar como mucho (count o density × área).
 pub const MAX_POINTS: usize = 200_000;
@@ -15,6 +17,8 @@ pub const MAX_POINTS: usize = 200_000;
 const MAX_COPY_FACES: usize = 2_000_000;
 
 pub struct Params<'a> {
+    /// Nombre del objeto que se reparte (el de sus instancias en el `.glb`).
+    pub object: &'a str,
     pub count: Option<u32>,
     pub density: Option<f64>,
     pub weight: Option<&'a Field>,
@@ -24,6 +28,88 @@ pub struct Params<'a> {
     pub rotation: Option<&'a Field>,
     pub scale: Option<&'a Field>,
     pub tag: Option<&'a str>,
+}
+
+/// Copias que puso un `scatter`, para exportarlas como instancias
+/// (EXT_mesh_gpu_instancing) en vez de como caras de la malla.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Copies {
+    /// Objeto que se repartió.
+    pub object: String,
+    /// Su malla, en su espacio (como la copia `scatter`).
+    pub source: Arc<Mesh>,
+    /// Colocación de cada copia en la malla.
+    pub matrices: Vec<DMat4>,
+    /// Primera cara de la primera copia; las de cada copia van seguidas.
+    pub first_face: usize,
+}
+
+impl Copies {
+    /// Caras de la malla que ocupan las copias.
+    pub fn faces(&self) -> Range<usize> {
+        self.first_face..self.first_face + self.matrices.len() * self.source.faces.len()
+    }
+
+    /// Si las caras de las copias siguen como las dejó `scatter` (mismos
+    /// puntos, materiales, UV, color, máscaras y sombreado): una op de
+    /// después que las cambie, o que cambie cuántas caras hay delante,
+    /// hace que se exporten como caras de la malla.
+    pub fn intact(&self, mesh: &Mesh) -> bool {
+        let src = &*self.source;
+        let n = src.faces.len();
+        if n == 0 || self.faces().end > mesh.faces.len() {
+            return false;
+        }
+        fn material<'m>(m: &'m Mesh, f: &Face) -> Option<&'m str> {
+            f.material.map(|i| m.material_names[i as usize].as_str())
+        }
+        // Máscaras de la copia en el orden de la malla (append las reordena por nombre).
+        let mask_map: Vec<Option<usize>> =
+            src.mask_names.iter().map(|name| mesh.mask_names.iter().position(|m| m == name)).collect();
+        let masks_of = |s: &Face| -> Option<Vec<[f32; MAX_MASKS]>> {
+            let m = s.masks()?;
+            Some(
+                m.iter()
+                    .map(|sm| {
+                        let mut want = [0.0; MAX_MASKS];
+                        for (i, to) in mask_map.iter().enumerate() {
+                            if let Some(to) = to {
+                                want[*to] = sm[i];
+                            }
+                        }
+                        want
+                    })
+                    .collect(),
+            )
+        };
+        // Sin color es blanco y sin máscaras, 0 (paint y mask rellenan así las demás caras).
+        let same_colors = |a: &Face, s: &Face| match (a.colors(), s.colors()) {
+            (Some(x), Some(y)) => x == y,
+            (Some(c), None) | (None, Some(c)) => c.iter().all(|c| *c == [1.0; 4]),
+            (None, None) => true,
+        };
+        let same_masks = |a: &Face, s: &Face| match (a.masks(), masks_of(s)) {
+            (Some(x), Some(y)) => x == &y[..],
+            (Some(m), None) => m.iter().all(|m| m.iter().all(|v| *v == 0.0)),
+            (None, Some(m)) => m.iter().all(|m| m.iter().all(|v| *v == 0.0)),
+            (None, None) => true,
+        };
+        self.matrices.iter().enumerate().all(|(i, m)| {
+            mesh.faces[self.first_face + i * n..][..n].iter().zip(&src.faces).all(|(a, s)| {
+                a.verts.len() == s.verts.len()
+                    && a.holes.len() == s.holes.len()
+                    && a.holes.iter().zip(&s.holes).all(|(x, y)| x.len() == y.len())
+                    && a.all_verts()
+                        .zip(s.all_verts())
+                        .all(|(va, vs)| mesh.positions[va as usize] == m.transform_point3(src.positions[vs as usize]))
+                    && material(mesh, a) == material(src, s)
+                    && a.uv == s.uv
+                    && same_colors(a, s)
+                    && a.shading == s.shading
+                    && same_masks(a, s)
+            })
+        })
+    }
 }
 
 /// Generador pseudoaleatorio (splitmix64): reproducible con la misma semilla.
@@ -152,6 +238,8 @@ pub fn scatter(mesh: &mut Mesh, selected: &[bool], source: &Mesh, params: &Param
     }
 
     let tag = params.tag.map(|t| mesh.tag_id(t));
+    let first_face = mesh.faces.len();
+    let mut matrices = Vec::with_capacity(placed.len());
     for at in &placed {
         let m = copy_matrix(at, params.align, rotation.as_ref(), scale.as_ref());
         let mut copy = source.clone();
@@ -163,6 +251,14 @@ pub fn scatter(mesh: &mut Mesh, selected: &[bool], source: &Mesh, params: &Param
                 f.add_tag(t);
             }
         }
+        matrices.push(m);
+    }
+    // Las copias en espejo (escala negativa) dan la vuelta a sus caras: esas
+    // se quedan solo como caras de la malla.
+    if !matrices.is_empty() && matrices.iter().all(|m| m.determinant() > 0.0 && m.is_finite()) {
+        let mut source = source.clone();
+        source.copies.clear();
+        mesh.copies.push(Copies { object: params.object.to_string(), source: Arc::new(source), matrices, first_face });
     }
     Ok(placed.len())
 }
@@ -200,6 +296,7 @@ mod tests {
 
     fn params<'a>() -> Params<'a> {
         Params {
+            object: "copia",
             count: Some(50),
             density: None,
             weight: None,
@@ -240,6 +337,48 @@ mod tests {
         let mut other = mesh(r#"[{"op":"cube","size":[4,1,4],"center":[0,-0.5,0]}]"#);
         scatter(&mut other, &sel, &post, &Params { seed: 7, ..params() }).unwrap();
         assert_ne!(other.positions, ground.positions);
+    }
+
+    #[test]
+    fn copies_are_recorded_while_untouched() {
+        let ground = || mesh(r#"[{"op":"cube","size":[4,1,4],"center":[0,-0.5,0]}]"#);
+        let post = mesh(r#"[{"op":"cube","size":[0.02,0.2,0.02],"center":[0,0.1,0]}, {"op":"material","name":"metal"}]"#);
+        let placed = || {
+            let mut m = ground();
+            let top = m.find_tag("top").unwrap();
+            let sel: Vec<bool> = m.faces.iter().map(|f| f.has_tag(top)).collect();
+            scatter(&mut m, &sel, &post, &Params { count: Some(10), ..params() }).unwrap();
+            m
+        };
+        let m = placed();
+        let [copies] = &m.copies[..] else { panic!("{:?}", m.copies.len()) };
+        assert_eq!((copies.object.as_str(), copies.matrices.len(), copies.faces()), ("copia", 10, 6..66));
+        assert!(copies.intact(&m));
+        // Cada copia es la malla fuente en su sitio.
+        for (i, mat) in copies.matrices.iter().enumerate() {
+            let p = m.positions[m.faces[6 + 6 * i].verts[0] as usize];
+            assert_eq!(p, mat.transform_point3(post.positions[post.faces[0].verts[0] as usize]));
+        }
+        // Lo que se añade después no las toca; lo que las cambia, sí.
+        let after = |json: &str| {
+            let mut m = placed();
+            let ops: Vec<Op> = serde_json::from_str(json).unwrap();
+            for op in &ops {
+                crate::eval::apply_op(&mut m, op).unwrap();
+            }
+            m.copies.iter().all(|c| c.intact(&m))
+        };
+        assert!(after(r#"[{"op":"sphere","radius":0.5,"center":[0,2,0]}]"#));
+        assert!(after(r##"[{"op":"paint","color":"#ff0000","select":{"field":"p.y < -0.1"}}]"##));
+        assert!(!after(r##"[{"op":"paint","color":"#ff0000"}]"##));
+        assert!(!after(r#"[{"op":"delete","select":"bottom"}]"#));
+        assert!(!after(r#"[{"op":"translate","offset":[1,0,0]}]"#));
+        // En espejo (escala negativa) no se guardan.
+        let mut m = ground();
+        let sel = vec![true; m.faces.len()];
+        let s = Field::new("vec(-1, 1, 1)");
+        scatter(&mut m, &sel, &post, &Params { count: Some(3), scale: Some(&s), ..params() }).unwrap();
+        assert!(m.copies.is_empty());
     }
 
     #[test]

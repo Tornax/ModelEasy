@@ -106,9 +106,79 @@ pub(crate) fn from_khr(offset: [f32; 2], rotation: f32, scale: [f32; 2]) -> UvTr
     }
 }
 
+/// Copias de una malla colocadas por el nodo (las que exporta ModelEasy de `scatter`).
+const INSTANCING: &str = "EXT_mesh_gpu_instancing";
+
+/// Lee el glTF y lo valida; admite además como requeridas las extensiones
+/// que se interpretan aquí (el crate solo acepta las suyas).
+fn parse(bytes: &[u8]) -> Result<gltf::Gltf, String> {
+    let file = gltf::Gltf::from_slice_without_validation(bytes).map_err(|e| format!("glTF no válido: {e}"))?;
+    let mut root = file.document.into_json();
+    root.extensions_required.retain(|e| e != INSTANCING);
+    let document = gltf::Document::from_json(root).map_err(|e| format!("glTF no válido: {e}"))?;
+    Ok(gltf::Gltf { document, blob: file.blob })
+}
+
+/// Colocación de cada copia de un nodo con EXT_mesh_gpu_instancing, en sus
+/// ejes (None: sin la extensión).
+fn gpu_instances(node: &gltf::Node, file: &gltf::Document, buffers: &[Option<Vec<u8>>]) -> Result<Option<Vec<DMat4>>, String> {
+    let Some(ext) = node.extension_value(INSTANCING) else { return Ok(None) };
+    let accessor = |name: &str| -> Result<Option<gltf::Accessor>, String> {
+        let Some(i) = ext["attributes"].get(name) else { return Ok(None) };
+        let acc = i.as_u64().and_then(|i| file.accessors().nth(i as usize));
+        acc.map(Some).ok_or_else(|| format!("{INSTANCING}: {name} no es un accessor"))
+    };
+    let data = |b: gltf::Buffer| buffers.get(b.index()).and_then(|d| d.as_deref());
+    let bad = |name: &str| format!("{INSTANCING}: no se puede leer {name}");
+    let vec3 = |name: &str| -> Result<Option<Vec<DVec3>>, String> {
+        let Some(acc) = accessor(name)? else { return Ok(None) };
+        if acc.data_type() != gltf::accessor::DataType::F32 || acc.dimensions() != gltf::accessor::Dimensions::Vec3 {
+            return Err(bad(name));
+        }
+        let it = gltf::accessor::Iter::<[f32; 3]>::new(acc, data).ok_or_else(|| bad(name))?;
+        Ok(Some(it.map(|v| DVec3::from(v.map(f64::from))).collect()))
+    };
+    let translation = vec3("TRANSLATION")?;
+    let scale = vec3("SCALE")?;
+    let rotation: Option<Vec<DQuat>> = match accessor("ROTATION")? {
+        None => None,
+        Some(acc) => {
+            use gltf::accessor::{DataType, Iter};
+            let quat = |v: [f64; 4]| DQuat::from_array(v).normalize();
+            Some(match acc.data_type() {
+                DataType::F32 => Iter::<[f32; 4]>::new(acc, data).ok_or_else(|| bad("ROTATION"))?.map(|v| quat(v.map(f64::from))).collect(),
+                DataType::I8 => Iter::<[i8; 4]>::new(acc, data)
+                    .ok_or_else(|| bad("ROTATION"))?
+                    .map(|v| quat(v.map(|x| (x as f64 / 127.0).max(-1.0))))
+                    .collect(),
+                DataType::I16 => Iter::<[i16; 4]>::new(acc, data)
+                    .ok_or_else(|| bad("ROTATION"))?
+                    .map(|v| quat(v.map(|x| (x as f64 / 32767.0).max(-1.0))))
+                    .collect(),
+                _ => return Err(bad("ROTATION")),
+            })
+        }
+    };
+    let count = [translation.as_ref().map(Vec::len), rotation.as_ref().map(Vec::len), scale.as_ref().map(Vec::len)]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(0);
+    Ok(Some(
+        (0..count)
+            .map(|i| {
+                let t = translation.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(DVec3::ZERO);
+                let r = rotation.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(DQuat::IDENTITY);
+                let s = scale.as_ref().and_then(|v| v.get(i)).copied().unwrap_or(DVec3::ONE);
+                DMat4::from_scale_rotation_translation(s, r, t)
+            })
+            .collect(),
+    ))
+}
+
 pub(super) fn read(path: &Path) -> Result<Imported, String> {
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-    let file = gltf::Gltf::from_slice(&bytes).map_err(|e| format!("glTF no válido: {e}"))?;
+    let file = parse(&bytes)?;
     let dir = path.parent().unwrap_or(Path::new("."));
     let mut notes: Vec<String> = Vec::new();
 
@@ -616,10 +686,24 @@ pub(super) fn read(path: &Path) -> Result<Imported, String> {
         }
         // Lo que tiene piel ya está colocado (en la pose de enlace).
         let transform = if skinned { DMat4::IDENTITY } else { rigid_place };
-        let built = builder.finish_all(transform);
-        part_morphs.push((ids, built.morph));
-        parts.push(built.mesh);
-        part_weights.push(built.skin);
+        // Con EXT_mesh_gpu_instancing, una pieza por copia (las de una malla
+        // con piel no tienen sentido: la piel ya la coloca).
+        let copies = match gpu_instances(&node, &file, &buffers)? {
+            Some(list) if !skinned => list,
+            Some(_) => {
+                notes.push(format!("{part}: copias de una malla con piel (se importa una)"));
+                vec![DMat4::IDENTITY]
+            }
+            None => vec![DMat4::IDENTITY],
+        };
+        let last = copies.len().saturating_sub(1);
+        for (k, m) in copies.into_iter().enumerate() {
+            let piece = if k == last { std::mem::take(&mut builder) } else { builder.clone() };
+            let built = piece.finish_all(transform * m);
+            part_morphs.push((ids.clone(), built.morph));
+            parts.push(built.mesh);
+            part_weights.push(built.skin);
+        }
     }
 
     // Los desplazamientos de cada forma para los vértices de todas las piezas.

@@ -927,6 +927,7 @@ fn rebuild(src: &Mesh, st: &State, tface: &[u32]) -> Mesh {
         tag_names: src.tag_names.clone(),
         material_names: src.material_names.clone(),
         mask_names: src.mask_names.clone(),
+        copies: Vec::new(),
     };
     let alive: Vec<usize> = (0..st.tris.len()).filter(|&t| st.alive[t]).collect();
     let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();

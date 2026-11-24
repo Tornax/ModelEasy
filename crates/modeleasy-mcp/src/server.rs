@@ -132,7 +132,8 @@ desaparece); sin select, union junta todo e intersection deja lo común. Una car
 o density (puntos por m²), weight (campo: probabilidad 0-1 de quedarse; mask('hierba'), n.y > 0.8), spacing=0 (m entre copias), \
 seed=0, align=normal (+Y de la copia por la normal | up: de pie), rotation (campo, grados: número = sobre su +Y, vector = X→Y→Z), \
 scale (campo: número o vector), tag (caras de las copias)} copias en puntos al azar de select (reproducible): hierba, piedras, \
-remaches. Las copias conservan sus etiquetas. Ej.: rotation \"360 * random(p)\", scale \"0.7 + 0.6 * random(p + 1)\""),
+remaches. Las copias conservan sus etiquetas; en el .glb van como instancias (EXT_mesh_gpu_instancing) si ninguna op de \
+después las cambia (con target godot o unreal, en la malla). Ej.: rotation \"360 * random(p)\", scale \"0.7 + 0.6 * random(p + 1)\""),
     ("solidify", "{op: solidify, thickness} grosor hacia dentro; etiquetas inner y rim"),
     ("smooth", "{op: smooth, iterations=1, factor=0.5, mask}"),
     ("displace", "{op: displace, by (campo: número = metros por la normal de cada vértice; vector = en los ejes del objeto)} \
