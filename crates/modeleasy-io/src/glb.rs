@@ -301,6 +301,14 @@ fn tri_material_name(o: &modeleasy_geom::EvaluatedObject, m: Option<u16>) -> Opt
 
 /// Color final (material × color por vértice) de las esquinas de un
 /// triángulo, en lineal.
+/// Nombre glTF del atributo de una máscara: los propios de una aplicación
+/// empiezan por `_` (en mayúsculas, como los del estándar).
+pub fn mask_attribute(name: &str) -> String {
+    let clean: String =
+        name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' }).collect();
+    format!("_{clean}")
+}
+
 fn tri_colors(tm: &TriMesh, t: usize, material: Option<&modeleasy_core::Material>) -> [[f32; 3]; 3] {
     let base = material.map_or(Color::GRAY, |m| m.color).linear();
     tm.indices[t].map(|v| match tm.colors.get(v as usize) {
@@ -804,6 +812,9 @@ pub fn write_glb_with(
                     let shift = shift_of(o.mesh_source);
                     let (mut pos, mut nrm, mut idx) = (Vec::new(), Vec::new(), Vec::new());
                     let (mut uvs, mut uvs1, mut colors) = (Vec::new(), Vec::new(), Vec::new());
+                    // Las máscaras van como atributos propios (_NOMBRE), un número por vértice.
+                    let mask_names = if tm.masks.is_empty() { &[][..] } else { &o.basis().mask_names[..] };
+                    let mut masks: Vec<Vec<[f32; 1]>> = vec![Vec::new(); mask_names.len()];
                     for &t in &tris {
                         let cell = if paletted { cells.and_then(|c| c[t]) } else { None };
                         for (k, v) in tm.indices[t].into_iter().enumerate() {
@@ -829,6 +840,9 @@ pub fn write_glb_with(
                                     weights.push(w);
                                 }
                                 nrm.push(tm.normals[v as usize]);
+                                for (k, m) in masks.iter_mut().enumerate() {
+                                    m.push([tm.masks[v as usize][k]]);
+                                }
                                 if let Some(shapes) = &o.shapes {
                                     let src = tm.source[v as usize] as usize;
                                     let (f, c) = tm.corner[v as usize];
@@ -881,6 +895,9 @@ pub fn write_glb_with(
                     }
                     if !colors.is_empty() {
                         attributes["COLOR_0"] = json!(b.floats(&colors, "VEC4"));
+                    }
+                    for (name, values) in mask_names.iter().zip(&masks) {
+                        attributes[mask_attribute(name)] = json!(b.floats(values, "SCALAR"));
                     }
                     if !tangents_out.is_empty() {
                         attributes["TANGENT"] = json!(b.floats(&tangents_out, "VEC4"));
@@ -1819,6 +1836,45 @@ mod tests {
     fn json_chunk(bytes: &[u8]) -> Value {
         let len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
         serde_json::from_slice(&bytes[20..20 + len]).unwrap()
+    }
+
+    #[test]
+    fn masks_go_as_custom_vertex_attributes() {
+        // Un degradado de viento en una hoja: va como _VIENTO (y _LA_PUNTA)
+        // con el valor de cada vértice.
+        let doc = Document::from_json(
+            r#"{"name": "t", "objects": [{"name": "hoja", "ops": [
+                {"op": "plane", "size": [0.2, 1], "segments": [1, 4], "rotation": [90, 0, 0], "center": [0, 0.5, 0]},
+                {"op": "mask", "name": "viento", "value": 0, "to": 1},
+                {"op": "mask", "name": "la punta", "select": {"min": [null, 0.74, null]}}]}]}"#,
+        )
+        .unwrap();
+        let scene = evaluate(&doc).unwrap();
+        let (bytes, _) = write_glb_with(&doc, &scene, GlbOptions::default()).unwrap();
+        let json = json_chunk(&bytes);
+        let attrs = &json["meshes"][0]["primitives"][0]["attributes"];
+        let (g, buffers, _) = gltf::import_slice(&bytes).expect("importa");
+        let read = |name: &str| -> Vec<f32> {
+            let a = g.accessors().nth(attrs[name].as_u64().expect(name) as usize).unwrap();
+            assert_eq!((a.data_type(), a.dimensions()), (gltf::accessor::DataType::F32, gltf::accessor::Dimensions::Scalar));
+            let view = a.view().unwrap();
+            let start = view.offset() + a.offset();
+            let data = &buffers[view.buffer().index()][start..start + 4 * a.count()];
+            data.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect()
+        };
+        let pos = g.meshes().next().unwrap().primitives().next().unwrap();
+        let reader = pos.reader(|b| Some(&buffers[b.index()]));
+        let ys: Vec<f32> = reader.read_positions().unwrap().map(|p| p[1]).collect();
+        let (wind, tip) = (read("_VIENTO"), read("_LA_PUNTA"));
+        assert_eq!((wind.len(), tip.len()), (ys.len(), ys.len()));
+        for ((y, w), t) in ys.iter().zip(&wind).zip(&tip) {
+            assert!((w - y).abs() < 1e-5, "{y} {w}");
+            // En el borde de la selección el vértice va dos veces (0 y 1).
+            if (y - 0.75).abs() > 0.01 {
+                assert_eq!(*t, if *y > 0.75 { 1.0 } else { 0.0 }, "{y}");
+            }
+        }
+        assert_eq!(ys.iter().zip(&tip).filter(|(y, _)| (*y - 0.75).abs() < 0.01).map(|(_, t)| *t as i32).sum::<i32>(), 2);
     }
 
     #[test]

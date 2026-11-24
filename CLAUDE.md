@@ -41,8 +41,9 @@ MODELEASY_SCREENSHOT=/tmp/gui.png target/release/modeleasy-gui examples/casa.jso
 - La lista de herramientas MCP debe ocupar menos de 18 500 caracteres (test `tool_list_stays_small`):
   sé breve en las descripciones; `OPS_DOC` documenta las ops de forma compacta.
 - Las mallas nuevas se prueban con invariantes: cerradas, normales coherentes y volumen esperado.
-- UV y color van por esquina de cara (`Face::uv`, `Face::color`; válidos solo si
-  tienen la longitud de `verts`). Una op que cambia las esquinas de una cara usa
+- UV, color y máscaras van por esquina de cara (`Face::uv`, `Face::color`,
+  `Face::mask` con los nombres en `Mesh::mask_names`; válidos solo si tienen la
+  longitud de `verts`). Una op que cambia las esquinas de una cara usa
   `Face::set_corners`/`derived` (interpolando con `Corner::lerp`) o, si recorta
   dentro del plano, `attrs::AttrField`; `Face::reverse` en vez de `verts.reverse()`.
 - `boolean` con `object` lee otro objeto: la escena se evalúa en

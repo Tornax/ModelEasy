@@ -70,6 +70,7 @@ pub fn template(name: &str, materials: &[String]) -> Result<Op, String> {
         "simplify" => r#"{"op":"simplify","ratio":0.5}"#.into(),
         "delete" => r#"{"op":"delete","select":"top"}"#.into(),
         "tag" => r#"{"op":"tag","name":"nueva"}"#.into(),
+        "mask" => r#"{"op":"mask","name":"mascara"}"#.into(),
         "paint" => r##"{"op":"paint","color":"#4caf50"}"##.into(),
         "sculpt" => r#"{"op":"sculpt","surface":{"points":[],"triangles":[]},"offsets":[]}"#.into(),
         "material" => serde_json::json!({
@@ -132,6 +133,12 @@ fn falloff_row(ui: &mut Ui, ed: &mut Ed, falloff: &mut Option<f64>) {
             })
         },
     );
+}
+
+fn mask_row(ui: &mut Ui, ed: &mut Ed, id: Id, mask: &mut Option<String>) {
+    row(ui, "Máscara", "mask: una máscara (op mask) que escala el cambio en cada vértice", |ui| {
+        w::opt_text(ui, ed, id.with("mask"), mask, "ninguna")
+    });
 }
 
 /// Controles de los parámetros de `op`.
@@ -479,17 +486,19 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 ed.discrete();
             }
         }
-        Op::Translate { offset, falloff, select } => {
+        Op::Translate { offset, falloff, mask, select } => {
             row(ui, "Desplazar", "offset: [x, y, z]", |ui| {
                 w::numbers(ui, ed, "offset", offset, 0.01)
             });
             falloff_row(ui, ed, falloff);
+            mask_row(ui, ed, id, mask);
             selection(ui, ed, id.with("select"), select, env);
         }
         Op::Rotate {
             degrees,
             pivot,
             falloff,
+            mask,
             select,
         } => {
             row(ui, "Grados", "degrees: X→Y→Z", |ui| {
@@ -497,12 +506,14 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             });
             pivot_row(ui, ed, pivot);
             falloff_row(ui, ed, falloff);
+            mask_row(ui, ed, id, mask);
             selection(ui, ed, id.with("select"), select, env);
         }
         Op::Scale {
             factor,
             pivot,
             falloff,
+            mask,
             select,
         } => {
             row(ui, "Factor", "factor: [x, y, z]", |ui| {
@@ -510,6 +521,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             });
             pivot_row(ui, ed, pivot);
             falloff_row(ui, ed, falloff);
+            mask_row(ui, ed, id, mask);
             selection(ui, ed, id.with("select"), select, env);
         }
         Op::Extrude {
@@ -837,6 +849,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
         Op::Smooth {
             iterations,
             factor,
+            mask,
             select,
         } => {
             row(ui, "Pasadas", "iterations", |ui| {
@@ -845,6 +858,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             row(ui, "Factor", "factor: de 0 a 1", |ui| {
                 w::number_in(ui, ed, "factor", factor, 0.01, 0.0..=1.0)
             });
+            mask_row(ui, ed, id, mask);
             selection(ui, ed, id.with("select"), select, env);
         }
         Op::Simplify {
@@ -1035,6 +1049,24 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 ed.discrete();
             }
         }
+        Op::Mask { name, value, to, axis, falloff, select } => {
+            row(ui, "Máscara", "name: hasta 4 por objeto", |ui| {
+                w::text(ui, ed, id.with("name"), name, "nombre")
+            });
+            row(ui, "Valor", "value: de 0 a 1 (0 borra)", |ui| {
+                w::number_in(ui, ed, "value", value, 0.01, 0.0..=1.0)
+            });
+            row(ui, "Hasta", "to: degradado hasta este valor a lo largo del eje", |ui| {
+                w::optional(ui, ed, to, 0.0, |ui, ed, t| w::number_in(ui, ed, "to", t, 0.01, 0.0..=1.0))
+            });
+            if to.is_some() {
+                row(ui, "Eje", "axis del degradado", |ui| {
+                    w::choose_enum(ui, ed, id.with("axis"), axis, &[(Axis::X, "X"), (Axis::Y, "Y"), (Axis::Z, "Z")])
+                });
+            }
+            falloff_row(ui, ed, falloff);
+            selection(ui, ed, id.with("select"), select, env);
+        }
         Op::Material { name, select } => {
             let mut value = Some(name.clone());
             row(ui, "Material", "name: un material de la escena", |ui| {
@@ -1132,6 +1164,9 @@ fn selection(ui: &mut Ui, ed: &mut Ed, id: Id, sel: &mut Selection, env: &OpEnv)
                         Some("cualquiera"),
                     )
                 });
+                row(ui, "Máscara", "mask: caras en las que esta máscara (op mask) vale 0.5 o más", |ui| {
+                    w::opt_text(ui, ed, id.with("mask"), &mut sel.mask, "ninguna")
+                });
             });
         });
 }
@@ -1174,7 +1209,7 @@ mod tests {
             serde_json::from_str(
                 r#"{"op":"extrude","distance":0.123456789,"direction":[0,1,0],"select":
                 {"tags":["a","b"],"not_tags":["c"],"normal":[0,1,0],"angle":12.5,
-                 "min":[null,0.2,null],"max":[1,null,3],"material":"madera"}}"#,
+                 "min":[null,0.2,null],"max":[1,null,3],"material":"madera","mask":"m"}}"#,
             )
             .unwrap(),
         );

@@ -28,6 +28,8 @@ struct SelectionRepr {
     max: Option<[Option<f64>; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mask: Option<String>,
 }
 
 /// Qué caras afecta una operación. Vacía = todas.
@@ -48,6 +50,8 @@ pub struct Selection {
     pub max: Option<[Option<f64>; 3]>,
     /// Caras con este material asignado.
     pub material: Option<String>,
+    /// Caras en las que esta máscara (op mask) vale de media 0.5 o más.
+    pub mask: Option<String>,
 }
 
 impl Selection {
@@ -75,6 +79,7 @@ impl Selection {
             min: self.min,
             max: self.max,
             material: self.material.clone(),
+            mask: self.mask.clone(),
         }
     }
 
@@ -87,6 +92,7 @@ impl Selection {
             min: r.min,
             max: r.max,
             material: r.material,
+            mask: r.mask,
         }
     }
 }
@@ -127,7 +133,7 @@ impl JsonSchema for Selection {
             "type": ["string", "object"],
             "description": "Caras a las que afecta: una etiqueta (\"top\") o {tags: [cualquiera de], not_tags, \
                 normal: [x,y,z], angle: 30 (grados de tolerancia con normal), min: [x,y,z], max: [x,y,z] \
-                (caja que contiene el centro de la cara; null deja libre un eje), material}. \
+                (caja que contiene el centro de la cara; null deja libre un eje), material, mask (≥ 0.5)}. \
                 Todas las condiciones a la vez; vacía = todas las caras.",
             "properties": {
                 "tags": {"type": "array", "items": {"type": "string"}},
@@ -136,7 +142,8 @@ impl JsonSchema for Selection {
                 "angle": {"type": "number"},
                 "min": {"type": "array", "items": {"type": ["number", "null"]}},
                 "max": {"type": "array", "items": {"type": ["number", "null"]}},
-                "material": {"type": "string"}
+                "material": {"type": "string"},
+                "mask": {"type": "string"}
             }
         })
     }

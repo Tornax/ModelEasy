@@ -1,14 +1,15 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: Fase 10 g), fin de los arreglos sueltos:
-`unwrap` prueba rejillas partidas de antemano en trozos iguales (cilindro del
-60 al 69 %) y `convex` corta hasta el doble de piezas y junta las que menos
-aire añaden (silla con 6: de 123 a 102 % del volumen).
+**2026-11-24.** Última tarea: Fase 10 h), máscaras por vértice: la op `mask`
+(valor, degradado y caída) guarda hasta 4 máscaras con nombre por esquina de
+cara, que siguen a las caras por todas las ops; las leen `select` `mask`,
+translate/rotate/scale/smooth `mask`, el `assign` del esqueleto (suave), el
+`.glb` (`_NOMBRE`) y `render_views weights`.
 
-**Siguiente:** los atributos por vértice de la Fase 10 (pesos o máscaras y
-`assign` como op) o el grafo de nodos (Fase 8). Siguen sin ejecutar los tests
-de motores (9.5).
+**Siguiente:** el grafo de nodos (Fase 8), que ya tiene atributos que leer, o
+ejecutar los tests de motores (9.5). Pendiente menor: pintar máscaras con el
+pincel y verlas en la interfaz.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -63,6 +64,8 @@ diario completo que había aquí).
   vuelta, volúmenes de vidrio anidados, `render_views save` (.gif/.apng),
   sombras del visor en cascadas ajustadas a la cámara, rejillas partidas de
   antemano en `unwrap` y `convex` que corta de más y junta.
+- **Fase 10 h):** máscaras por vértice (op `mask`) que leen selecciones,
+  transformaciones, `smooth`, `assign` del esqueleto, `.glb` y vistas.
 
 ## Pendiente
 
@@ -76,10 +79,7 @@ diario completo que había aquí).
   falta ejecutarlos (`sh crates/modeleasy-io/tests/motores/instalar.sh` y
   `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`)
 
-**Fase 10, reestructuración contra las limitaciones** (orden recomendado)
-- [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
-  por vértice (deformar con caída, grafo de nodos) y `assign` como op que
-  marca caras, en vez de selecciones en el esqueleto).
+**Fase 10, reestructuración contra las limitaciones**
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
   skinning lineal en glTF, gizmos bajo escala no uniforme (cizalla), `Ni` en
   `.obj`. Caros aunque posibles: cáusticas (otro algoritmo de trazado) y un
@@ -296,6 +296,16 @@ diario completo que había aquí).
 - En la interfaz, el gizmo sobre la pose de un hueso de una cadena IK activa
   mueve su objetivo, y uno que gira del todo un `look_at` o `copy_rotation` no
   se posa (lo dice la barra de estado: baja su peso).
+- Máscaras (op `mask`): como mucho 4 por objeto (al juntar mallas, las que no
+  caben se pierden). Se guardan por esquina de cara, como el color: sin
+  `falloff` solo se escriben las esquinas de las caras seleccionadas, así que
+  el borde de la zona queda neto (y el vértice del borde va dos veces en el
+  `.glb`). El valor de un vértice es el mayor de sus esquinas (como en las
+  selecciones, está en la zona si lo está alguna de sus caras), así que borrar
+  con `value` 0 una zona pegada a otra marcada deja su borde en la otra; una
+  selección `mask` toma las caras con media ≥ 0.5. Los atributos `_NOMBRE` del
+  `.glb` son propios de la aplicación: three.js los lee; cada motor decide.
+  Sin pincel ni vista en la interfaz (sí `render_views weights`).
 - Ediciones a mano (`sculpt`, `paint`, `cage_offsets`): cada vértice toma el
   valor del punto más cercano del trozo guardado si está a menos de media
   arista (la mayor del triángulo) y mira al mismo lado; si la superficie se

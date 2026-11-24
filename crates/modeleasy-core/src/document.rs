@@ -1419,7 +1419,7 @@ impl Document {
         let o = &mut self.objects[i];
         o.scale = [1.0; 3];
         if !o.ops.is_empty() {
-            o.ops.push(Op::Scale { factor: s, pivot: Some([0.0; 3]), falloff: None, select: Selection::default() });
+            o.ops.push(Op::Scale { factor: s, pivot: Some([0.0; 3]), falloff: None, mask: None, select: Selection::default() });
         }
         if let Some(Pivot::Point(p)) = &mut o.pivot {
             mul(p);

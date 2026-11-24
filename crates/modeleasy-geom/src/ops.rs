@@ -37,18 +37,27 @@ fn center_of(mesh: &Mesh, verts: &[bool]) -> DVec3 {
 /// Aplica una transformación a los vértices de la selección. `build` da la
 /// matriz para el pivote y un peso (1 = el cambio entero); con `falloff`, los
 /// vértices a menos de esa distancia de la selección reciben un peso que cae
-/// suavemente hasta 0 (edición proporcional).
+/// suavemente hasta 0 (edición proporcional), y con `weight` (una máscara) el
+/// peso de cada vértice se multiplica por el suyo.
 pub fn transform_selection(
     mesh: &mut Mesh,
     mask: &[bool],
     build: impl Fn(DVec3, f64) -> DMat4,
     pivot: Option<[f64; 3]>,
     falloff: Option<f64>,
+    weight: Option<&[f64]>,
 ) -> Result<(), String> {
     let verts = selected_vertices(mesh, mask);
-    let pivot = match pivot {
-        Some(p) => finite3("pivot", p)?,
-        None => center_of(mesh, &verts),
+    let pivot = match (pivot, weight) {
+        (Some(p), _) => finite3("pivot", p)?,
+        (None, Some(w)) => {
+            let inside: Vec<bool> = verts.iter().zip(w).map(|(s, w)| *s && *w > 0.0).collect();
+            if !inside.contains(&true) {
+                return Err("la máscara vale 0 en toda la selección".into());
+            }
+            center_of(mesh, &inside)
+        }
+        (None, None) => center_of(mesh, &verts),
     };
     let m = build(pivot, 1.0);
     let falloff = match falloff {
@@ -58,11 +67,19 @@ pub fn transform_selection(
         Some(r) if r > 0.0 => Some(r),
         _ => None,
     };
-    if let Some(r) = falloff {
+    if falloff.is_some() || weight.is_some() {
         if m.determinant() <= 0.0 {
-            return Err("con falloff, la escala no puede ser negativa".into());
+            return Err("con falloff o mask, la escala no puede ser negativa".into());
         }
-        let weights = falloff_weights(mesh, &verts, r);
+        let mut weights = match falloff {
+            Some(r) => falloff_weights(mesh, &verts, r),
+            None => verts.iter().map(|s| if *s { 1.0 } else { 0.0 }).collect(),
+        };
+        if let Some(w) = weight {
+            for (x, w) in weights.iter_mut().zip(w) {
+                *x *= w.clamp(0.0, 1.0);
+            }
+        }
         for (i, w) in weights.into_iter().enumerate() {
             if w > 0.0 {
                 let m = if w >= 1.0 { m } else { build(pivot, w) };
@@ -139,9 +156,10 @@ pub fn translate(
     mask: &[bool],
     offset: [f64; 3],
     falloff: Option<f64>,
+    weight: Option<&[f64]>,
 ) -> Result<(), String> {
     let d = finite3("offset", offset)?;
-    transform_selection(mesh, mask, |_, w| DMat4::from_translation(d * w), None, falloff)
+    transform_selection(mesh, mask, |_, w| DMat4::from_translation(d * w), None, falloff, weight)
 }
 
 pub fn rotate(
@@ -150,6 +168,7 @@ pub fn rotate(
     degrees: [f64; 3],
     pivot: Option<[f64; 3]>,
     falloff: Option<f64>,
+    weight: Option<&[f64]>,
 ) -> Result<(), String> {
     finite3("degrees", degrees)?;
     let q = modeleasy_core::euler_quat(degrees);
@@ -164,6 +183,7 @@ pub fn rotate(
         },
         pivot,
         falloff,
+        weight,
     )
 }
 
@@ -173,6 +193,7 @@ pub fn scale(
     factor: [f64; 3],
     pivot: Option<[f64; 3]>,
     falloff: Option<f64>,
+    weight: Option<&[f64]>,
 ) -> Result<(), String> {
     let s = finite3("factor", factor)?;
     if s.x == 0.0 || s.y == 0.0 || s.z == 0.0 {
@@ -188,6 +209,7 @@ pub fn scale(
         },
         pivot,
         falloff,
+        weight,
     )
 }
 
@@ -294,8 +316,8 @@ pub fn extrude(
                 let (a, b) = (verts[i], verts[j]);
                 let inner = edges[&edge_key(a, b)].iter().any(|&g| g != f && region_of[g] == r);
                 if !inner {
-                    // Las paredes heredan el color de la arista, no la UV.
-                    let (ca, cb) = (mesh.faces[f].corner(i).color_only(), mesh.faces[f].corner(j).color_only());
+                    // Las paredes heredan el color y las máscaras de la arista, no la UV.
+                    let (ca, cb) = (mesh.faces[f].corner(i).without_uv(), mesh.faces[f].corner(j).without_uv());
                     let mut side = Face::new(Vec::new());
                     side.set_corners(vec![a, b, moved[&b], moved[&a]], &[ca, cb, cb, ca]);
                     side.material = mesh.faces[f].material;
@@ -1038,7 +1060,7 @@ pub fn solidify(mesh: &mut Mesh, thickness: f64) -> Result<(), String> {
         for (i, j) in face.corner_edges() {
             let (a, b) = (verts[i], verts[j]);
             if count[&edge_key(a, b)] == 1 {
-                let (ca, cb) = (face.corner(i).color_only(), face.corner(j).color_only());
+                let (ca, cb) = (face.corner(i).without_uv(), face.corner(j).without_uv());
                 let mut rim = Face::new(Vec::new());
                 rim.set_corners(vec![b, a, a + off, b + off], &[cb, ca, ca, cb]);
                 rim.material = face.material;
@@ -1053,7 +1075,15 @@ pub fn solidify(mesh: &mut Mesh, thickness: f64) -> Result<(), String> {
     Ok(())
 }
 
-pub fn smooth(mesh: &mut Mesh, mask: &[bool], iterations: u32, factor: f64) -> Result<(), String> {
+/// Suavizado laplaciano; con `weight` (una máscara), el factor de cada
+/// vértice se multiplica por el suyo.
+pub fn smooth(
+    mesh: &mut Mesh,
+    mask: &[bool],
+    iterations: u32,
+    factor: f64,
+    weight: Option<&[f64]>,
+) -> Result<(), String> {
     if !(1..=100).contains(&iterations) {
         return Err("iterations debe estar entre 1 y 100".into());
     }
@@ -1085,7 +1115,8 @@ pub fn smooth(mesh: &mut Mesh, mask: &[bool], iterations: u32, factor: f64) -> R
             }
             let avg: DVec3 =
                 neighbors[v].iter().map(|&u| old[u as usize]).sum::<DVec3>() / neighbors[v].len() as f64;
-            mesh.positions[v] = old[v] + (avg - old[v]) * factor;
+            let k = factor * weight.map_or(1.0, |w| w[v].clamp(0.0, 1.0));
+            mesh.positions[v] = old[v] + (avg - old[v]) * k;
         }
     }
     Ok(())
@@ -1147,6 +1178,67 @@ pub fn paint(
             })
             .collect();
         mesh.faces[f].color = colors;
+    }
+    Ok(())
+}
+
+/// Pone la máscara `name` en las caras seleccionadas: `value` (o un
+/// degradado hasta `to` a lo largo de `axis` en la caja de la selección),
+/// mezclado con lo que ya había según el peso de cada vértice (1 en la
+/// selección; con `falloff`, cae suavemente alrededor y también escribe en
+/// las esquinas de las caras vecinas).
+#[allow(clippy::too_many_arguments)]
+pub fn mask(
+    mesh: &mut Mesh,
+    selected: &[bool],
+    name: &str,
+    value: f64,
+    to: Option<f64>,
+    axis: usize,
+    falloff: Option<f64>,
+) -> Result<(), String> {
+    for (field, x) in [("value", Some(value)), ("to", to)] {
+        if x.is_some_and(|x| !(0.0..=1.0).contains(&x)) {
+            return Err(format!("{field} va de 0 a 1"));
+        }
+    }
+    let falloff = match falloff {
+        Some(r) if !(r.is_finite() && r >= 0.0) => return Err("falloff debe ser un número de metros ≥ 0".into()),
+        Some(r) if r > 0.0 => Some(r),
+        _ => None,
+    };
+    let channel = mesh.mask_id(name)?;
+    let verts = selected_vertices(mesh, selected);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for (v, used) in verts.iter().enumerate() {
+        if *used {
+            lo = lo.min(mesh.positions[v][axis]);
+            hi = hi.max(mesh.positions[v][axis]);
+        }
+    }
+    let span = (hi - lo).max(1e-12);
+    let target = |p: DVec3| match to {
+        Some(end) => value + (end - value) * ((p[axis] - lo) / span).clamp(0.0, 1.0),
+        None => value,
+    };
+    let weights = falloff.map(|r| falloff_weights(mesh, &verts, r));
+    for f in 0..mesh.faces.len() {
+        let face = &mesh.faces[f];
+        let corners = face.corner_verts();
+        let w: Vec<f64> = match &weights {
+            Some(w) => corners.iter().map(|&v| w[v as usize]).collect(),
+            None if selected[f] => vec![1.0; corners.len()],
+            None => continue,
+        };
+        if w.iter().all(|w| *w <= 0.0) {
+            continue;
+        }
+        let mut values = face.masks().map_or_else(|| vec![[0.0; crate::attrs::MAX_MASKS]; corners.len()], <[_]>::to_vec);
+        for ((m, &v), w) in values.iter_mut().zip(&corners).zip(&w) {
+            let old = m[channel] as f64;
+            m[channel] = (old + (target(mesh.positions[v as usize]) - old) * w) as f32;
+        }
+        mesh.faces[f].mask = values;
     }
     Ok(())
 }
@@ -1434,7 +1526,7 @@ mod tests {
 
         let mut m = cube([1.0; 3], [1, 1, 1]).unwrap();
         let all = vec![true; m.faces.len()];
-        scale(&mut m, &all, [-1.0, 1.0, 1.0], None, None).unwrap();
+        scale(&mut m, &all, [-1.0, 1.0, 1.0], None, None, None).unwrap();
         assert!(assert_closed(&m) > 0.0);
     }
 
@@ -1526,7 +1618,7 @@ mod tests {
         // Un cubo que cruza el plano por poco: se conserva el lado mayor.
         let mut m = cube([1.0; 3], [1, 1, 1]).unwrap();
         let all = vec![true; m.faces.len()];
-        translate(&mut m, &all, [0.3, 0.0, 0.0], None).unwrap();
+        translate(&mut m, &all, [0.3, 0.0, 0.0], None, None).unwrap();
         mirror(&mut m, &all, 0, 0.0, true).unwrap();
         let v = assert_closed(&m);
         assert!((v - 1.6).abs() < 1e-9, "{v}");
@@ -1536,7 +1628,7 @@ mod tests {
         // Solo la selección se corta; el resto recibe los vértices del corte.
         let mut m = cube([1.0, 1.0, 1.0], [1, 1, 1]).unwrap();
         let sel = mask(&m, "top");
-        translate(&mut m, &[true; 6], [0.3, 0.0, 0.0], None).unwrap();
+        translate(&mut m, &[true; 6], [0.3, 0.0, 0.0], None, None).unwrap();
         mirror(&mut m, &sel, 0, 0.0, true).unwrap();
         let r = analyze(&m);
         assert_eq!(r.inconsistent_edges, 0, "{r:?}");
@@ -1555,7 +1647,7 @@ mod tests {
         let mut m = crate::primitives::plane([1.0, 0.1], [10, 1]).unwrap();
         let mask: Vec<bool> = (0..m.faces.len()).map(|f| m.face_center(f).x < -0.4).collect();
         let before = m.positions.clone();
-        translate(&mut m, &mask, [0.0, 1.0, 0.0], Some(0.35)).unwrap();
+        translate(&mut m, &mask, [0.0, 1.0, 0.0], Some(0.35), None).unwrap();
         let lift = |x: f64| -> f64 {
             let v = before.iter().position(|p| (p.x - x).abs() < 1e-9 && p.z < 0.0).unwrap();
             m.positions[v].y - before[v].y
@@ -1566,8 +1658,8 @@ mod tests {
         assert_eq!(lift(0.0), 0.0);
         // Girar con caída reparte el giro; escalar en negativo, no.
         let mut r = crate::primitives::plane([1.0, 0.1], [10, 1]).unwrap();
-        rotate(&mut r, &mask, [0.0, 0.0, 270.0], Some([-0.45, 0.0, 0.0]), Some(0.2)).unwrap();
-        let err = scale(&mut r, &mask, [-1.0, 1.0, 1.0], None, Some(0.2)).unwrap_err();
+        rotate(&mut r, &mask, [0.0, 0.0, 270.0], Some([-0.45, 0.0, 0.0]), Some(0.2), None).unwrap();
+        let err = scale(&mut r, &mask, [-1.0, 1.0, 1.0], None, Some(0.2), None).unwrap_err();
         assert!(err.contains("negativa"), "{err}");
     }
 }

@@ -114,11 +114,12 @@ pub fn approx_bytes(mesh: &Mesh) -> usize {
         .faces
         .iter()
         .map(|f| {
-            5 * VEC + 8 + f.corner_count() * 4 + f.holes.len() * VEC + f.tags.len() * 2 + f.uv.len() * 16
+            6 * VEC + 8 + f.corner_count() * 4 + f.holes.len() * VEC + f.tags.len() * 2 + f.uv.len() * 16
                 + f.color.len() * 16
+                + f.mask.len() * 16
         })
         .sum();
-    let names: usize = mesh.tag_names.iter().chain(&mesh.material_names).map(|n| n.len() + VEC).sum();
+    let names: usize = mesh.tag_names.iter().chain(&mesh.material_names).chain(&mesh.mask_names).map(|n| n.len() + VEC).sum();
     std::mem::size_of::<Mesh>() + mesh.positions.len() * 24 + faces + names
 }
 

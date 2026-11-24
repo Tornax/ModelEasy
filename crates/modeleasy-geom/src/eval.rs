@@ -11,7 +11,7 @@ use crate::cache::{self, Key};
 use crate::mesh::Mesh;
 use crate::ops;
 use crate::primitives;
-use crate::select::{select_mask, select_required};
+use crate::select::{select_mask, select_required, vertex_mask};
 use crate::subdivide::{crease_edges, subdivide};
 
 /// Coloca una primitiva (rotación y centro), le pone la etiqueta extra y la añade.
@@ -183,17 +183,20 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
         Op::Loft { sections, smooth, segments, caps, center, rotation, tag } => {
             place(mesh, crate::curves::loft(sections, *smooth, *segments, *caps)?, *center, *rotation, tag)
         }
-        Op::Translate { offset, falloff, select } => {
+        Op::Translate { offset, falloff, mask: weight, select } => {
             let mask = select_required(mesh, select)?;
-            ops::translate(mesh, &mask, *offset, *falloff)
+            let weight = weight.as_deref().map(|m| vertex_mask(mesh, m)).transpose()?;
+            ops::translate(mesh, &mask, *offset, *falloff, weight.as_deref())
         }
-        Op::Rotate { degrees, pivot, falloff, select } => {
+        Op::Rotate { degrees, pivot, falloff, mask: weight, select } => {
             let mask = select_required(mesh, select)?;
-            ops::rotate(mesh, &mask, *degrees, *pivot, *falloff)
+            let weight = weight.as_deref().map(|m| vertex_mask(mesh, m)).transpose()?;
+            ops::rotate(mesh, &mask, *degrees, *pivot, *falloff, weight.as_deref())
         }
-        Op::Scale { factor, pivot, falloff, select } => {
+        Op::Scale { factor, pivot, falloff, mask: weight, select } => {
             let mask = select_required(mesh, select)?;
-            ops::scale(mesh, &mask, *factor, *pivot, *falloff)
+            let weight = weight.as_deref().map(|m| vertex_mask(mesh, m)).transpose()?;
+            ops::scale(mesh, &mask, *factor, *pivot, *falloff, weight.as_deref())
         }
         Op::Extrude { distance, direction, individual, tag, side_tag, select } => {
             let mask = select_required(mesh, select)?;
@@ -271,9 +274,10 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             require_geometry(mesh)?;
             ops::solidify(mesh, *thickness)
         }
-        Op::Smooth { iterations, factor, select } => {
+        Op::Smooth { iterations, factor, mask: weight, select } => {
             let mask = select_required(mesh, select)?;
-            ops::smooth(mesh, &mask, *iterations, *factor)
+            let weight = weight.as_deref().map(|m| vertex_mask(mesh, m)).transpose()?;
+            ops::smooth(mesh, &mask, *iterations, *factor, weight.as_deref())
         }
         Op::Simplify { ratio, triangles, error, attributes, select } => {
             require_geometry(mesh)?;
@@ -345,6 +349,13 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             let mask = select_required(mesh, select)?;
             ops::material(mesh, &mask, name);
             Ok(())
+        }
+        Op::Mask { name, value, to, axis, falloff, select } => {
+            if name.trim().is_empty() {
+                return Err("la máscara necesita un nombre".into());
+            }
+            let mask = select_required(mesh, select)?;
+            ops::mask(mesh, &mask, name, *value, *to, axis.index(), *falloff)
         }
         Op::Sculpt { surface, offsets } => {
             crate::surface::sculpt(mesh, surface, offsets);
@@ -1113,5 +1124,109 @@ mod tests {
         doc.objects[0].scale = [1.0, 2.0, 1.0];
         doc.objects[1].rotation = [0.0, 45.0, 0.0];
         assert!(doc.apply_scale("mesa").unwrap_err().contains("girado"));
+    }
+
+    fn ops_of(json: &str) -> Vec<Op> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn masks_follow_the_faces_and_select_them_later() {
+        // La máscara de la tapa sigue a sus caras por inset, subdivide,
+        // boolean, mirror y simplify, y una selección la encuentra después.
+        let m = evaluate_ops(&ops_of(
+            r#"[{"op": "cube", "segments": [2, 2, 2]},
+                {"op": "mask", "name": "tapa", "select": "top"},
+                {"op": "inset", "amount": 0.05, "select": "front"},
+                {"op": "subdivide", "smooth": false},
+                {"op": "cylinder", "radius": 0.1, "height": 2, "rotation": [90, 0, 0], "center": [0.3, 0.3, 0], "tag": "broca"},
+                {"op": "boolean", "operation": "difference", "select": "broca"},
+                {"op": "mirror", "axis": "x"},
+                {"op": "simplify", "ratio": 0.6},
+                {"op": "tag", "name": "marcada", "select": {"mask": "tapa"}}]"#,
+        ))
+        .unwrap();
+        assert_eq!(m.mask_names, ["tapa"]);
+        let r = analyze(&m);
+        assert!(r.issues().is_empty(), "{:?}", r.issues());
+        let marked = m.find_tag("marcada").unwrap();
+        for (f, face) in m.faces.iter().enumerate() {
+            let up = m.face_normal(f).y > 0.99 && m.face_center(f).y > 0.49;
+            assert_eq!(face.has_tag(marked), up, "cara {f} en {}", m.face_center(f));
+        }
+        // Los vértices de arriba están en la máscara; los de abajo no.
+        let v = m.vertex_mask(0);
+        for (i, p) in m.positions.iter().enumerate() {
+            if p.y > 0.49 {
+                assert_eq!(v[i], 1.0, "{p}");
+            } else if p.y < 0.4 {
+                assert_eq!(v[i], 0.0, "{p}");
+            }
+        }
+        assert!(r.full().contains("máscaras: tapa"), "{}", r.full());
+    }
+
+    #[test]
+    fn mask_gradient_and_falloff_scale_edits() {
+        // Un degradado en x: translate con mask sube cada vértice lo que vale.
+        let m = evaluate_ops(&ops_of(
+            r#"[{"op": "plane", "size": [2, 2], "segments": [8, 2]},
+                {"op": "mask", "name": "viento", "value": 0, "to": 1, "axis": "x"},
+                {"op": "translate", "offset": [0, 1, 0], "mask": "viento"}]"#,
+        ))
+        .unwrap();
+        for p in &m.positions {
+            assert!((p.y - (p.x + 1.0) / 2.0).abs() < 1e-6, "{p}");
+        }
+        // Con falloff, la máscara se apaga alrededor de la selección (y
+        // también escribe en las caras de al lado).
+        let m = evaluate_ops(&ops_of(
+            r#"[{"op": "plane", "size": [4, 1], "segments": [8, 1]},
+                {"op": "mask", "name": "m", "falloff": 1, "select": {"max": [-1.5, null, null]}},
+                {"op": "smooth", "iterations": 5, "factor": 1, "mask": "m"}]"#,
+        ))
+        .unwrap();
+        let v = m.vertex_mask(0);
+        for (i, p) in m.positions.iter().enumerate() {
+            let want = if p.x <= -1.5 + 1e-9 {
+                1.0
+            } else {
+                let s: f64 = (1.0 - (p.x + 1.5)).max(0.0);
+                s * s * (3.0 - 2.0 * s)
+            };
+            assert!((v[i] - want).abs() < 1e-5, "{p}: {} ≠ {want}", v[i]);
+        }
+        // Una máscara que no existe y la quinta máscara son errores claros.
+        let err = evaluate_ops(&ops_of(r#"[{"op": "cube"}, {"op": "scale", "factor": [2, 2, 2], "mask": "nada"}]"#))
+            .unwrap_err();
+        assert!(err.contains("no existe la máscara 'nada'") && err.contains("op mask"), "{err}");
+        let err = evaluate_ops(&ops_of(r#"[{"op": "cube"}, {"op": "delete", "select": {"mask": "nada"}}]"#)).unwrap_err();
+        assert!(err.contains("no existe la máscara nada"), "{err}");
+        let five = (0..5).map(|i| format!(r#"{{"op": "mask", "name": "m{i}"}}"#)).collect::<Vec<_>>().join(",");
+        let err = evaluate_ops(&ops_of(&format!(r#"[{{"op": "cube"}}, {five}]"#))).unwrap_err();
+        assert!(err.contains("como mucho 4 máscaras"), "{err}");
+        let err = evaluate_ops(&ops_of(r#"[{"op": "cube"}, {"op": "mask", "name": "a", "value": 2}]"#)).unwrap_err();
+        assert!(err.contains("value va de 0 a 1"), "{err}");
+    }
+
+    #[test]
+    fn boolean_with_an_object_keeps_both_masks() {
+        let doc: Document = serde_json::from_str(
+            r#"{"name": "x", "objects": [
+                {"name": "pieza", "ops": [{"op": "cube"}, {"op": "mask", "name": "a", "select": "top"},
+                    {"op": "boolean", "operation": "union", "object": "otra"}]},
+                {"name": "otra", "visible": false, "position": [0.5, 0, 0],
+                 "ops": [{"op": "cube", "size": [0.5, 0.5, 0.5]}, {"op": "mask", "name": "b", "select": "right"}]}]}"#,
+        )
+        .unwrap();
+        let scene = evaluate(&doc).unwrap();
+        let m = &scene.get("pieza").unwrap().mesh;
+        assert_eq!(m.mask_names, ["a", "b"]);
+        let b = select_mask(m, &modeleasy_core::Selection { mask: Some("b".into()), ..Default::default() });
+        let picked: Vec<usize> = (0..m.faces.len()).filter(|&f| b[f]).collect();
+        assert!(!picked.is_empty());
+        for f in picked {
+            assert!(m.face_normal(f).x > 0.99 && (m.face_center(f).x - 0.75).abs() < 1e-9, "{}", m.face_center(f));
+        }
     }
 }

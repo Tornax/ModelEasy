@@ -13,6 +13,7 @@ pub fn select_mask(mesh: &Mesh, sel: &Selection) -> Vec<bool> {
         .material
         .as_ref()
         .map(|m| mesh.material_names.iter().position(|n| n == m).map(|i| i as u16));
+    let mask = sel.mask.as_ref().map(|m| mesh.find_mask(m));
     let normal = sel.normal.map(|n| DVec3::from(n).normalize_or_zero());
     let cos_limit = sel.angle_or_default().to_radians().cos();
 
@@ -27,6 +28,11 @@ pub fn select_mask(mesh: &Mesh, sel: &Selection) -> Vec<bool> {
             }
             if let Some(m) = material {
                 if m.is_none() || face.material != m {
+                    return false;
+                }
+            }
+            if let Some(m) = mask {
+                if m.is_none_or(|m| mesh.face_mask(fi, m) < 0.5) {
                     return false;
                 }
             }
@@ -74,8 +80,29 @@ pub fn select_required(mesh: &Mesh, sel: &Selection) -> Result<Vec<bool>, String
     if !missing.is_empty() {
         msg.push_str(&format!(" (no existe la etiqueta {})", missing.join(", ")));
     }
+    if let Some(m) = sel.mask.as_deref().filter(|m| mesh.find_mask(m).is_none()) {
+        msg.push_str(&format!(" (no existe la máscara {m}; máscaras: {})", mask_list(mesh)));
+    }
     msg.push_str(&format!("; etiquetas: {}", tag_summary(mesh)));
     Err(msg)
+}
+
+/// "a, b" con las máscaras de la malla, o "ninguna".
+pub fn mask_list(mesh: &Mesh) -> String {
+    if mesh.mask_names.is_empty() {
+        "ninguna".into()
+    } else {
+        mesh.mask_names.join(", ")
+    }
+}
+
+/// Valor de la máscara `name` en cada vértice (`Mesh::vertex_mask`); error
+/// si la malla no la tiene.
+pub fn vertex_mask(mesh: &Mesh, name: &str) -> Result<Vec<f64>, String> {
+    match mesh.find_mask(name) {
+        Some(m) => Ok(mesh.vertex_mask(m)),
+        None => Err(format!("no existe la máscara '{name}' (máscaras: {}); créala antes con la op mask", mask_list(mesh))),
+    }
 }
 
 /// "top(1), side(16)…" con el número de caras de cada etiqueta.

@@ -186,12 +186,18 @@ fn is_heat(m: &WeightMode) -> bool {
     *m == WeightMode::Heat
 }
 
-/// Caras que van enteras con un hueso (fijan sus vértices antes de repartir el resto).
+/// Caras que van enteras con un hueso (fijan sus vértices antes de repartir
+/// el resto). Con `mask`, cada vértice va con el hueso en la medida de la
+/// máscara (1 = entero; en medio, mezclado con los pesos calculados).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BoneAssign {
     pub bone: String,
+    #[serde(default, skip_serializing_if = "Selection::is_all")]
     pub select: Selection,
+    /// Máscara de la malla (op mask) que da cuánto va cada vértice con el hueso.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<String>,
 }
 
 /// Esqueleto de un objeto: huesos y cómo se calculan los pesos de los vértices.

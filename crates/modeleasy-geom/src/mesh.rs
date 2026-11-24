@@ -6,7 +6,7 @@ use glam::{DVec2, DVec3};
 
 use crate::triangulate::{triangulate, triangulate_loops};
 
-pub use crate::attrs::{AttrField, Corner};
+pub use crate::attrs::{AttrField, Corner, MAX_MASKS};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Face {
@@ -26,6 +26,9 @@ pub struct Face {
     pub uv: Vec<DVec2>,
     /// Color RGBA lineal de cada esquina, como `uv`.
     pub color: Vec<[f32; 4]>,
+    /// Valor (0 a 1) de cada máscara de `Mesh::mask_names` en cada esquina,
+    /// como `uv`; vacío = 0 en todas.
+    pub mask: Vec<[f32; MAX_MASKS]>,
     /// Sombreado (suave o plano) de la cara.
     pub shading: Shading,
 }
@@ -105,9 +108,14 @@ impl Face {
         (!self.color.is_empty() && self.color.len() == self.corner_count()).then_some(&self.color[..])
     }
 
+    /// Máscaras de las esquinas, si las tiene todas.
+    pub fn masks(&self) -> Option<&[[f32; MAX_MASKS]]> {
+        (!self.mask.is_empty() && self.mask.len() == self.corner_count()).then_some(&self.mask[..])
+    }
+
     /// Atributos de la esquina `i` (en el orden de `corner_verts`).
     pub fn corner(&self, i: usize) -> Corner {
-        Corner { uv: self.uvs().map(|u| u[i]), color: self.colors().map(|c| c[i]) }
+        Corner { uv: self.uvs().map(|u| u[i]), color: self.colors().map(|c| c[i]), mask: self.masks().map(|m| m[i]) }
     }
 
     /// Atributos de todas las esquinas (en el orden de `corner_verts`).
@@ -129,6 +137,7 @@ impl Face {
         debug_assert_eq!(self.corner_count(), corners.len());
         self.uv = corners.iter().map(|c| c.uv).collect::<Option<Vec<_>>>().unwrap_or_default();
         self.color = corners.iter().map(|c| c.color).collect::<Option<Vec<_>>>().unwrap_or_default();
+        self.mask = corners.iter().map(|c| c.mask).collect::<Option<Vec<_>>>().unwrap_or_default();
     }
 
     /// Una cara nueva (sin agujeros) con las etiquetas, el material y el
@@ -157,6 +166,13 @@ impl Face {
             }
         } else {
             self.color.clear();
+        }
+        if self.masks().is_some() {
+            for r in &ranges {
+                self.mask[r.clone()].reverse();
+            }
+        } else {
+            self.mask.clear();
         }
         self.verts.reverse();
         for h in &mut self.holes {
@@ -202,6 +218,7 @@ impl Face {
     pub fn clear_attributes(&mut self) {
         self.uv.clear();
         self.color.clear();
+        self.mask.clear();
     }
 
     pub fn add_tag(&mut self, tag: u16) {
@@ -242,6 +259,8 @@ pub struct Mesh {
     pub faces: Vec<Face>,
     pub tag_names: Vec<String>,
     pub material_names: Vec<String>,
+    /// Nombres de las máscaras (`Face::mask`), como mucho `MAX_MASKS`.
+    pub mask_names: Vec<String>,
 }
 
 fn newell_term(a: DVec3, b: DVec3) -> DVec3 {
@@ -294,6 +313,46 @@ impl Mesh {
                 (self.material_names.len() - 1) as u16
             }
         }
+    }
+
+    pub fn find_mask(&self, name: &str) -> Option<usize> {
+        self.mask_names.iter().position(|m| m == name)
+    }
+
+    /// Canal de la máscara `name`, creándolo si hace falta.
+    pub fn mask_id(&mut self, name: &str) -> Result<usize, String> {
+        if let Some(i) = self.find_mask(name) {
+            return Ok(i);
+        }
+        if self.mask_names.len() >= MAX_MASKS {
+            return Err(format!(
+                "como mucho {MAX_MASKS} máscaras por objeto (ya tiene {})",
+                self.mask_names.join(", ")
+            ));
+        }
+        self.mask_names.push(name.to_string());
+        Ok(self.mask_names.len() - 1)
+    }
+
+    /// Valor de la máscara `channel` en cada vértice: el mayor de sus
+    /// esquinas (un vértice está en ella si lo está alguna de sus caras, como
+    /// en las selecciones).
+    pub fn vertex_mask(&self, channel: usize) -> Vec<f64> {
+        let mut out = vec![0.0; self.positions.len()];
+        for f in &self.faces {
+            if let Some(m) = f.masks() {
+                for (v, m) in f.all_verts().zip(m) {
+                    let o = &mut out[v as usize];
+                    *o = f64::max(*o, m[channel] as f64);
+                }
+            }
+        }
+        out
+    }
+
+    /// Valor medio de la máscara `channel` en las esquinas de la cara `f`.
+    pub fn face_mask(&self, f: usize, channel: usize) -> f64 {
+        self.faces[f].masks().map_or(0.0, |m| m.iter().map(|c| c[channel] as f64).sum::<f64>() / m.len() as f64)
     }
 
     pub fn add_vertex(&mut self, p: DVec3) -> u32 {
@@ -421,6 +480,10 @@ impl Mesh {
         self.faces.iter().any(|f| f.colors().is_some())
     }
 
+    pub fn has_mask(&self) -> bool {
+        !self.mask_names.is_empty() && self.faces.iter().any(|f| f.masks().is_some())
+    }
+
     pub fn triangle_count(&self) -> usize {
         self.faces.iter().map(|f| (f.corner_count() + 2 * f.holes.len()).saturating_sub(2)).sum()
     }
@@ -467,14 +530,28 @@ impl Mesh {
         }
     }
 
-    /// Añade otra malla, traduciendo sus etiquetas y materiales.
+    /// Añade otra malla, traduciendo sus etiquetas, materiales y máscaras
+    /// (las que no caben en `MAX_MASKS` se pierden).
     pub fn append(&mut self, other: &Mesh) {
         let offset = self.positions.len() as u32;
         self.positions.extend_from_slice(&other.positions);
         let tag_map: Vec<u16> = other.tag_names.iter().map(|t| self.tag_id(t)).collect();
         let mat_map: Vec<u16> = other.material_names.iter().map(|m| self.material_id(m)).collect();
+        let mask_map: Vec<Option<usize>> = other.mask_names.iter().map(|m| self.mask_id(m).ok()).collect();
+        let same_masks = mask_map.iter().enumerate().all(|(i, m)| *m == Some(i));
         for f in &other.faces {
             let mut face = f.clone();
+            if !same_masks {
+                for m in &mut face.mask {
+                    let mut out = [0.0; MAX_MASKS];
+                    for (i, to) in mask_map.iter().enumerate() {
+                        if let Some(to) = to {
+                            out[*to] = m[i];
+                        }
+                    }
+                    *m = out;
+                }
+            }
             face.map_verts(|v| v + offset);
             face.tags.clear();
             for &t in &f.tags {

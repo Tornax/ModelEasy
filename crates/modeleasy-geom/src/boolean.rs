@@ -240,6 +240,7 @@ pub(crate) fn union_solids(src: &Mesh, hulls: &[(Vec<DVec3>, usize)]) -> Result<
         faces: Vec::new(),
         tag_names: src.tag_names.clone(),
         material_names: src.material_names.clone(),
+        mask_names: src.mask_names.clone(),
     };
     let fields = crate::attrs::face_fields(&faces);
     append_result(&mut out, &faces, &solid, &vec![false; faces.faces.len()], None, &fields, usize::MAX)?;
@@ -539,6 +540,7 @@ pub fn boolean(mesh: &mut Mesh, mask: &[bool], op: BoolOp, tag: Option<&str>) ->
         faces: Vec::new(),
         tag_names: mesh.tag_names.clone(),
         material_names: mesh.material_names.clone(),
+        mask_names: mesh.mask_names.clone(),
     };
     out.faces = mesh.faces[..n]
         .iter()

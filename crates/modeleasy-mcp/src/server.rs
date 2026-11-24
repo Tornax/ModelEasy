@@ -42,7 +42,7 @@ Convenciones: metros, Y arriba, el frente del modelo mira a +Z. Apoya los objeto
 Flujo recomendado:
 1. create_scene y set_material.
 2. add_object con sus ops (op_doc da los campos de cada una). Un objeto puede juntar varias primitivas (piezas sueltas). Usa objetos distintos \
-para lo que lleve otra transformación o se repita (instance_of reutiliza la malla); para otro material basta la op material.
+para lo que lleve otra transformación o se repita (instance_of reutiliza la malla); para otro material basta la op material. Una zona que usan varias ops (o el shader del motor: viento, desgaste) se marca con la op mask.
 3. render_views para VER el resultado: vistas ortográficas a la misma escala con rejilla en metros y una \
 perspectiva. Magenta = caras vistas por detrás (normales invertidas o agujeros). highlight pinta en naranja lo \
 que selecciona un select: compruébalo antes de extruir o borrar. Para ver todos los lados, views turntable; \
@@ -77,8 +77,8 @@ object): malla editable, piezas etiquetadas con su nombre. EDICIONES (sobre sele
 | rotate degrees | scale factor | extrude distance, tag, side_tag | inset amount | bevel amount, segments | \
 subdivide levels | bisect origin, normal, keep, fill | mirror axis | boolean operation, select u object (herramienta) \
 | array count, offset, rotation | solidify thickness | smooth | merge | simplify ratio o triangles | delete | flip | \
-tag name | shade angle, sharp: sombreado por caras | material name | uv mode | paint color | ao distance: oclusión en el color por vértice | sculpt (del pincel). select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
-max, material}.";
+tag name | shade angle, sharp: sombreado por caras | material name | mask name: máscara por vértice | uv mode | paint color | ao distance: oclusión en el color por vértice | sculpt (del pincel). select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
+max, material, mask}.";
 
 /// Detalle de cada operación (y de select) para op_doc; campo=valor por
 /// defecto. Un test comprueba que no falte ningún campo.
@@ -106,9 +106,10 @@ malla editable con UV, colores y materiales (los de una escena, completos); cada
 nombre; sigue los cambios del archivo. Sus huesos y piezas animadas (glTF o escena) dan al objeto su skeleton \
 (weights imported; se rehacen con la op) y cada animación, una con pista clip; sus morph targets (y las formas clave de una escena), shape_keys (params que cambian morphs) con sus animaciones; sus cámaras van a la escena. library lista los assets de una carpeta."),
     ("ediciones", "Actúan sobre select (por defecto todas las caras)."),
-    ("translate", "{op: translate, offset, falloff (m: lo de alrededor se mueve en parte, con caída suave)}"),
-    ("rotate", "{op: rotate, degrees: [x,y,z], pivot (centro de la selección), falloff}"),
-    ("scale", "{op: scale, factor: [x,y,z], pivot, falloff}"),
+    ("translate", "{op: translate, offset, falloff (m: lo de alrededor se mueve en parte, con caída suave), mask \
+(máscara que escala el cambio en cada vértice)}"),
+    ("rotate", "{op: rotate, degrees: [x,y,z], pivot (centro de la selección), falloff, mask}"),
+    ("scale", "{op: scale, factor: [x,y,z], pivot, falloff, mask}"),
     ("extrude", "{op: extrude, distance, direction (normal media de cada región), individual=false, tag (caras movidas), \
 side_tag (paredes)} negativo = hundir"),
     ("inset", "{op: inset, amount (m desde el borde), depth=0, individual=false (cada cara aparte; si no, por regiones), \
@@ -127,7 +128,7 @@ cerrados que hacen de herramienta sobre las piezas cerradas que tocan (differenc
 desaparece); sin select, union junta todo e intersection deja lo común. Una cara agujereada sigue siendo una (con contornos interiores)"),
     ("array", "{op: array, count (total), offset=[0,0,0], rotation=[0,0,0] (grados por copia), pivot=[0,0,0], merge=false}"),
     ("solidify", "{op: solidify, thickness} grosor hacia dentro; etiquetas inner y rim"),
-    ("smooth", "{op: smooth, iterations=1, factor=0.5}"),
+    ("smooth", "{op: smooth, iterations=1, factor=0.5, mask}"),
     ("merge", "{op: merge, distance=0.0001} suelda vértices"),
     ("simplify", "{op: simplify, ratio (fracción de triángulos que quedan), triangles (cuántos quedan), error (desviación máx. en m), \
 attributes=1 (peso de UV y color por vértice frente a la forma; 0 = solo la forma)} menos polígonos sin deformar bordes, costuras UV, \
@@ -136,6 +137,11 @@ materiales ni etiquetas"),
     ("flip", "{op: flip} invierte normales"),
     ("tag", "{op: tag, name, remove=false}"),
     ("material", "{op: material, name} material de la escena para esas caras"),
+    ("mask", "{op: mask, name, value=1 (0-1; 0 borra), to (degradado hasta este valor según axis=y en la caja de \
+select), falloff (m: se apaga alrededor)} máscara con nombre: un valor por vértice (hasta 4 por objeto; 0 donde no \
+se puso) que siguen las ops siguientes. La leen select mask, mask de translate, rotate, scale y smooth, el assign del \
+skeleton (mask: cuánto va con el hueso; 1 = entero) y el .glb (atributo _NOMBRE: viento o desgaste en el shader); \
+render_views weights la muestra"),
     ("shade", "{op: shade, angle=30 (grados; 0 = plano, 180 = todo suave), sharp=false (el borde de select queda \
 vivo)} sombreado de esas caras, que las sigue por las ops (y al importar el objeto) y manda sobre smooth_angle"),
     ("uv", "{op: uv, mode=box (box: desde el lado de la caja al que mira | plane: según axis | cylinder: \
@@ -178,8 +184,8 @@ add | subtract | erase (vuelve a los calculados), con bone; cage: push | pull | 
 strokes: [[x,y,z], ...] (toques, en el espacio del objeto, llevados a la superficie)}. Mira los pesos con \
 render_views bones. Al cambiar skeleton, bake o shape_keys sin paint, cage_offsets o sculpt se conservan los de antes"),
     ("select", "una etiqueta (\"top\") o {tags: [...] (alguna), not_tags, normal: [x,y,z], angle=30 (grados), \
-min: [x,y,z], max: [x,y,z] (caja que contiene el centro de la cara; null deja libre un eje), material}; \
-todas las condiciones a la vez."),
+min: [x,y,z], max: [x,y,z] (caja que contiene el centro de la cara; null deja libre un eje), material, mask \
+(máscara ≥ 0.5)}; todas las condiciones a la vez."),
 ];
 
 /// El detalle de las ops pedidas (todas si no se pide ninguna).
@@ -519,7 +525,7 @@ pub struct AddObjectArgs {
     /// Esqueleto: {bones: [{name, parent, head: [x,y,z] (articulación), tail, deform=true, roll (grados: ejes
     /// propios como Blender, +Y a la punta; sus claves giran y escalan en ellos), twist_segments (2-8: reparte el giro
     /// sobre su eje y el del hijo de la punta: antebrazo), limits}] en la malla; weights=heat (suave: personajes) | rigid (cada pieza suelta con un hueso: máquinas) | voxel (por volumen: piezas que se atraviesan, ropa) | imported (los del .glb de import); assign:
-    /// [{bone, select}] fija caras; constraints: ik, look_at, copy_rotation (op_doc constraints)}.
+    /// [{bone, select o mask}] fija caras; constraints: ik, look_at, copy_rotation (op_doc constraints)}.
     #[serde(default)]
     #[schemars(schema_with = "object_schema")]
     pub skeleton: Option<Value>,
@@ -673,7 +679,7 @@ pub struct RenderArgs {
     pub path: String,
     /// front, back, right, left, top, bottom, perspective (por defecto front, right, top, perspective), uv (rojo = solapes), bake (rojo = sin superficie de from), una cámara o turntable (8 vistas alrededor; turntable:<cámara>).
     pub views: Option<Vec<String>>,
-    /// Lado de cada vista en píxeles (por defecto 400).
+    /// Píxeles de cada vista (400).
     pub size: Option<u32>,
     /// Solo estos objetos.
     pub objects: Option<Vec<String>>,
@@ -681,7 +687,7 @@ pub struct RenderArgs {
     pub wireframe: Option<bool>,
     /// Cuadros según las UV (rojiza = sin UV): costuras y estiramientos.
     pub checker: Option<bool>,
-    /// Resalta en naranja las caras que selecciona `select` en `object`.
+    /// Resalta en naranja `select` en `object`.
     pub highlight: Option<HighlightArgs>,
     /// Dibuja el LOD N de los objetos con lod.
     pub lod: Option<usize>,
@@ -694,7 +700,7 @@ pub struct RenderArgs {
     pub times: Option<Vec<f64>>,
     /// Dibuja los huesos.
     pub bones: Option<bool>,
-    /// Colorea por el peso de este hueso (azul 0, rojo 1).
+    /// Colorea por el peso de este hueso o el valor de esta máscara (op mask): azul 0, rojo 1.
     pub weights: Option<String>,
     /// Guarda en .gif/.apng la animation o, sin ella, una vuelta (cámara: la de views).
     pub save: Option<String>,
@@ -1626,17 +1632,28 @@ impl ModelEasyServer {
                 ));
                 opts.highlight = Some((h.object.clone(), mask));
             }
-            if let Some(bone) = &a.weights {
+            if let Some(name) = &a.weights {
+                // Un hueso o, en los objetos que no lo tienen, una máscara.
+                let (mut bones, mut masks) = (0, 0);
                 for e in &scene.objects {
                     let sk = doc.objects[e.mesh_source].skeleton.as_ref();
-                    if let Some(w) = sk.zip(e.skin.as_deref()).and_then(|(sk, skin)| modeleasy_geom::skin::bone_weights(sk, skin, bone)) {
+                    if let Some(w) = sk.zip(e.skin.as_deref()).and_then(|(sk, skin)| modeleasy_geom::skin::bone_weights(sk, skin, name)) {
                         opts.weights.push((e.name.clone(), w));
+                        bones += 1;
+                    } else if let Some(m) = e.mesh.find_mask(name) {
+                        opts.weights.push((e.name.clone(), e.mesh.vertex_mask(m).into_iter().map(|x| x as f32).collect()));
+                        masks += 1;
                     }
                 }
                 if opts.weights.is_empty() {
-                    return Err(format!("weights: ningún objeto con esqueleto tiene el hueso '{bone}'"));
+                    return Err(format!("weights: ningún objeto tiene el hueso o la máscara '{name}'"));
                 }
-                notes.push(format!("pesos de '{bone}': azul 0, verde, amarillo, rojo 1"));
+                let what = match (bones, masks) {
+                    (0, _) => format!("máscara '{name}'"),
+                    (_, 0) => format!("pesos de '{name}'"),
+                    _ => format!("pesos o máscara '{name}'"),
+                };
+                notes.push(format!("{what}: azul 0, verde, amarillo, rojo 1"));
             }
             let (img, legends) = match (&a.animation, &times) {
                 (Some(name), Some(times)) => {
@@ -2290,6 +2307,30 @@ mod tests {
             .await
             .unwrap();
         assert!(out.contains("pierden los cambios de una op borrada: alta"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn masks_are_shown_and_analyzed() {
+        let root = temp_root("mascaras");
+        let s = ModelEasyServer::new(root.clone());
+        let p = "hierba.json";
+        s.create_scene(args(json!({"path": p}))).await.unwrap();
+        let out = s
+            .add_object(args(json!({"path": p, "name": "mata", "ops": [
+                {"op": "cylinder", "radius": 0.05, "height": 1, "center": [0, 0.5, 0], "segments": 6},
+                {"op": "subdivide", "smooth": false},
+                {"op": "mask", "name": "viento", "value": 0, "to": 1},
+                {"op": "translate", "offset": [0.2, 0, 0], "mask": "viento"}]})))
+            .await
+            .unwrap();
+        assert!(out.contains("mata"), "{out}");
+        let report = s.analyze(args(json!({"path": p, "object": "mata"}))).await.unwrap();
+        assert!(report.contains("máscaras: viento"), "{report}");
+        let img = s.render_views(args(json!({"path": p, "views": ["front"], "size": 64, "weights": "viento"}))).await.unwrap();
+        assert!(serde_json::to_string(&img).unwrap().contains("máscara 'viento'"));
+        let err = s.render_views(args(json!({"path": p, "weights": "nada"}))).await.unwrap_err();
+        assert!(err.contains("'nada'"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

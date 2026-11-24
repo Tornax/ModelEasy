@@ -40,6 +40,8 @@ pub struct MeshReport {
     pub uv: Option<crate::uv::UvStats>,
     /// Caras con color por vértice.
     pub colored_faces: usize,
+    /// Cada máscara: nombre, vértices en los que vale más de 0 y valor máximo.
+    pub masks: Vec<(String, usize, f64)>,
 }
 
 pub fn analyze(mesh: &Mesh) -> MeshReport {
@@ -51,6 +53,13 @@ pub fn analyze(mesh: &Mesh) -> MeshReport {
         tags: tag_summary(mesh),
         uv: crate::uv::uv_stats(mesh),
         colored_faces: mesh.faces.iter().filter(|f| f.colors().is_some()).count(),
+        masks: (0..mesh.mask_names.len())
+            .map(|m| {
+                let values = mesh.vertex_mask(m);
+                let used = values.iter().filter(|x| **x > 0.0).count();
+                (mesh.mask_names[m].clone(), used, values.iter().copied().fold(0.0, f64::max))
+            })
+            .collect(),
         ..MeshReport::default()
     };
     let scale = r.bbox.map(|(lo, hi)| (hi - lo).length()).unwrap_or(1.0).max(1e-9);
@@ -395,6 +404,14 @@ impl MeshReport {
         }
         if self.colored_faces > 0 {
             s.push_str(&format!("color por vértice en {} de {} caras\n", self.colored_faces, self.faces));
+        }
+        if !self.masks.is_empty() {
+            let list: Vec<String> = self
+                .masks
+                .iter()
+                .map(|(name, used, max)| format!("{name} ({used} vértices, hasta {max:.2})"))
+                .collect();
+            s.push_str(&format!("máscaras: {}\n", list.join(", ")));
         }
         if self.overlapping_pieces > 0 {
             s.push_str(&format!(

@@ -141,8 +141,8 @@ impl Quadric {
     }
 }
 
-/// Atributos de una cuña: u, v, r, g, b, a.
-const ATTRS: usize = 6;
+/// Atributos de una cuña: u, v, r, g, b, a y las máscaras.
+const ATTRS: usize = 6 + crate::attrs::MAX_MASKS;
 /// Valores de los atributos de una cuña, escalados a metros (None = no lo tiene).
 type Attrs = [Option<f64>; ATTRS];
 
@@ -155,6 +155,11 @@ fn corner_attrs(c: &Corner, scale: &[f64; ATTRS]) -> Attrs {
     if let Some(col) = c.color {
         for k in 0..4 {
             out[2 + k] = Some(col[k] as f64 * scale[2 + k]);
+        }
+    }
+    if let Some(m) = c.mask {
+        for (k, x) in m.iter().enumerate() {
+            out[6 + k] = Some(*x as f64 * scale[6 + k]);
         }
     }
     for j in 0..ATTRS {
@@ -176,6 +181,13 @@ fn set_attrs(c: &mut Corner, scale: &[f64; ATTRS], value: impl Fn(usize) -> Opti
         for k in 0..4 {
             if let Some(x) = get(2 + k) {
                 col[k] = x.clamp(0.0, 1.0) as f32;
+            }
+        }
+    }
+    if let Some(m) = &mut c.mask {
+        for (k, x) in m.iter_mut().enumerate() {
+            if let Some(v) = get(6 + k) {
+                *x = v.clamp(0.0, 1.0) as f32;
             }
         }
     }
@@ -678,7 +690,7 @@ impl State {
 type RegionKey = (Option<u16>, Vec<u16>, (Option<u32>, u32));
 
 /// Clave de una cuña: vértice, región (material y etiquetas) y atributos.
-type WedgeKey = (u32, u32, Option<[i64; 2]>, Option<[i32; 4]>);
+type WedgeKey = (u32, u32, Option<[i64; 2]>, Option<[i32; 4]>, Option<[i32; crate::attrs::MAX_MASKS]>);
 
 /// Simplifica hasta `target` triángulos o hasta que el siguiente colapso se
 /// aparte más de `max_error` metros (contando la UV y el color). `mask`: caras
@@ -733,6 +745,7 @@ pub fn simplify_weighted(
                     region,
                     c.uv.map(|uv| [(uv.x * 1e6).round() as i64, (uv.y * 1e6).round() as i64]),
                     c.color.map(|c| c.map(|x| (x * 1e5).round() as i32)),
+                    c.mask.map(|m| m.map(|x| (x * 1e5).round() as i32)),
                 );
                 *wedge_of.entry(key).or_insert_with(|| {
                     wedges.push(c);
@@ -871,10 +884,11 @@ fn attribute_scale(
     if weight.is_nan() || weight <= 0.0 {
         return scale;
     }
-    let (mut area3, mut area_uv, mut color) = (0.0, 0.0, false);
+    let (mut area3, mut area_uv, mut color, mut mask) = (0.0, 0.0, false, false);
     for (tri, w) in tris.iter().zip(tw) {
         let c = w.map(|w| wedges[w as usize]);
         color |= c.iter().any(|c| c.color.is_some());
+        mask |= c.iter().any(|c| c.mask.is_some());
         if let [Some(a), Some(b), Some(d)] = c.map(|c| c.uv) {
             let p = tri.map(|v| mesh.positions[v as usize]);
             area3 += (p[1] - p[0]).cross(p[2] - p[0]).length() * 0.5;
@@ -885,14 +899,17 @@ fn attribute_scale(
         scale[0] = (area3 / area_uv).sqrt() * weight;
         scale[1] = scale[0];
     }
-    if color {
+    if color || mask {
         let (lo, hi) = mesh.positions.iter().fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(lo, hi), p| {
             (lo.min(*p), hi.max(*p))
         });
         let diagonal = (hi - lo).length();
         if diagonal > 0.0 {
-            for k in 2..ATTRS {
-                scale[k] = COLOR_SCALE * diagonal * weight;
+            // Las máscaras cuentan como el color.
+            let from = if color { 2 } else { 6 };
+            let to = if mask { ATTRS } else { 6 };
+            for s in &mut scale[from..to] {
+                *s = COLOR_SCALE * diagonal * weight;
             }
         }
     }
@@ -909,6 +926,7 @@ fn rebuild(src: &Mesh, st: &State, tface: &[u32]) -> Mesh {
         faces: Vec::new(),
         tag_names: src.tag_names.clone(),
         material_names: src.material_names.clone(),
+        mask_names: src.mask_names.clone(),
     };
     let alive: Vec<usize> = (0..st.tris.len()).filter(|&t| st.alive[t]).collect();
     let mut by_edge: HashMap<(u32, u32), Vec<usize>> = HashMap::new();

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use glam::DVec3;
 
-use crate::mesh::Mesh;
+use crate::mesh::{Mesh, MAX_MASKS};
 use crate::uv::box_uv;
 
 #[derive(Clone, Debug, Default)]
@@ -16,6 +16,9 @@ pub struct TriMesh {
     /// Color RGBA lineal de cada vértice; vacío si ninguna cara tiene color
     /// (las que no lo tienen, blanco).
     pub colors: Vec<[f32; 4]>,
+    /// Máscaras de cada vértice (`Mesh::mask_names`); vacío si la malla no
+    /// tiene (las caras sin ellas, 0).
+    pub masks: Vec<[f32; MAX_MASKS]>,
     pub indices: Vec<[u32; 3]>,
     /// Cara de la malla original de cada triángulo.
     pub tri_face: Vec<u32>,
@@ -28,8 +31,8 @@ pub struct TriMesh {
     pub corner: Vec<(u32, u32)>,
 }
 
-/// Vértice de salida: vértice de la malla, normal cuantizada, UV y color.
-type CornerKey = (u32, [i32; 3], [u32; 2], [u32; 4]);
+/// Vértice de salida: vértice de la malla, normal cuantizada, UV, color y máscaras.
+type CornerKey = (u32, [i32; 3], [u32; 2], [u32; 4], [u32; MAX_MASKS]);
 
 /// Ángulo que forma la esquina `v` de la cara (para ponderar normales).
 pub(crate) fn corner_angle(pts: &[DVec3], i: usize) -> f64 {
@@ -113,6 +116,7 @@ pub fn build_trimesh(mesh: &Mesh, smooth_angle: Option<f64>) -> TriMesh {
     let normals = corner_normals(mesh, smooth_angle);
     let mut out = TriMesh::default();
     let with_color = mesh.has_color();
+    let with_mask = mesh.has_mask();
     let mut lookup: HashMap<CornerKey, u32> = HashMap::new();
     for (fi, f) in mesh.faces.iter().enumerate() {
         let nf = mesh.face_normal(fi);
@@ -125,17 +129,20 @@ pub fn build_trimesh(mesh: &Mesh, smooth_angle: Option<f64>) -> TriMesh {
             Some(c) => c.to_vec(),
             None => vec![[1.0; 4]; pts.len()],
         };
+        let masks = f.masks();
         let corner_ids: Vec<u32> = f
             .all_verts()
             .enumerate()
             .map(|(i, v)| {
                 let n = normals[fi][i];
                 let (uv, color) = (uvs[i], colors[i]);
+                let mask = masks.map_or([0.0; MAX_MASKS], |m| m[i]);
                 let key = (
                     v,
                     (n * 1e4).round().as_ivec3().to_array(),
                     uv.map(f32::to_bits),
                     color.map(f32::to_bits),
+                    mask.map(f32::to_bits),
                 );
                 *lookup.entry(key).or_insert_with(|| {
                     out.positions.push(mesh.positions[v as usize].as_vec3().to_array());
@@ -145,6 +152,9 @@ pub fn build_trimesh(mesh: &Mesh, smooth_angle: Option<f64>) -> TriMesh {
                     out.uvs.push(uv);
                     if with_color {
                         out.colors.push(color);
+                    }
+                    if with_mask {
+                        out.masks.push(mask);
                     }
                     (out.positions.len() - 1) as u32
                 })

@@ -297,14 +297,27 @@ pub fn compute_with(
             .fixed(mesh, skeleton, &bones),
         _ => vec![None; n],
     };
+    // Con una máscara, donde vale 1 fija el vértice y donde vale menos se
+    // mezcla al final con los pesos calculados (en orden).
+    let mut soft: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
     for (k, a) in skeleton.assign.iter().enumerate() {
         let mask = select_required(mesh, &a.select).map_err(|e| format!("assign {k}: {e}"))?;
         let local = bones.iter().position(|&b| skeleton.bones[b].name == a.bone).expect("validado");
-        for (f, face) in mesh.faces.iter().enumerate() {
-            if mask[f] {
-                for v in face.all_verts() {
-                    fixed_w[v as usize] = Some(vec![(local, 1.0)]);
-                }
+        let amount = match &a.mask {
+            Some(name) => crate::select::vertex_mask(mesh, name).map_err(|e| format!("assign {k}: {e}"))?,
+            None => vec![1.0; n],
+        };
+        let selected = crate::select::selected_vertices(mesh, &mask);
+        for v in 0..n {
+            let m = amount[v].clamp(0.0, 1.0);
+            if !selected[v] || m <= 0.0 {
+                continue;
+            }
+            if m >= 1.0 - 1e-6 {
+                fixed_w[v] = Some(vec![(local, 1.0)]);
+                soft[v].clear();
+            } else {
+                soft[v].push((local, m));
             }
         }
     }
@@ -521,6 +534,16 @@ pub fn compute_with(
                     });
                 }
             });
+        }
+    }
+
+    for (v, list) in soft.iter().enumerate() {
+        for &(b, m) in list {
+            let auto: f64 = (0..bones.len()).map(|j| weights[j][v].max(0.0)).sum();
+            for j in 0..bones.len() {
+                let a = if auto > 1e-12 { weights[j][v].max(0.0) / auto } else { 0.0 };
+                weights[j][v] = a * (1.0 - m) + if j == b { m } else { 0.0 };
+            }
         }
     }
 
@@ -1059,6 +1082,38 @@ mod tests {
         assert_eq!(skin.bone_vertices, vec![28, 0]);
         sk.assign[0].select = modeleasy_core::Selection::tag("nada");
         assert!(compute(&mesh, &sk).unwrap_err().contains("assign 0"));
+    }
+
+    #[test]
+    fn assign_with_a_mask_blends_by_its_value() {
+        // Media máscara en la punta del antebrazo: la mitad de su peso va al
+        // brazo; donde vale 1, entero.
+        let (_, sk) = arm();
+        let mesh = ops(r#"[{"op": "cylinder", "radius": 0.15, "height": 2, "segments": 12, "rotation": [0, 0, 90]},
+            {"op": "bisect", "origin": [-0.5, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [0, 0, 0], "normal": [1, 0, 0]},
+            {"op": "bisect", "origin": [0.5, 0, 0], "normal": [1, 0, 0]},
+            {"op": "mask", "name": "medio", "value": 0.5, "select": {"min": [0.55, null, null]}},
+            {"op": "mask", "name": "entero", "select": {"max": [-0.55, null, null]}}]"#);
+        let mut sk = sk;
+        sk.assign = serde_json::from_str(r#"[{"bone": "antebrazo", "mask": "entero"}]"#).unwrap();
+        let before = compute(&mesh, &sk).unwrap();
+        sk.assign.insert(0, serde_json::from_str(r#"{"bone": "brazo", "mask": "medio"}"#).unwrap());
+        let skin = compute(&mesh, &sk).unwrap();
+        let w = |s: &Skin, v: usize, b: usize| s.influences(v).find(|e| e.0 == b).map_or(0.0, |e| e.1);
+        for (v, p) in mesh.positions.iter().enumerate() {
+            if p.x > 0.99 {
+                // (Los pesos finales descartan las influencias diminutas.)
+                let want = 0.5 + 0.5 * w(&before, v, 0);
+                assert!((w(&skin, v, 0) - want).abs() < 0.01 && w(&skin, v, 0) >= 0.5, "{p}: {:?}", skin.weights[v]);
+            }
+            if p.x < -0.99 {
+                assert_eq!(w(&skin, v, 1), 1.0, "{p}: {:?}", skin.weights[v]);
+            }
+        }
+        sk.assign[0].mask = Some("nada".into());
+        let err = compute(&mesh, &sk).unwrap_err();
+        assert!(err.contains("assign 0") && err.contains("máscara 'nada'"), "{err}");
     }
 
     #[test]

@@ -448,6 +448,9 @@ pub enum Op {
         /// suavemente (edición proporcional); sin él, solo la selección.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         falloff: Option<f64>,
+        /// Máscara (op mask) que escala el cambio en cada vértice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask: Option<String>,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
@@ -458,6 +461,9 @@ pub enum Op {
         pivot: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         falloff: Option<f64>,
+        /// Máscara (op mask) que escala el cambio en cada vértice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask: Option<String>,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
@@ -468,6 +474,9 @@ pub enum Op {
         pivot: Option<[f64; 3]>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         falloff: Option<f64>,
+        /// Máscara (op mask) que escala el cambio en cada vértice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask: Option<String>,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
@@ -621,6 +630,9 @@ pub enum Op {
         iterations: u32,
         #[serde(default = "half")]
         factor: f64,
+        /// Máscara (op mask) que escala el cambio en cada vértice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask: Option<String>,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
@@ -752,6 +764,27 @@ pub enum Op {
         /// Desplazamiento [dx, dy, dz] de cada punto de `surface`.
         offsets: Vec<[f32; 3]>,
     },
+    /// Máscara con nombre: un valor de 0 a 1 en cada vértice que siguen las
+    /// ops siguientes (como la UV y el color) y que leen las selecciones
+    /// (`mask`), translate, rotate, scale, smooth, el `assign` del esqueleto
+    /// y el `.glb`. Hasta 4 por objeto; donde no se ha puesto, vale 0.
+    Mask {
+        name: String,
+        /// Valor que se pone (0 borra).
+        #[serde(default = "one", skip_serializing_if = "is_one")]
+        value: f64,
+        /// Degradado de `value` a `to` a lo largo de `axis` en la caja de la selección.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<f64>,
+        #[serde(default = "axis_y", skip_serializing_if = "is_y")]
+        axis: Axis,
+        /// Metros alrededor de la selección en los que el valor se apaga
+        /// suavemente; sin él, solo las caras seleccionadas.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        falloff: Option<f64>,
+        #[serde(default, skip_serializing_if = "Selection::is_all")]
+        select: Selection,
+    },
     /// Asigna un material de la escena a las caras.
     Material {
         name: String,
@@ -797,6 +830,7 @@ impl Op {
             Op::Ao { .. } => "ao",
             Op::Shade { .. } => "shade",
             Op::Sculpt { .. } => "sculpt",
+            Op::Mask { .. } => "mask",
             Op::Material { .. } => "material",
         }
     }
@@ -854,6 +888,7 @@ impl Op {
             | Op::Paint { select, .. }
             | Op::Ao { select, .. }
             | Op::Shade { select, .. }
+            | Op::Mask { select, .. }
             | Op::Material { select, .. } => vec![select],
             Op::Subdivide { crease, .. } => crease.iter().collect(),
             _ => vec![],
@@ -880,6 +915,7 @@ impl Op {
             | Op::Paint { select, .. }
             | Op::Ao { select, .. }
             | Op::Shade { select, .. }
+            | Op::Mask { select, .. }
             | Op::Material { select, .. } => vec![select],
             Op::Subdivide { crease, .. } => crease.iter_mut().collect(),
             _ => vec![],
