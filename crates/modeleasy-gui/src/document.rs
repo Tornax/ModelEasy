@@ -200,14 +200,16 @@ impl SceneFile {
         self.save().err()
     }
 
-    /// Si cambió un archivo importado, pide evaluar otra vez (la evaluación
-    /// rehace solo las mallas que lo importan).
+    /// Si cambió un archivo importado o un plugin, pide evaluar otra vez (la
+    /// evaluación rehace solo las mallas que los usan).
     fn poll_imports(&mut self) -> Option<String> {
         let files: Vec<(PathBuf, Option<Stamp>)> = self
             .doc
             .as_ref()
             .map(|d| {
-                modeleasy_geom::import::scene_files(d)
+                let mut files = modeleasy_geom::import::scene_files(d);
+                files.extend(modeleasy_geom::plugin::scene_files(d));
+                files
                     .into_iter()
                     .map(|p| {
                         let s = stamp(&p);

@@ -1,12 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: las copias de `scatter` van al `.glb` como
-instancias (EXT_mesh_gpu_instancing) mientras ninguna op de después las
-cambie (`Mesh::copies`, `Copies::intact`); con target godot o unreal, en la
-malla. `import` lee la extensión. `campos.glb`: de 782 a 442 KB.
+**2026-11-24.** Última tarea: plugins (op `plugin`). Un manifiesto
+`<nombre>.json` con parámetros es una lista de ops con `$parámetros` y
+`"=expr"` o un programa (JSON por stdin/stdout, solo desde las carpetas del
+usuario); la caché y la interfaz siguen la versión de sus archivos.
+Ejemplos: `examples/plugins/mesa.json` y `examples/programas/engranaje`.
 
-**Siguiente:** plugins (Fase 8) o las mejoras menores de Pendiente.
+**Siguiente:** las mejoras menores de Pendiente (pintar y ver máscaras en la
+interfaz, campos como nodos); con ellas se cierra la fase 8.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -42,6 +44,9 @@ diario completo que había aquí).
   rápidas y visor, y el sol en el `.glb`; el suelo del trazado, difuso en los
   rebotes y con la luz rebotada de los objetos; filtro guiado por la sombra
   del sol y entorno sin puntos sueltos.
+- **Fase 8, plugins:** op `plugin` con macros de ops (`$parámetros`, `"=expr"`)
+  y programas externos desde las carpetas del usuario; `plugins` en la CLI,
+  `op_doc plugin` y editor por parámetro en la interfaz.
 - **Fase 8, campos:** expresiones por punto (`modeleasy_core::field`: ruido
   Perlin, fbm, Voronoi, máscaras) en `displace`, `scatter`, `mask`, `paint` y
   `select`; las copias de `scatter`, instancias en el `.glb`.
@@ -73,7 +78,6 @@ diario completo que había aquí).
 ## Pendiente
 
 **Fase 8, ecosistema**
-- [ ] Plugins
 - [ ] Menores: pintar máscaras con el pincel y verlas en la interfaz; los
   campos como nodos en la interfaz (hoy, texto con su error debajo)
 
@@ -311,6 +315,15 @@ diario completo que había aquí).
   menos de 45°; el `smooth_angle` del objeto no llega a las ops); en un
   vértice, la media de sus caras, y en un punto de `scatter`, la de su cara.
   `displace` solo mueve vértices: hace falta malla (segments, subdivide).
+- Plugins: una macro no puede llevar `import` ni ops que lean otros objetos
+  (`boolean` con `object`, `scatter`, `ao` con `objects`). Un programa recibe
+  las caras con agujeros ya partidas y sin máscaras ni sombreado (`from` los
+  copia de una cara recibida). La caché sigue la versión de los archivos del
+  plugin (con carpeta propia, todo lo de dentro, hasta 500; si no, el
+  manifiesto y lo que nombra `command`): un programa que lee algo de fuera de
+  ahí o que no da lo mismo con la misma entrada no se rehace solo. Los
+  programas de la carpeta de una escena no se ejecutan (hay que copiarlos a
+  las del usuario).
 - `scatter`: las copias van en la malla del objeto (hasta 200 000 puntos y 2
   millones de caras) y en el `.glb` como instancias (EXT_mesh_gpu_instancing,
   requerida) solo si siguen como las dejó: una op de después que las toque o

@@ -8,6 +8,7 @@ description = "Mallas poligonales de ModelEasy: primitivas, operaciones, evaluac
 glam.workspace = true
 manifold-rust.workspace = true
 modeleasy-core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 png.workspace = true
 zune-jpeg.workspace = true

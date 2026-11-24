@@ -220,6 +220,8 @@ struct SceneInfo {
     imports: Vec<PathBuf>,
     /// Objetos que ofrece como assets (`assets_of`).
     assets: Vec<String>,
+    /// Archivos de los plugins que usa (`plugin::scene_files`).
+    plugins: Vec<PathBuf>,
 }
 
 /// Datos de una escena .json, guardados por versión para no leerla en cada
@@ -240,6 +242,7 @@ fn scene_info(path: &Path) -> SceneInfo {
         .map(|d| SceneInfo {
             imports: direct_imports(&d),
             assets: assets_of(&d).into_iter().map(|i| d.objects[i].name.clone()).collect(),
+            plugins: crate::plugin::scene_files(&d),
         })
         .unwrap_or_default();
     let mut c = infos.lock().unwrap_or_else(|e| e.into_inner());
@@ -259,8 +262,8 @@ pub fn scene_assets(path: &Path) -> Vec<String> {
     }
 }
 
-/// El archivo y todo lo que importa, también a través de otras escenas
-/// (sin repetir, aunque se importen en ciclo).
+/// El archivo y todo lo que importa, también a través de otras escenas, y los
+/// archivos de los plugins que usan (sin repetir, aunque se importen en ciclo).
 fn with_dependencies(path: &Path) -> Vec<PathBuf> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
@@ -270,7 +273,10 @@ fn with_dependencies(path: &Path) -> Vec<PathBuf> {
             continue;
         }
         if is_scene(&p) {
-            stack.extend(scene_info(&p).imports);
+            let info = scene_info(&p);
+            stack.extend(info.imports);
+            // Los plugins no son escenas: no se leen como tales.
+            out.extend(info.plugins.into_iter().filter(|f| seen.insert(f.clone())));
         }
         out.push(p);
     }

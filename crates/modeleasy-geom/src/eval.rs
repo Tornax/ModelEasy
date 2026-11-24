@@ -402,11 +402,13 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             crate::surface::sculpt(mesh, surface, offsets);
             Ok(())
         }
+        Op::Plugin { name, params, select } => crate::plugin::apply(mesh, name, params, select, ctx),
     }
 }
 
 /// La op trabaja con caras con agujeros (`Face::holes`); a las demás se les
-/// parten antes en polígonos convexos (`Mesh::split_holes`).
+/// parten antes en polígonos convexos (`Mesh::split_holes`). Las de un
+/// plugin lo deciden cada una (un programa recibe la malla sin agujeros).
 fn understands_holes(op: &Op) -> bool {
     !matches!(
         op,
@@ -566,6 +568,10 @@ pub fn op_key(prev: Key, op: &Op, ctx: Context) -> Option<Key> {
         let stamp = crate::import::file_stamp(&p)?;
         parts.push(format!("{}@{}", p.display(), cache::key_of(stamp)));
     }
+    if let Op::Plugin { name, params, .. } = op {
+        let stamp = crate::plugin::stamp(ctx.base_dir, name, params)?;
+        parts.push(format!("plugin@{}", cache::key_of(stamp)));
+    }
     Some(cache::key_of((prev, parts)))
 }
 
@@ -688,6 +694,8 @@ pub struct EvaluatedScene {
     /// Versión de cada archivo importado cuando se evaluó (para rehacer las
     /// mallas que los importan si cambian).
     pub imports: HashMap<PathBuf, Option<crate::import::Stamp>>,
+    /// Versión de los archivos de cada op plugin (por su JSON) cuando se evaluó.
+    pub plugins: HashMap<String, Option<crate::import::Stamp>>,
 }
 
 impl EvaluatedScene {
@@ -772,6 +780,7 @@ fn evaluate_with(
             (p, s)
         })
         .collect();
+    let plugins = crate::plugin::scene_stamps(doc);
     // Malla y formas clave de una evaluación anterior que siguen valiendo.
     type Reused = (Arc<Mesh>, Option<Arc<crate::shape::Shapes>>);
     let reusable = |i: usize, o: &Object| -> Option<Reused> {
@@ -789,8 +798,14 @@ fn evaluate_with(
             let p = doc.asset_path(path);
             old_scene.imports.get(&p).is_some_and(|s| s.is_some() && Some(s) == imports.get(&p))
         };
-        if !o.ops.iter().all(|op| match op {
+        let same_plugin = |op: &Op| {
+            let line = op.to_line();
+            old_scene.plugins.get(&line).is_some_and(|s| s.is_some() && Some(s) == plugins.get(&line))
+        };
+        let shape_ops = o.shape_keys.iter().flat_map(|k| &k.ops);
+        if !o.ops.iter().chain(shape_ops).all(|op| match op {
             Op::Import { path, .. } => unchanged(path),
+            Op::Plugin { .. } => same_plugin(op),
             _ => true,
         }) {
             return None;
@@ -905,7 +920,7 @@ fn evaluate_with(
         return Err(errors.join("\n"));
     }
 
-    let mut out = EvaluatedScene { imports, ..EvaluatedScene::default() };
+    let mut out = EvaluatedScene { imports, plugins, ..EvaluatedScene::default() };
     for (i, o) in doc.objects.iter().enumerate().filter(|&(i, _)| wanted(i)) {
         let source = match &o.instance_of {
             Some(s) => doc.object_index(s).expect("validado"),

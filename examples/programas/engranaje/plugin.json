@@ -1,0 +1,11 @@
+{
+  "description": "Engranaje recto de evolvente (20°) con el eje en Y, apoyado en y=0; caras top, bottom, dientes y agujero",
+  "params": {
+    "dientes": {"default": 16, "min": 6, "max": 400},
+    "modulo": {"default": 0.005, "min": 0.0002, "doc": "m: tamaño de los dientes (el diámetro primitivo es modulo × dientes)"},
+    "grosor": {"default": 0.01, "min": 0.0001, "doc": "m en Y"},
+    "agujero": {"default": 0.004, "min": 0, "doc": "radio del eje en m; 0 = macizo"}
+  },
+  "command": ["python3", "engranaje.py"],
+  "timeout": 10
+}

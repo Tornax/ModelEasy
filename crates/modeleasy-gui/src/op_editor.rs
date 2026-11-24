@@ -86,6 +86,8 @@ pub fn template(name: &str, materials: &[String], objects: &[String]) -> Result<
             "name": materials.first().cloned().unwrap_or_default(),
         })
         .to_string(),
+        // El menú de añadir pone el nombre de un plugin que existe.
+        "plugin" => r#"{"op":"plugin","name":"plugin"}"#.into(),
         other => format!(r#"{{"op":"{other}"}}"#),
     };
     serde_json::from_str(&json).map_err(|e| format!("{name}: {e}"))
@@ -1123,6 +1125,39 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
             falloff_row(ui, ed, falloff);
             selection(ui, ed, id.with("select"), select, env);
         }
+        Op::Plugin { name, params, select } => {
+            let found: Vec<String> = modeleasy_geom::plugin::list(env.base_dir).into_iter().map(|(n, _)| n).collect();
+            let mut value = Some(name.clone());
+            row(ui, "Plugin", "name: de la carpeta plugins de la escena o de ~/.config/modeleasy/plugins", |ui| {
+                w::choose(ui, ed, id.with("name"), &mut value, &found, None)
+            });
+            if let Some(v) = value.filter(|v| v != name) {
+                *name = v;
+                params.clear();
+            }
+            match modeleasy_geom::plugin::find(env.base_dir, name) {
+                Ok(p) => {
+                    if !p.description.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(&p.description).weak()).wrap());
+                    }
+                    for (key, param) in &p.params {
+                        let hover = if param.doc.is_empty() { key.clone() } else { format!("{key}: {}", param.doc) };
+                        row(ui, key, &hover, |ui| plugin_param(ui, ed, id.with(("param", key.as_str())), key, param, params));
+                    }
+                    let unknown: Vec<&str> =
+                        params.keys().filter(|k| !p.params.contains_key(*k)).map(String::as_str).collect();
+                    if !unknown.is_empty() {
+                        let color = ui.visuals().error_fg_color;
+                        ui.colored_label(color, format!("El plugin no tiene: {}", unknown.join(", ")));
+                    }
+                }
+                Err(e) => {
+                    let color = ui.visuals().error_fg_color;
+                    ui.add(egui::Label::new(egui::RichText::new(e).color(color).small()).wrap());
+                }
+            }
+            selection(ui, ed, id.with("select"), select, env);
+        }
         Op::Material { name, select } => {
             let mut value = Some(name.clone());
             row(ui, "Material", "name: un material de la escena", |ui| {
@@ -1132,6 +1167,84 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 *name = v;
             }
             selection(ui, ed, id.with("select"), select, env);
+        }
+    }
+}
+
+/// Un parámetro de un plugin con el control de su tipo (el del valor por
+/// defecto); el valor por defecto no se escribe en la op.
+fn plugin_param(
+    ui: &mut Ui,
+    ed: &mut Ed,
+    id: Id,
+    key: &str,
+    param: &modeleasy_geom::plugin::Param,
+    params: &mut std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    use serde_json::Value as Json;
+    let before = params.get(key).or(param.default.as_ref()).cloned().unwrap_or(Json::Null);
+    let lo = param.min.unwrap_or(f64::NEG_INFINITY);
+    let hi = param.max.unwrap_or(f64::INFINITY);
+    let field = format!("param.{key}");
+    let integer = param.default.as_ref().is_some_and(|d| d.is_i64() || d.is_u64());
+    let after = match &before {
+        Json::Number(n) if integer => {
+            let mut v = n.as_f64().unwrap_or(0.0).round() as i64;
+            let r = ui.add_sized(
+                [54.0, ui.spacing().interact_size.y],
+                egui::DragValue::new(&mut v).speed(0.05).range(lo.max(-1e9) as i64..=hi.min(1e9) as i64),
+            );
+            if r.changed() {
+                ed.drag(&field);
+            }
+            serde_json::json!(v)
+        }
+        Json::Number(n) => {
+            let mut v = n.as_f64().unwrap_or(0.0);
+            let speed = (v.abs() * 0.01).max(0.001);
+            w::number_in(ui, ed, &field, &mut v, speed, lo..=hi);
+            serde_json::Number::from_f64(v).map_or(before.clone(), Json::Number)
+        }
+        Json::Bool(b) => {
+            let mut v = *b;
+            w::flag(ui, ed, &mut v, "");
+            Json::Bool(v)
+        }
+        Json::String(s) => {
+            let mut v = s.clone();
+            w::text(ui, ed, id, &mut v, "");
+            Json::String(v)
+        }
+        Json::Array(a) if a.len() == 3 && a.iter().all(Json::is_number) => {
+            let mut v = [0.0; 3];
+            for (x, j) in v.iter_mut().zip(a) {
+                *x = j.as_f64().unwrap_or(0.0);
+            }
+            w::numbers(ui, ed, &field, &mut v, 0.01);
+            if v.iter().zip(a).all(|(x, j)| Some(*x) == j.as_f64()) {
+                before.clone()
+            } else {
+                serde_json::json!(v)
+            }
+        }
+        // Lo demás (listas, objetos, sin valor), como JSON.
+        other => {
+            let mut text = if other.is_null() { String::new() } else { other.to_string() };
+            if w::text(ui, ed, id, &mut text, "JSON") {
+                match serde_json::from_str(&text) {
+                    Ok(v) => v,
+                    Err(_) => Json::String(text),
+                }
+            } else {
+                before.clone()
+            }
+        }
+    };
+    if after != before {
+        if Some(&after) == param.default.as_ref() {
+            params.remove(key);
+        } else {
+            params.insert(key.to_string(), after);
         }
     }
 }

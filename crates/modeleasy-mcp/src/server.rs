@@ -42,7 +42,9 @@ Convenciones: metros, Y arriba, el frente del modelo mira a +Z. Apoya los objeto
 Flujo recomendado:
 1. create_scene y set_material.
 2. add_object con sus ops (op_doc da los campos de cada una). Un objeto puede juntar varias primitivas (piezas sueltas). Usa objetos distintos \
-para lo que lleve otra transformación o se repita (instance_of reutiliza la malla); para otro material basta la op material. Una zona que usan varias ops (o el shader del motor: viento, desgaste) se marca con la op mask. Lo procedural va con campos (expresiones por punto con ruido, normal, máscaras: op_doc fields): displace para el relieve, scatter para repartir copias de otro objeto (hierba, piedras), y field en mask, paint y select.
+para lo que lleve otra transformación o se repita (instance_of reutiliza la malla); para otro material basta la op material. Una zona que usan varias ops (o el shader del motor: viento, desgaste) se marca con la op mask. Lo procedural va con campos (expresiones por punto con ruido, normal, máscaras: op_doc fields): displace para el relieve, scatter para repartir copias de otro objeto (hierba, piedras), y field en mask, paint y select. \
+Un modelo con medidas que repites (una mesa, una escalera) o un algoritmo que las ops no hacen (un engranaje) va en un \
+PLUGIN: la op plugin usa los instalados y op_doc plugin explica cómo escribir uno (ops con $parámetros o un programa).
 3. render_views para VER el resultado: vistas ortográficas a la misma escala con rejilla en metros y una \
 perspectiva. Magenta = caras vistas por detrás (normales invertidas o agujeros). highlight pinta en naranja lo \
 que selecciona un select: compruébalo antes de extruir o borrar. Para ver todos los lados, views turntable; \
@@ -78,7 +80,7 @@ object): malla editable, piezas etiquetadas. EDICIONES (sobre select; sin él, t
 subdivide levels | bisect origin, normal, keep, fill | mirror axis | boolean operation, select u object (herramienta) \
 | array count, offset, rotation | scatter object: copias al azar | solidify thickness | smooth | \
 displace by: relieve | merge | simplify ratio o triangles | delete | flip | \
-tag name | shade angle: sombreado por caras | material name | mask name: máscara por vértice | uv mode | paint color | ao distance: oclusión por vértice | sculpt (del pincel). select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
+tag name | shade angle: sombreado | material name | mask name: máscara | uv mode | paint color | ao distance: oclusión | sculpt (pincel) | plugin name, params (op_doc plugin). select: \"etiqueta\" o {tags, not_tags, normal, angle, min, \
 max, material, mask, field}. Campos (by, field…): op_doc fields.";
 
 /// Detalle de cada operación (y de select) para op_doc; campo=valor por
@@ -156,6 +158,17 @@ materiales ni etiquetas"),
     ("flip", "{op: flip} invierte normales"),
     ("tag", "{op: tag, name, remove=false}"),
     ("material", "{op: material, name} material de la escena para esas caras"),
+    ("plugin", "{op: plugin, name, params ({parámetro: valor}; los que falten, por defecto), select (llega a sus ops como \
+$select)} op de un plugin: <name>.json o <name>/plugin.json en la carpeta plugins de la escena o en las del usuario \
+(~/.config/modeleasy/plugins, MODELEASY_PLUGINS). Para un generador que repites, escribe uno. Manifiesto: {description, \
+params: {nombre: {default (da el tipo; sin él, obligatorio), doc, min, max}}, y ops o command}. ops: lista de ops donde \
+\"$p\" es el valor del parámetro p, $p dentro de un texto se sustituye (campos, nombres) y un texto \"=expr\" se calcula con \
+el lenguaje de los campos (\"=$alto / 2\", \"=vec(0, $alto, 0)\"); sin import ni object; puede usar otros plugins. command: \
+[programa, args] (solo en las carpetas del usuario; corre en la del plugin; reads_mesh=false, timeout=30 s): lee de la \
+entrada {params, mesh (con reads_mesh): {vertices: [[x,y,z]], faces: [{verts, tags, material, uv, color, selected}]}} y \
+escribe {add: malla} (se añade) o {mesh: malla} (sustituye); en sus caras: verts (antihorario visto desde fuera), holes \
+(contornos interiores, al revés), tags, material, uv y color (RGB lineal) por esquina, from (índice de una cara recibida: hereda etiquetas, material y atributos). Al cambiar \
+sus archivos se rehacen las mallas que lo usan."),
     ("mask", "{op: mask, name, value=1 (0-1; 0 borra), to (degradado hasta este valor según axis=y en la caja de \
 select), falloff (m: se apaga alrededor), field (campo 0-1 en cada esquina, por value; en vez de to)} máscara con nombre: un valor por vértice (hasta 4 por objeto; 0 donde no \
 se puso) que siguen las ops siguientes. La leen select mask, mask de translate, rotate, scale y smooth, el assign del \
@@ -657,6 +670,9 @@ pub struct OpDocArgs {
     /// Nombres de ops (o select); sin ellos, todas.
     #[serde(default)]
     pub ops: Vec<String>,
+    /// Escena (plugins de su carpeta).
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -910,7 +926,7 @@ impl ModelEasyServer {
     }
 
     #[tool(
-        description = "Crea o modifica un material PBR (solo cambian los campos indicados). Asígnalo con material en el objeto o con la op material."
+        description = "Crea o modifica un material PBR (solo cambian los campos dados). Asígnalo con material en el objeto o la op material."
     )]
     async fn set_material(&self, params: Parameters<SetMaterialArgs>) -> ToolResult {
         let a = params.0;
@@ -1099,7 +1115,7 @@ impl ModelEasyServer {
     }
 
     #[tool(
-        description = "Luz de entorno (HDRI): un cielo que ilumina y se refleja en todo; su sol o foco principal hace sombras (visor, render_views) y va al .glb."
+        description = "Luz de entorno (HDRI): un cielo que ilumina y se refleja; su sol hace sombras (visor, render_views) y va al .glb."
     )]
     async fn set_environment(&self, params: Parameters<SetEnvironmentArgs>) -> ToolResult {
         let a = params.0;
@@ -1452,11 +1468,20 @@ impl ModelEasyServer {
 
     #[tool(description = "Campos y valores por defecto de las ops (y de select).")]
     async fn op_doc(&self, params: Parameters<OpDocArgs>) -> ToolResult {
-        op_doc(&params.0.ops)
+        let a = params.0;
+        let mut text = op_doc(&a.ops)?;
+        if a.ops.iter().any(|o| o == "plugin") {
+            let dir = match &a.path {
+                Some(p) => Document::folder_of(&self.resolve(p)),
+                None => self.root.as_ref().clone(),
+            };
+            text.push_str(&format!("\nPlugins:\n{}", modeleasy_geom::plugin::catalog_text(Some(&dir))));
+        }
+        Ok(text)
     }
 
     #[tool(
-        description = "Biblioteca de assets: objetos de la raíz de las escenas .json y modelos (.glb, .gltf, .obj, .stl) de una carpeta, con medidas, piezas y materiales. Se traen con {op: import, path, object}."
+        description = "Biblioteca de assets: objetos de las escenas .json y modelos (.glb, .gltf, .obj, .stl) de una carpeta, con medidas, piezas y materiales. Se traen con {op: import, path, object}."
     )]
     async fn library(&self, params: Parameters<LibraryArgs>) -> Result<CallToolResult, String> {
         use base64::Engine;
@@ -1496,7 +1521,7 @@ impl ModelEasyServer {
     }
 
     #[tool(
-        description = "Analiza la malla: medidas, caras, etiquetas con sus caras y problemas (bordes abiertos, no-manifold, normales, degeneradas). Sin object, la escena."
+        description = "Analiza la malla: medidas, caras, etiquetas y problemas (bordes abiertos, no-manifold, normales, degeneradas). Sin object, la escena."
     )]
     async fn analyze(&self, params: Parameters<AnalyzeArgs>) -> ToolResult {
         let a = params.0;
@@ -1734,7 +1759,7 @@ impl ModelEasyServer {
     }
 
     #[tool(
-        description = "Exporta la escena visible: .glb (jerarquía, instancias, PBR, UV, color por vértice y texturas; juegos, web, Blender), .obj (+ .mtl y PNG) o .stl (mm, impresión 3D)."
+        description = "Exporta la escena visible: .glb (jerarquía, instancias, PBR, UV y texturas; juegos, web, Blender), .obj (+ .mtl y PNG) o .stl (mm, impresión 3D)."
     )]
     async fn export(&self, params: Parameters<ExportArgs>) -> ToolResult {
         let a = params.0;
@@ -1792,6 +1817,34 @@ mod tests {
 
     fn args<T: serde::de::DeserializeOwned>(value: Value) -> Parameters<T> {
         Parameters(serde_json::from_value(value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn plugins_are_listed_and_used() {
+        let root = temp_root("plugins");
+        let s = ModelEasyServer::new(root.clone());
+        std::fs::create_dir_all(root.join("sala/plugins")).unwrap();
+        std::fs::write(
+            root.join("sala/plugins/taco.json"),
+            r#"{"description": "Taco de madera", "params": {"lado": {"default": 0.1, "min": 0.01}},
+                "ops": [{"op": "cube", "size": ["$lado", "=$lado / 2", "$lado"], "center": "=vec(0, $lado / 4, 0)", "tag": "taco"}]}"#,
+        )
+        .unwrap();
+        let p = "sala/escena.json";
+        s.create_scene(args(json!({"path": p}))).await.unwrap();
+        let doc = s.op_doc(args(json!({"ops": ["plugin"], "path": p}))).await.unwrap();
+        assert!(doc.contains("$parámetro") || doc.contains("\"=expr\""), "{doc}");
+        assert!(doc.contains("taco (ops): Taco de madera. parámetros: lado=0.1"), "{doc}");
+        let out = s
+            .add_object(args(json!({"path": p, "name": "t", "ops": [{"op": "plugin", "name": "taco", "params": {"lado": 0.2}}]})))
+            .await
+            .unwrap();
+        assert!(out.contains("[0.200, 0.100, 0.200]"), "{out}");
+        let err = s
+            .add_object(args(json!({"path": p, "name": "u", "ops": [{"op": "plugin", "name": "taco", "params": {"alto": 1}}]})))
+            .await
+            .unwrap_err();
+        assert!(err.contains("'alto'") && err.contains("lado=0.1"), "{err}");
     }
 
     #[tokio::test]

@@ -1,0 +1,21 @@
+{
+  "name": "comedor",
+  "materials": [
+    {"name": "roble", "color": "#a0703f", "roughness": 0.6},
+    {"name": "nogal", "color": "#5a3a22", "roughness": 0.5},
+    {"name": "suelo", "color": "#d8d2c8", "roughness": 0.9}
+  ],
+  "objects": [
+    {"name": "suelo", "material": "suelo", "ops": [{"op": "cube", "size": [4, 0.02, 3], "center": [0, -0.01, 0]}]},
+    {"name": "mesa", "material": "roble", "ops": [
+      {"op": "plugin", "name": "mesa", "params": {"ancho": 1.6, "fondo": 0.9}},
+      {"op": "material", "name": "nogal", "select": "pata"}
+    ]},
+    {"name": "banco", "material": "roble", "position": [0, 0, 0.8], "ops": [
+      {"op": "plugin", "name": "mesa", "params": {"ancho": 1.4, "fondo": 0.32, "alto": 0.45, "grosor": 0.035, "pata": 0.045, "vuelo": 0.06}}
+    ]},
+    {"name": "mesita", "material": "nogal", "position": [-1.4, 0, -0.6], "rotation": [0, 30, 0], "ops": [
+      {"op": "plugin", "name": "mesa", "params": {"ancho": 0.5, "fondo": 0.5, "alto": 0.55, "grosor": 0.03, "pata": 0.035, "vuelo": 0.02}}
+    ]}
+  ]
+}

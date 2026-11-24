@@ -1,0 +1,20 @@
+{
+  "description": "Mesa de cuatro patas apoyada en y=0, con el tablero biselado",
+  "params": {
+    "ancho": {"default": 1.2, "min": 0.2, "doc": "m en X"},
+    "fondo": {"default": 0.75, "min": 0.2, "doc": "m en Z"},
+    "alto": {"default": 0.75, "min": 0.1, "doc": "m hasta arriba del tablero"},
+    "grosor": {"default": 0.04, "min": 0.01, "doc": "del tablero"},
+    "pata": {"default": 0.06, "min": 0.01, "doc": "lado de las patas"},
+    "vuelo": {"default": 0.05, "min": 0, "doc": "lo que sobresale el tablero de las patas"},
+    "bisel": {"default": 0.006, "min": 0.001, "doc": "del borde del tablero"}
+  },
+  "ops": [
+    {"op": "cube", "size": ["$ancho", "$grosor", "$fondo"], "center": "=vec(0, $alto - $grosor / 2, 0)", "tag": "tablero"},
+    {"op": "bevel", "amount": "$bisel", "angle": 30, "select": "tablero"},
+    {"op": "cube", "size": ["$pata", "=$alto - $grosor", "$pata"], "tag": "pata",
+     "center": "=vec($ancho / 2 - $vuelo - $pata / 2, ($alto - $grosor) / 2, $fondo / 2 - $vuelo - $pata / 2)"},
+    {"op": "mirror", "axis": "x", "bisect": false, "select": "pata"},
+    {"op": "mirror", "axis": "z", "bisect": false, "select": "pata"}
+  ]
+}

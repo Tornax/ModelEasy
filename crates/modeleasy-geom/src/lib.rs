@@ -31,6 +31,7 @@ pub mod import;
 pub mod lod;
 pub mod mesh;
 pub mod ops;
+pub mod plugin;
 pub mod primitives;
 pub mod report;
 pub mod scatter;

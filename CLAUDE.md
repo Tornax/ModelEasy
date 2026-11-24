@@ -66,6 +66,12 @@ MODELEASY_SCREENSHOT=/tmp/gui.png target/release/modeleasy-gui examples/casa.jso
   lo que importa la otra escena); los ciclos se cortan con la pila `OPEN` por
   hilo, así que la evaluación de objetos debe seguir siendo secuencial.
   `catalog`/`entries` alimentan `library` (MCP, CLI) y el menú de la interfaz.
+- Plugins (`geom/src/plugin.rs`, op `plugin`): manifiesto con `ops` (macro con
+  `$parámetros` y `"=expr"`) o `command` (programa por stdin/stdout, solo desde
+  `plugin::user_folders`, nunca desde la carpeta de la escena). Su versión
+  (`plugin::stamp`) entra en `eval::op_key` y en `EvaluatedScene::plugins`; la
+  interfaz vigila `plugin::scene_files`. Los tests añaden carpetas de confianza
+  con `plugin::trust` (no con variables de entorno, que comparten los hilos).
 - `modeleasy-gui`: el inspector edita una copia de la escena y la entrega a `SceneFile`
   (`edit` agrupa arrastres con una clave, `apply` es un paso propio); `SceneFile` solo
   guarda revisiones que evaluaron bien. Las ediciones de nombres que tocan referencias

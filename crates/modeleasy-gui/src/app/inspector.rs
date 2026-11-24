@@ -1284,7 +1284,7 @@ impl ModelEasyApp {
         ui.menu_button("+ Añadir operación", |ui| {
             for (title, primitive) in [("Primitivas (añaden geometría)", true), ("Ediciones", false)] {
                 ui.weak(title);
-                for info in op_editor::catalog().iter().filter(|i| i.primitive == primitive) {
+                for info in op_editor::catalog().iter().filter(|i| i.primitive == primitive && i.name != "plugin") {
                     if ui.button(&info.name).on_hover_text(&info.doc).clicked() {
                         match op_editor::template(&info.name, materials, &objects) {
                             Ok(op) => {
@@ -1306,6 +1306,29 @@ impl ModelEasyApp {
                     }
                 }
                 ui.separator();
+            }
+            ui.weak("Plugins (carpeta plugins de la escena o ~/.config/modeleasy/plugins)");
+            let plugins = modeleasy_geom::plugin::list(base_dir.as_deref());
+            if plugins.is_empty() {
+                ui.weak("  ninguno");
+            }
+            for (plugin, found) in plugins {
+                let hover = match &found {
+                    Ok(p) => p.summary(),
+                    Err(e) => e.clone(),
+                };
+                if ui.add_enabled(found.is_ok(), egui::Button::new(&plugin)).on_hover_text(hover).clicked() {
+                    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        Id::unique(("op", &name, ops.len())),
+                        true,
+                    );
+                    state.set_open(true);
+                    state.store(ui.ctx());
+                    ops.push(Op::Plugin { name: plugin, params: Default::default(), select: Default::default() });
+                    ed.discrete();
+                    ui.close();
+                }
             }
         });
     }

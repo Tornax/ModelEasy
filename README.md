@@ -10,7 +10,9 @@ para obtener la malla. Las caras llevan **etiquetas** (`top`, `side`, `puerta`�
 selecciones se hacen por etiqueta, orientación o caja, nunca por índice. Cambiar
 un parámetro rehace el modelo entero. Los modelos hechos fuera (`.glb`, `.gltf`,
 `.obj`, `.stl`) y los objetos de otras escenas (una **biblioteca de assets**)
-entran con la op `import` como malla editable.
+entran con la op `import` como malla editable, y lo que no viene con
+ModelEasy se añade con **plugins** (op `plugin`): listas de ops con parámetros
+o programas en cualquier lenguaje.
 
 ## Estructura
 
@@ -53,6 +55,8 @@ $B import escena.json -i coche.glb --name coche   # malla editable de otro progr
 $B render examples/salon.json --views perspective   # muebles traídos de examples/biblioteca/muebles.json
 $B library examples -o assets.png                # assets de una carpeta (medidas, piezas) y sus miniaturas
 $B import salon.json -i examples/biblioteca/muebles.json --object silla   # un objeto de otra escena
+$B render examples/comedor.json --views perspective   # mesa, banco y mesita del plugin examples/plugins/mesa.json
+$B plugins examples/comedor.json                 # plugins que ve la escena, con sus parámetros
 target/release/modeleasy-gui examples/casa.json  # visor en vivo (también se puede arrastrar un .json)
 cargo test
 ```
@@ -372,6 +376,53 @@ defecto del MCP es `MODELEASY_LIBRARY` o su raíz. En la interfaz, el menú
 de la escena elegida. Esqueletos, animaciones de objetos y huesos, `bake`, `lod`
 y `collision` del original no se traen (van en el objeto que importa); cada
 objeto trae su sombreado (su `smooth_angle` pasa a sus caras).
+
+### Plugins
+
+```json
+{"name": "banco", "material": "roble", "ops": [
+  {"op": "plugin", "name": "mesa", "params": {"ancho": 1.4, "fondo": 0.32, "alto": 0.45}},
+  {"op": "material", "name": "nogal", "select": "pata"}
+]}
+```
+Un plugin es un manifiesto JSON, `<nombre>.json` o `<nombre>/plugin.json`, en
+la carpeta `plugins` de la escena o en las del usuario (`MODELEASY_PLUGINS`,
+varias separadas como en `PATH`, y `~/.config/modeleasy/plugins`); gana el
+primero que se encuentra en ese orden. Declara sus parámetros (`default` da el
+tipo: un entero pide enteros; sin él, es obligatorio; `doc`, `min`, `max`) y
+hace una de dos cosas:
+
+- **`ops`**: una lista de ops (una macro, como `examples/plugins/mesa.json`).
+  Un texto `"$alto"` se cambia por el valor del parámetro (de cualquier tipo),
+  `$alto` dentro de un texto por su texto (para campos y nombres; `$$` es un
+  `$`), y un texto que empieza por `=` se calcula con el lenguaje de los campos
+  (`"=$alto / 2"`, `"=vec(0, $alto - $grosor / 2, 0)"`). `$select` es la
+  selección de la op. No puede llevar `import` ni ops que lean otros objetos;
+  sí otros plugins (como mucho 8 uno dentro de otro).
+- **`command`**: un programa (`["python3", "engranaje.py"]`, que corre en la
+  carpeta del plugin) que lee de la entrada estándar `{"params": {...}}` y, con
+  `"reads_mesh": true`, `"mesh": {"vertices": [[x, y, z]], "faces": [{"verts",
+  "tags", "material", "uv", "color", "selected"}]}` (las caras con agujeros
+  llegan partidas), y escribe `{"add": malla}` (se añade) o `{"mesh": malla}`
+  (sustituye a la de antes). En las caras de la salida: `verts` en sentido
+  antihorario visto desde fuera, `holes` (contornos interiores, al revés),
+  `tags`, `material`, `uv` y `color` (RGB lineal) por esquina, y `from`: el
+  índice de una cara recibida de la que hereda etiquetas, material y
+  sombreado y, si tiene las mismas esquinas, UV, color y máscaras. Si el
+  programa falla, su salida de errores va en el error de la op; `timeout`
+  (30 s por defecto) lo corta. Como ejecuta código, solo se aceptan los de
+  las carpetas del usuario: uno en la carpeta de una escena da error (cópialo
+  si confías en él). `examples/programas/engranaje` es un engranaje de
+  evolvente en Python (`MODELEASY_PLUGINS=examples/programas`).
+
+La malla del plugin entra en la caché con la versión de sus archivos (el
+manifiesto y, en su carpeta propia, todo lo de dentro; si no, los que nombra
+`command`), así que cambiarlo rehace las mallas que lo usan, y la interfaz
+los vigila como a los archivos importados. Se espera que un programa dé lo
+mismo con la misma entrada y no escriba en su carpeta. `plugins` (CLI) y
+`op_doc plugin` (MCP) los listan con sus parámetros; en la interfaz salen al
+final del menú **+ Añadir operación** y el editor de la op tiene un control
+por parámetro.
 
 ### UVs, color por vértice y texturas
 

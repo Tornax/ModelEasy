@@ -26,6 +26,7 @@ Uso:
   modeleasy import <escena.json> -i modelo.glb [--name OBJETO] [--scale S]
   modeleasy import <escena.json> -i biblioteca/muebles.json --object silla
   modeleasy library <carpeta> [-o miniaturas.png]   assets de una biblioteca
+  modeleasy plugins <escena.json|carpeta>   plugins que ve la escena (op plugin)
 
 Formatos: .glb (juegos, Blender, web), .obj (+ .mtl), .stl (impresión 3D, en mm).
 import añade un objeto con la malla editable de un .glb, .gltf, .obj o .stl (op
@@ -33,7 +34,9 @@ import, con sus materiales y texturas); crea la escena si no existe. Con una
 escena .json (biblioteca de assets), --object elige el objeto (con sus hijos);
 sin él, toda la escena visible. library lista los objetos de la raíz de las
 escenas .json y los modelos de una carpeta (rutas relativas a la actual), y
-con -o dibuja una miniatura de cada uno.
+con -o dibuja una miniatura de cada uno. plugins lista los de la carpeta plugins
+de la escena y los del usuario (MODELEASY_PLUGINS, ~/.config/modeleasy/plugins)
+con sus parámetros.
 --palette: en .glb, los colores sin textura (y el color por vértice) van a una
 textura de paleta con un material por tipo de superficie (motores que ignoran
 el color por vértice, como Unity).
@@ -462,6 +465,10 @@ fn run(args: &[String]) -> Result<String, String> {
         }
         "import" => import(&a),
         "library" => library(&a),
+        "plugins" => {
+            let dir = if a.file.is_dir() { a.file.clone() } else { Document::folder_of(&a.file) };
+            Ok(format!("{}\n", modeleasy_geom::plugin::catalog_text(Some(&dir))))
+        }
         other => Err(format!("orden desconocida '{other}'\n{USAGE}")),
     }
 }

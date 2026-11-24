@@ -281,7 +281,7 @@ pub const EXTENSIONS: [&str; 5] = ["json", "glb", "gltf", "obj", "stl"];
 
 /// Los assets de una carpeta sin leerlos (barato): cada objeto de la raíz de
 /// las escenas .json y cada modelo, en sus subcarpetas también (salvo las
-/// ocultas y las de texturas).
+/// ocultas, las de texturas y las de plugins).
 pub fn entries(dir: &Path) -> Result<Vec<(PathBuf, Option<String>)>, String> {
     if !dir.is_dir() {
         return Err(format!("no existe la carpeta {}", dir.display()));
@@ -361,7 +361,8 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
             continue;
         }
         if p.is_dir() {
-            if depth < 6 && !name.ends_with("_texturas") {
+            // Las carpetas plugins tienen manifiestos (op plugin), no escenas.
+            if depth < 6 && !name.ends_with("_texturas") && name != "plugins" {
                 collect(&p, out, depth + 1);
             }
         } else {

@@ -864,6 +864,19 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
     },
+    /// Operación de un plugin: un archivo `<name>.json` (o `<name>/plugin.json`)
+    /// de la carpeta `plugins` de la escena o de las del usuario
+    /// (`~/.config/modeleasy/plugins`, `MODELEASY_PLUGINS`). Es una lista de
+    /// ops con `$parámetros` o, solo en las del usuario, un programa que
+    /// recibe la malla en JSON y devuelve la suya.
+    Plugin {
+        name: String,
+        /// Valores de los parámetros del plugin (los que falten, por defecto).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        params: BTreeMap<String, serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Selection::is_all")]
+        select: Selection,
+    },
     /// Asigna un material de la escena a las caras.
     Material {
         name: String,
@@ -912,6 +925,7 @@ impl Op {
             Op::Shade { .. } => "shade",
             Op::Sculpt { .. } => "sculpt",
             Op::Mask { .. } => "mask",
+            Op::Plugin { .. } => "plugin",
             Op::Material { .. } => "material",
         }
     }
@@ -974,6 +988,7 @@ impl Op {
             | Op::Ao { select, .. }
             | Op::Shade { select, .. }
             | Op::Mask { select, .. }
+            | Op::Plugin { select, .. }
             | Op::Material { select, .. } => vec![select],
             Op::Subdivide { crease, .. } => crease.iter().collect(),
             _ => vec![],
@@ -1003,6 +1018,7 @@ impl Op {
             | Op::Ao { select, .. }
             | Op::Shade { select, .. }
             | Op::Mask { select, .. }
+            | Op::Plugin { select, .. }
             | Op::Material { select, .. } => vec![select],
             Op::Subdivide { crease, .. } => crease.iter_mut().collect(),
             _ => vec![],
@@ -1068,6 +1084,7 @@ impl Op {
         }
         match self {
             Op::Sculpt { surface, offsets } => crate::Sculpt::check(surface, offsets),
+            Op::Plugin { name, .. } if name.trim().is_empty() => Err("plugin necesita name".into()),
             _ => Ok(()),
         }
     }
