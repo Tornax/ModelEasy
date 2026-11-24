@@ -391,9 +391,12 @@ pub fn apply_op_with(mesh: &mut Mesh, op: &Op, ctx: Context) -> Result<(), Strin
             ops::material(mesh, &mask, name);
             Ok(())
         }
-        Op::Mask { name, value, to, axis, falloff, field, select } => {
+        Op::Mask { name, value, to, axis, falloff, field, select, paint } => {
             if name.trim().is_empty() {
                 return Err("la máscara necesita un nombre".into());
+            }
+            if let Some(p) = paint {
+                return crate::surface::paint_mask(mesh, name, p);
             }
             let mask = select_required(mesh, select)?;
             ops::mask(mesh, &mask, name, *value, *to, axis.index(), *falloff, field.as_ref())

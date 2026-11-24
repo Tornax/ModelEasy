@@ -1,11 +1,11 @@
 //! Pinceles de las ediciones a mano: cambian valores por vértice (lo
-//! esculpido, los pesos, la jaula de `bake`) alrededor de un punto de la
+//! esculpido, las máscaras, los pesos, la jaula de `bake`) alrededor de un punto de la
 //! superficie, y los devuelven guardados sobre ella (`surface`). La interfaz
 //! abre una sesión al empezar un trazo y escribe el resultado en la escena
 //! en cada paso.
 
 use glam::DVec3;
-use modeleasy_core::{BrushEdit, BrushTarget, CageOffsets, Document, Op, Sculpt, Skeleton, WeightPaint};
+use modeleasy_core::{BrushEdit, BrushTarget, CageOffsets, Document, MaskPaint, Op, Sculpt, Selection, Skeleton, WeightPaint};
 
 use crate::eval::EvaluatedScene;
 use crate::mesh::Mesh;
@@ -125,6 +125,80 @@ impl SculptSession {
 
     pub fn result(&self) -> Option<Sculpt> {
         crate::surface::sculpt_from(&self.input, &self.offsets)
+    }
+}
+
+/// Qué hace el pincel de máscaras.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaskTool {
+    /// Sube la máscara hacia 1.
+    Add,
+    /// La baja hacia 0.
+    Subtract,
+    /// Acerca cada vértice a la media de sus vecinos.
+    Smooth,
+    /// Vuelve a lo que había sin pintar.
+    Erase,
+}
+
+/// Una máscara mientras se pinta, sobre la malla de antes de su op pintada.
+pub struct MaskSession {
+    pub mesh: Mesh,
+    /// Valor de cada vértice sin lo pintado.
+    pub base: Vec<f64>,
+    /// Lo que sube o baja lo pintado en cada vértice.
+    pub deltas: Vec<f64>,
+    neighbors: Vec<Vec<u32>>,
+}
+
+impl MaskSession {
+    pub fn new(mesh: Mesh, name: &str, current: Option<&MaskPaint>) -> MaskSession {
+        let base = mesh.find_mask(name).map_or_else(|| vec![0.0; mesh.positions.len()], |c| mesh.vertex_mask(c));
+        MaskSession {
+            deltas: crate::surface::mask_deltas(&mesh, current),
+            neighbors: neighbors(&mesh),
+            base,
+            mesh,
+        }
+    }
+
+    /// El valor que se ve en el vértice `v`.
+    pub fn value(&self, v: usize) -> f64 {
+        (self.base[v] + self.deltas[v]).clamp(0.0, 1.0)
+    }
+
+    pub fn stroke(&mut self, brush: &Brush, tool: MaskTool) {
+        let n = self.mesh.positions.len();
+        let snapshot: Vec<f64> = (0..n).map(|v| self.value(v)).collect();
+        for v in 0..n {
+            let k = brush.falloff(self.mesh.positions[v]) * brush.strength.clamp(0.0, 1.0);
+            if k <= 0.0 {
+                continue;
+            }
+            let now = snapshot[v];
+            let goal = match tool {
+                MaskTool::Add => now + (1.0 - now) * k,
+                MaskTool::Subtract => now * (1.0 - k),
+                MaskTool::Smooth => {
+                    let around = &self.neighbors[v];
+                    if around.is_empty() {
+                        continue;
+                    }
+                    let avg = around.iter().map(|&u| snapshot[u as usize]).sum::<f64>() / around.len() as f64;
+                    now + (avg - now) * k * 0.5
+                }
+                MaskTool::Erase => {
+                    self.deltas[v] *= 1.0 - k;
+                    continue;
+                }
+            };
+            // Sobre lo que ya se ve (el recorte a 0..1 no acumula).
+            self.deltas[v] = (goal - self.base[v]).clamp(-1.0, 1.0);
+        }
+    }
+
+    pub fn result(&self) -> Option<MaskPaint> {
+        crate::surface::mask_paint_from(&self.mesh, &self.deltas)
     }
 }
 
@@ -355,6 +429,73 @@ pub fn sculpt_store(doc: &mut Document, name: &str, shape_key: Option<&str>, res
     Ok(())
 }
 
+/// La op `mask` pintada de la máscara `mask` que sigue el pincel: la última
+/// con ese nombre entre las ops a mano del final (lo esculpido y las máscaras
+/// pintadas); si no la hay, se añadirá una al final.
+pub fn painted_mask_op(ops: &[Op], mask: &str) -> Option<usize> {
+    for (i, op) in ops.iter().enumerate().rev() {
+        match op {
+            Op::Mask { name, paint: Some(_), .. } if name == mask => return Some(i),
+            Op::Mask { paint: Some(_), .. } | Op::Sculpt { .. } => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// La máscara `mask` de `name` para pintarla: la malla antes de su op pintada
+/// (o la del objeto, si aún no la tiene) y lo que ya lleva pintado.
+pub fn mask_start(doc: &Document, name: &str, mask: &str) -> Result<MaskSession, String> {
+    if mask.trim().is_empty() {
+        return Err("Escribe el nombre de la máscara que se pinta".into());
+    }
+    let i = source_index(doc, name)?;
+    let ops = &doc.objects[i].ops;
+    let (mesh, current) = match painted_mask_op(ops, mask) {
+        Some(k) => {
+            let Op::Mask { paint, .. } = &ops[k] else { unreachable!() };
+            (crate::eval::evaluate_in(doc, i, Some(k))?, paint.clone())
+        }
+        None => (crate::eval::evaluate_in(doc, i, None)?, None),
+    };
+    if mesh.find_mask(mask).is_none() && mesh.mask_names.len() >= crate::attrs::MAX_MASKS {
+        return Err(format!(
+            "'{name}' ya tiene {} máscaras ({}): pinta una de ellas",
+            mesh.mask_names.len(),
+            mesh.mask_names.join(", ")
+        ));
+    }
+    Ok(MaskSession::new(mesh, mask, current.as_ref()))
+}
+
+/// Guarda la máscara pintada donde la leyó `mask_start` (None quita su op).
+pub fn mask_store(doc: &mut Document, name: &str, mask: &str, result: Option<MaskPaint>) -> Result<(), String> {
+    let i = source_index(doc, name)?;
+    let ops = &mut doc.objects[i].ops;
+    match (painted_mask_op(ops, mask), result) {
+        (Some(k), Some(r)) => {
+            if let Op::Mask { paint, .. } = &mut ops[k] {
+                *paint = Some(r);
+            }
+        }
+        (Some(k), None) => {
+            ops.remove(k);
+        }
+        (None, Some(r)) => ops.push(Op::Mask {
+            name: mask.to_string(),
+            value: 1.0,
+            to: None,
+            axis: modeleasy_core::Axis::Y,
+            falloff: None,
+            field: None,
+            select: Selection::default(),
+            paint: Some(r),
+        }),
+        (None, None) => {}
+    }
+    Ok(())
+}
+
 /// La malla en que se pintan los pesos (sin formas clave), el esqueleto y los pesos evaluados.
 pub fn paint_start(doc: &Document, scene: &EvaluatedScene, name: &str) -> Result<PaintSession, String> {
     let i = source_index(doc, name)?;
@@ -490,6 +631,28 @@ pub fn apply(doc: &mut Document, scene: &EvaluatedScene, name: &str, e: &BrushEd
             cage_store(doc, name, result)?;
             (touched, what)
         }
+        BrushTarget::Mask => {
+            let tool = match e.tool.as_str() {
+                "add" => MaskTool::Add,
+                "subtract" => MaskTool::Subtract,
+                "smooth" => MaskTool::Smooth,
+                "erase" => MaskTool::Erase,
+                _ => return bad_tool("add, subtract, smooth o erase"),
+            };
+            let mask = e.mask.as_deref().ok_or("brush: mask necesita el nombre de la máscara (mask)")?;
+            let mut s = mask_start(doc, name, mask)?;
+            let before = s.deltas.clone();
+            for b in brushes(&s.mesh) {
+                s.stroke(&b, tool);
+            }
+            let touched = s.deltas.iter().zip(&before).filter(|(a, b)| (**a - **b).abs() > 1e-9).count();
+            let result = s.result();
+            let what = result.as_ref().map_or(format!("máscara '{mask}' sin pintar"), |p| {
+                format!("máscara '{mask}' pintada ({})", p.surface.summary())
+            });
+            mask_store(doc, name, mask, result)?;
+            (touched, what)
+        }
     };
     Ok(format!("Pincel: {} toques, {touched} vértices cambiados; {what}", e.strokes.len()))
 }
@@ -579,6 +742,71 @@ mod tests {
         let scene = evaluate(&doc).unwrap();
         let report = crate::report::edits_report(&doc, &scene, "barra").unwrap();
         assert!(report.contains("no existen o no deforman: base"), "{report}");
+    }
+
+    #[test]
+    fn mask_brush_paints_on_top_of_the_mask_and_survives_new_ops() {
+        let json = r#"{"name": "x", "objects": [{"name": "suelo",
+            "ops": [{"op": "plane", "size": [2, 2], "segments": [16, 16]},
+                    {"op": "mask", "name": "musgo", "value": 0.5, "select": {"max": [0, null, null]}}]}]}"#;
+        let mut doc = Document::from_json(json).unwrap();
+        let mask_at = |doc: &Document, p: DVec3| {
+            let scene = evaluate(doc).unwrap();
+            let m = &scene.objects[0].mesh;
+            let c = m.find_mask("musgo").unwrap();
+            let v = (0..m.positions.len()).min_by(|&a, &b| (m.positions[a] - p).length().total_cmp(&(m.positions[b] - p).length())).unwrap();
+            m.vertex_mask(c)[v]
+        };
+        // Añadir en x = 0.5 (fuera de lo marcado) y quitar en x = -0.5 (en el 0.5).
+        let mut s = mask_start(&doc, "suelo", "musgo").unwrap();
+        for _ in 0..20 {
+            s.stroke(&Brush { center: DVec3::new(0.5, 0.0, 0.0), radius: 0.3, strength: 1.0 }, MaskTool::Add);
+            s.stroke(&Brush { center: DVec3::new(-0.5, 0.0, 0.0), radius: 0.3, strength: 1.0 }, MaskTool::Subtract);
+        }
+        mask_store(&mut doc, "suelo", "musgo", s.result()).unwrap();
+        assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+        assert!(matches!(doc.objects[0].ops.last(), Some(Op::Mask { paint: Some(_), .. })));
+        assert!((mask_at(&doc, DVec3::new(0.5, 0.0, 0.0)) - 1.0).abs() < 1e-6);
+        assert!(mask_at(&doc, DVec3::new(-0.5, 0.0, 0.0)) < 1e-6);
+        assert!((mask_at(&doc, DVec3::new(-0.9, 0.0, 0.9)) - 0.5).abs() < 1e-6);
+        assert!(mask_at(&doc, DVec3::new(0.9, 0.0, 0.9)).abs() < 1e-6);
+
+        // Otro trazo sigue en la misma op (también tras un sculpt), parte de lo
+        // guardado y lo que suaviza no pasa de 0..1.
+        let (input, _) = sculpt_start(&doc, "suelo", None).unwrap();
+        let mut sc = SculptSession::new(input, None);
+        sc.stroke(&Brush { center: DVec3::new(0.0, 0.0, 0.8), radius: 0.2, strength: 1.0 }, SculptTool::Inflate);
+        sculpt_store(&mut doc, "suelo", None, sc.result()).unwrap();
+        let mut s = mask_start(&doc, "suelo", "musgo").unwrap();
+        let v = (0..s.mesh.positions.len()).find(|&v| (s.mesh.positions[v] - DVec3::new(0.5, 0.0, 0.0)).length() < 1e-9).unwrap();
+        assert!((s.value(v) - 1.0).abs() < 1e-6);
+        s.stroke(&Brush { center: DVec3::ZERO, radius: 0.8, strength: 1.0 }, MaskTool::Smooth);
+        assert!((0..s.mesh.positions.len()).all(|v| (0.0..=1.0).contains(&s.value(v))));
+        mask_store(&mut doc, "suelo", "musgo", s.result()).unwrap();
+        let painted = doc.objects[0].ops.iter().filter(|o| matches!(o, Op::Mask { paint: Some(_), .. })).count();
+        assert_eq!((painted, doc.objects[0].ops.len()), (1, 4));
+
+        // Subdividir antes de lo pintado: los vértices nuevos lo interpolan.
+        doc.objects[0].ops.insert(1, serde_json::from_str(r#"{"op": "subdivide", "smooth": false}"#).unwrap());
+        assert!(mask_at(&doc, DVec3::new(0.5, 0.0, 0.0)) > 0.9);
+        let scene = evaluate(&doc).unwrap();
+        let report = crate::report::edits_report(&doc, &scene, "suelo").unwrap();
+        assert!(report.contains("máscara 'musgo' pintada (op 3") && !report.contains('!'), "{report}");
+
+        // Borrarlo todo quita la op.
+        let mut s = mask_start(&doc, "suelo", "musgo").unwrap();
+        for _ in 0..60 {
+            s.stroke(&Brush { center: DVec3::ZERO, radius: 3.0, strength: 1.0 }, MaskTool::Erase);
+        }
+        mask_store(&mut doc, "suelo", "musgo", s.result()).unwrap();
+        assert!(!doc.objects[0].ops.iter().any(|o| matches!(o, Op::Mask { paint: Some(_), .. })));
+        // Con paint, la op va sola.
+        let mut bad = doc.clone();
+        bad.objects[0].ops.push(
+            serde_json::from_str(r#"{"op": "mask", "name": "m", "to": 1, "paint": {"surface": {"points": [], "triangles": []}, "values": []}}"#)
+                .unwrap(),
+        );
+        assert!(bad.validate().iter().any(|e| e.contains("va sola")), "{:?}", bad.validate());
     }
 
     #[test]

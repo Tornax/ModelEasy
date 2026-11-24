@@ -316,15 +316,24 @@ impl TriCache {
 }
 
 /// Qué se dibuja además de las mallas.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewOptions {
     /// Nivel de detalle de los objetos con lod (0 = su malla).
     pub lod: usize,
     /// Las piezas de colisión, en verde translúcido.
     pub collision: bool,
-    /// Mapa de calor de los pesos de un hueso: (índice del objeto, del hueso
-    /// en su esqueleto). Para el pincel de pesos.
-    pub weights: Option<(usize, usize)>,
+    /// Mapa de calor en vez de los colores de un objeto (su índice): los
+    /// pesos de un hueso o una máscara. Para los pinceles y la vista de máscaras.
+    pub heat: Option<(usize, Heat)>,
+}
+
+/// Qué muestra el mapa de calor.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Heat {
+    /// Los pesos del hueso (índice en el esqueleto).
+    Bone(usize),
+    /// La máscara con ese nombre.
+    Mask(String),
 }
 
 /// Triángulos (en verde translúcido) de las piezas de colisión de los objetos
@@ -465,16 +474,21 @@ impl SceneGeometry {
                 result.ok()
             });
             let baked = maps.as_ref().map(|m| (obj.mesh_source, m));
-            // Pesos del hueso elegido, en vez de los colores (en la malla sin LOD).
-            let heat = view
-                .weights
-                .filter(|(o, _)| *o == obj.index && Arc::ptr_eq(&mesh, &obj.mesh))
-                .and_then(|(_, b)| {
+            // Pesos del hueso elegido (en la malla sin LOD) o la máscara (azul
+            // si aún no la tiene), en vez de los colores.
+            let heat = match &view.heat {
+                Some((o, Heat::Bone(b))) if *o == obj.index && Arc::ptr_eq(&mesh, &obj.mesh) => (|| {
                     let sk = doc.objects[obj.mesh_source].skeleton.as_ref()?;
                     let skin = rest_obj?.skin.as_ref()?;
-                    modeleasy_geom::skin::bone_weights(sk, skin, &sk.bones.get(b)?.name)
-                })
-                .filter(|w| w.len() == mesh.positions.len());
+                    modeleasy_geom::skin::bone_weights(sk, skin, &sk.bones.get(*b)?.name)
+                })(),
+                Some((o, Heat::Mask(name))) if *o == obj.index => Some(
+                    mesh.find_mask(name)
+                        .map_or_else(|| vec![0.0; mesh.positions.len()], |c| mesh.vertex_mask(c).into_iter().map(|x| x as f32).collect()),
+                ),
+                _ => None,
+            }
+            .filter(|w| w.len() == mesh.positions.len());
             let default = resolve(doc, obj.material.as_deref(), &mut layers, baked);
             let face_shades: Vec<Shade> = obj
                 .mesh

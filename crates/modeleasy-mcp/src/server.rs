@@ -61,8 +61,8 @@ presupuesto de triángulos, collision mallas de colisión y pivot el origen (bas
 7. Animación: skeleton en el objeto (huesos dentro de la malla: los pesos salen solos; constraints: ik para \
 piernas y brazos, mirar a un objeto, copiar giros, y limits en los huesos: op_doc constraints), bone pega otro objeto a un hueso, shape_keys guarda formas clave (morph targets: op_doc shape_keys), set_animation guarda claves (y \
 pesos de formas) y render_views con animation (y bones) muestra las poses; el .glb lleva esqueletos, formas y \
-animaciones. Retoques a mano (pesos donde los calculados fallan, bultos en una forma clave, la jaula de bake): \
-update_object brush (op_doc brush) y render_views weights para ver los pesos de un hueso.
+animaciones. Retoques a mano (pesos donde los calculados fallan, bultos en una forma clave, una máscara pintada, la jaula de bake): \
+update_object brush (op_doc brush) y render_views weights para ver los pesos de un hueso o una máscara.
 
 Las ediciones confirman con un resumen (tamaño, caras, problemas); get_scene lista todo con las ops numeradas.";
 
@@ -173,7 +173,8 @@ sus archivos se rehacen las mallas que lo usan."),
 select), falloff (m: se apaga alrededor), field (campo 0-1 en cada esquina, por value; en vez de to)} máscara con nombre: un valor por vértice (hasta 4 por objeto; 0 donde no \
 se puso) que siguen las ops siguientes. La leen select mask, mask de translate, rotate, scale y smooth, el assign del \
 skeleton (mask: cuánto va con el hueso; 1 = entero) y el .glb (atributo _NOMBRE: viento o desgaste en el shader); \
-render_views weights la muestra"),
+render_views weights la muestra. Con paint: {surface, values} (pintada a mano con brush edit mask; no se escribe a \
+mano) va sola y suma lo pintado a lo que había"),
     ("shade", "{op: shade, angle=30 (grados; 0 = plano, 180 = todo suave), sharp=false (el borde de select queda \
 vivo)} sombreado de esas caras, que las sigue por las ops (y al importar el objeto) y manda sobre smooth_angle"),
     ("uv", "{op: uv, mode=box (box: desde el lado de la caja al que mira | plane: según axis | cylinder: \
@@ -212,11 +213,11 @@ brush): un trozo de la superficie con el desplazamiento de cada punto; cada vér
 cercano (a menos de media arista y del mismo lado), así sobrevive a cambios en otras ops. No se escribe a mano: usa brush"),
     ("brush", "campo brush de update_object: toques de pincel a mano, guardados sobre la superficie (no por \
 vértice: siguen valiendo si cambian otras ops; analyze avisa si la superficie se movió). {edit: sculpt (op sculpt al \
-final de ops, o la forma shape_key) | weights (skeleton.paint: manda sobre los pesos calculados) | cage (bake.cage_offsets: \
+final de ops, o la forma shape_key) | mask (op mask con paint al final de ops; la máscara mask, que se crea si no existe) | weights (skeleton.paint: manda sobre los pesos calculados) | cage (bake.cage_offsets: \
 separa más o menos la jaula de bake; no con cage objeto), tool (sculpt: inflate | deflate | smooth | erase; weights: \
-add | subtract | erase (vuelve a los calculados), con bone; cage: push | pull | erase), radius (m), strength=0.5, \
-strokes: [[x,y,z], ...] (toques, en el espacio del objeto, llevados a la superficie)}. Mira los pesos con \
-render_views bones. Al cambiar skeleton, bake o shape_keys sin paint, cage_offsets o sculpt se conservan los de antes"),
+add | subtract | erase (vuelve a los calculados), con bone; mask: add | subtract | smooth | erase; cage: push | pull | erase), radius (m), strength=0.5, \
+strokes: [[x,y,z], ...] (toques, en el espacio del objeto, llevados a la superficie)}. Mira pesos y máscaras con \
+render_views weights. Al cambiar skeleton, bake o shape_keys sin paint, cage_offsets o sculpt se conservan los de antes"),
     ("select", "una etiqueta (\"top\") o {tags: [...] (alguna), not_tags, normal: [x,y,z], angle=30 (grados), \
 min: [x,y,z], max: [x,y,z] (caja que contiene el centro de la cara; null deja libre un eje), material, mask \
 (máscara ≥ 0.5), field (campo ≥ 0.5 en el centro de la cara: \"n.y > 0.7\", \"random(p) < 0.3\")}; todas las condiciones a la vez."),
@@ -617,7 +618,7 @@ pub struct UpdateObjectArgs {
     /// true: pasa su escala a la malla y a sus hijos (queda en 1, nada se mueve).
     #[serde(default)]
     pub apply_scale: bool,
-    /// Pincel a mano (pesos, esculpir, jaula): op_doc brush.
+    /// Pincel a mano (esculpir, máscaras, pesos, jaula): op_doc brush.
     #[serde(default)]
     #[schemars(schema_with = "texture_schema")]
     pub brush: Option<Value>,
@@ -2331,6 +2332,26 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("bake con from"), "{err}");
+        // Una máscara pintada se crea, se ve con weights y la leen las selecciones.
+        let out = s
+            .update_object(args(json!({"path": p, "name": "barra", "brush": {"edit": "mask", "tool": "add", "mask": "musgo",
+                "radius": 0.4, "strength": 1, "strokes": [[0, 2, 0], [0, 2, 0], [0, 2, 0]]}})))
+            .await
+            .unwrap();
+        assert!(out.contains("máscara 'musgo' pintada (") && out.contains("a mano: sculpt"), "{out}");
+        let scene = s.get_scene(args(json!({"path": p}))).await.unwrap();
+        assert!(scene.contains(r#"3: {"op":"mask","name":"musgo","paint":""#) && scene.len() < 3000, "{scene}");
+        let img = s.render_views(args(json!({"path": p, "views": ["front"], "size": 64, "weights": "musgo"}))).await.unwrap();
+        assert!(serde_json::to_string(&img).unwrap().contains("musgo"));
+        let hl = json!({"object": "barra", "select": {"mask": "musgo"}});
+        let out = s.render_views(args(json!({"path": p, "views": ["front"], "size": 64, "highlight": hl}))).await;
+        assert!(out.is_ok(), "{out:?}");
+        let err = s
+            .update_object(args(json!({"path": p, "name": "barra", "brush": {"edit": "mask", "tool": "inflate", "mask": "musgo",
+                "radius": 0.3, "strokes": [[0, 1, 0]]}})))
+            .await
+            .unwrap_err();
+        assert!(err.contains("add, subtract, smooth o erase"), "{err}");
     }
 
     #[tokio::test]

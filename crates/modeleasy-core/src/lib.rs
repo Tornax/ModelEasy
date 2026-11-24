@@ -27,7 +27,7 @@ pub use rig::{
 };
 pub use selection::Selection;
 pub use shape::{ParamChange, ShapeKey};
-pub use surface::{BrushEdit, BrushTarget, CageOffsets, Sculpt, SurfacePatch, WeightPaint};
+pub use surface::{BrushEdit, BrushTarget, CageOffsets, MaskPaint, Sculpt, SurfacePatch, WeightPaint};
 
 use glam::{DMat4, DQuat, DVec3};
 

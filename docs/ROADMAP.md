@@ -1,14 +1,12 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: plugins (op `plugin`). Un manifiesto
-`<nombre>.json` con parámetros es una lista de ops con `$parámetros` y
-`"=expr"` o un programa (JSON por stdin/stdout, solo desde las carpetas del
-usuario); la caché y la interfaz siguen la versión de sus archivos.
-Ejemplos: `examples/plugins/mesa.json` y `examples/programas/engranaje`.
+**2026-11-24.** Última tarea: máscaras pintadas. La op `mask` con `paint`
+(trozo de superficie que suma a lo que había) la escribe el pincel «Máscara»
+de la interfaz y `brush` `edit: mask` por MCP; el visor muestra una máscara
+del objeto elegido como mapa de calor (menú de la barra o el pincel).
 
-**Siguiente:** las mejoras menores de Pendiente (pintar y ver máscaras en la
-interfaz, campos como nodos); con ellas se cierra la fase 8.
+**Siguiente:** los campos como nodos en la interfaz; con ellos se cierra la fase 8.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -74,12 +72,13 @@ diario completo que había aquí).
   antemano en `unwrap` y `convex` que corta de más y junta.
 - **Fase 10 h):** máscaras por vértice (op `mask`) que leen selecciones,
   transformaciones, `smooth`, `assign` del esqueleto, `.glb` y vistas.
+- **Fase 8, máscaras pintadas:** `mask` con `paint` (pincel de la interfaz y
+  `brush` `edit: mask`) y vista de máscaras en el visor.
 
 ## Pendiente
 
 **Fase 8, ecosistema**
-- [ ] Menores: pintar máscaras con el pincel y verlas en la interfaz; los
-  campos como nodos en la interfaz (hoy, texto con su error debajo)
+- [ ] Los campos como nodos en la interfaz (hoy, texto con su error debajo)
 
 **Fase 10, reestructuración contra las limitaciones**
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
@@ -308,7 +307,11 @@ diario completo que había aquí).
   con `value` 0 una zona pegada a otra marcada deja su borde en la otra; una
   selección `mask` toma las caras con media ≥ 0.5. Los atributos `_NOMBRE` del
   `.glb` son propios de la aplicación: three.js los lee; cada motor decide.
-  Sin pincel ni vista en la interfaz (sí `render_views weights`).
+  Lo pintado (`paint`) se suma por vértice a todas sus esquinas (recortado
+  a 0..1): dentro de lo pintado, un borde neto de antes se mantiene, y una
+  op `mask` pintada no admite `select`, `field` ni degradado. El pincel
+  sigue la última op pintada de esa máscara entre las ops a mano del final
+  (`sculpt` y máscaras pintadas); si hay otras ops detrás, añade una nueva.
 - Campos: el ruido tiene periodo 1 en los ejes del objeto (se escala `p`) y
   `random` depende del valor (el mismo punto da lo mismo). La normal `n` de
   una esquina es la del sombreado de su cara (sin él, suave entre caras de
@@ -334,7 +337,7 @@ diario completo que había aquí).
   la proyección de caja sale de la malla repartida, no del sitio de la copia.
   El reparto es al azar uniforme por área (sin `spacing`, puede amontonar) y
   cambia entero si cambia la superficie de debajo.
-- Ediciones a mano (`sculpt`, `paint`, `cage_offsets`): cada vértice toma el
+- Ediciones a mano (`sculpt`, máscaras y pesos pintados, `cage_offsets`): cada vértice toma el
   valor del punto más cercano del trozo guardado si está a menos de media
   arista (la mayor del triángulo) y mira al mismo lado; si la superficie se
   aleja más (una op de debajo la mueve), esa parte deja de aplicarse

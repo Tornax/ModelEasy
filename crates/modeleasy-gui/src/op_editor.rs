@@ -1102,10 +1102,18 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 ed.discrete();
             }
         }
-        Op::Mask { name, value, to, axis, falloff, field, select } => {
+        Op::Mask { name, value, to, axis, falloff, field, select, paint } => {
             row(ui, "Máscara", "name: hasta 4 por objeto", |ui| {
                 w::text(ui, ed, id.with("name"), name, "nombre")
             });
+            if let Some(p) = paint {
+                ui.weak(format!("Pintada a mano: {}. Se edita con el pincel (Máscara) del inspector.", p.surface.summary()));
+                if !p.surface.is_empty() && ui.button("Quitar lo pintado").clicked() {
+                    *p = modeleasy_core::MaskPaint::default();
+                    ed.discrete();
+                }
+                return;
+            }
             row(ui, "Valor", "value: de 0 a 1 (0 borra)", |ui| {
                 w::number_in(ui, ed, "value", value, 0.01, 0.0..=1.0)
             });

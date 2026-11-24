@@ -3,7 +3,7 @@
 //! de él y cómo se guarda un trozo nuevo a partir de valores por vértice.
 
 use glam::DVec3;
-use modeleasy_core::{CageOffsets, Sculpt, SurfacePatch, WeightPaint};
+use modeleasy_core::{CageOffsets, MaskPaint, Sculpt, SurfacePatch, WeightPaint};
 
 use crate::mesh::Mesh;
 use crate::skin::{closest_on_triangle, PointGrid};
@@ -127,6 +127,43 @@ pub fn sculpt_offsets(mesh: &Mesh, sculpt: Option<&Sculpt>) -> Vec<DVec3> {
         .into_iter()
         .map(|h| h.map_or(DVec3::ZERO, |h| DVec3::from(h.blend(&s.offsets))))
         .collect()
+}
+
+/// Cuánto sube o baja lo pintado la máscara en cada vértice de `mesh` (cero fuera).
+pub fn mask_deltas(mesh: &Mesh, paint: Option<&MaskPaint>) -> Vec<f64> {
+    let Some(p) = paint else { return vec![0.0; mesh.positions.len()] };
+    locate_all(&p.surface, mesh).into_iter().map(|h| h.map_or(0.0, |h| h.blend1(&p.values))).collect()
+}
+
+/// Aplica una máscara pintada: suma lo de cada vértice a todas sus esquinas
+/// (entre 0 y 1).
+pub fn paint_mask(mesh: &mut Mesh, name: &str, paint: &MaskPaint) -> Result<(), String> {
+    let channel = mesh.mask_id(name)?;
+    let deltas = mask_deltas(mesh, Some(paint));
+    for face in &mut mesh.faces {
+        let corners = face.corner_verts();
+        if corners.iter().all(|&v| deltas[v as usize] == 0.0) {
+            continue;
+        }
+        let mut stored = face.masks().map_or_else(|| vec![[0.0; crate::attrs::MAX_MASKS]; corners.len()], <[_]>::to_vec);
+        for (m, &v) in stored.iter_mut().zip(&corners) {
+            m[channel] = (m[channel] as f64 + deltas[v as usize]).clamp(0.0, 1.0) as f32;
+        }
+        face.mask = stored;
+    }
+    Ok(())
+}
+
+/// La máscara pintada con lo que sube o baja cada vértice de `mesh` (None
+/// si no cambia nada).
+pub fn mask_paint_from(mesh: &Mesh, deltas: &[f64]) -> Option<MaskPaint> {
+    let active: Vec<bool> = deltas.iter().map(|d| d.abs() > 1e-4).collect();
+    let (surface, source) = patch_from(mesh, &active);
+    if surface.is_empty() {
+        return None;
+    }
+    let values = source.iter().map(|&v| deltas[v].clamp(-1.0, 1.0) as f32).collect();
+    Some(MaskPaint { surface, values })
 }
 
 /// Distancia de más de la jaula en cada vértice de `mesh` (cero fuera).

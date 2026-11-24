@@ -844,6 +844,8 @@ pub enum Op {
     /// ops siguientes (como la UV y el color) y que leen las selecciones
     /// (`mask`), translate, rotate, scale, smooth, el `assign` del esqueleto
     /// y el `.glb`. Hasta 4 por objeto; donde no se ha puesto, vale 0.
+    /// Con `paint` (pincel), suma lo pintado a lo que ya había en vez de
+    /// poner un valor.
     Mask {
         name: String,
         /// Valor que se pone (0 borra).
@@ -863,6 +865,10 @@ pub enum Op {
         field: Option<Field>,
         #[serde(default, skip_serializing_if = "Selection::is_all")]
         select: Selection,
+        /// Lo pintado a mano: cuánto sube o baja la máscara en cada punto de
+        /// la superficie (va sola, sin value, to, falloff, field ni select).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paint: Option<crate::MaskPaint>,
     },
     /// Operación de un plugin: un archivo `<name>.json` (o `<name>/plugin.json`)
     /// de la carpeta `plugins` de la escena o de las del usuario
@@ -1056,6 +1062,9 @@ impl Op {
     pub fn to_line(&self) -> String {
         match self {
             Op::Sculpt { surface, .. } => format!(r#"{{"op":"sculpt","surface":"{}"}}"#, surface.summary()),
+            Op::Mask { name, paint: Some(p), .. } => {
+                format!(r#"{{"op":"mask","name":{},"paint":"{}"}}"#, serde_json::json!(name), p.surface.summary())
+            }
             _ => serde_json::to_string(self).unwrap_or_default(),
         }
     }
@@ -1084,6 +1093,12 @@ impl Op {
         }
         match self {
             Op::Sculpt { surface, offsets } => crate::Sculpt::check(surface, offsets),
+            Op::Mask { paint: Some(p), value, to, falloff, field, select, .. } => {
+                if *value != 1.0 || to.is_some() || falloff.is_some() || field.is_some() || !select.is_all() {
+                    return Err("mask con paint va sola: sin value, to, falloff, field ni select".into());
+                }
+                p.validate()
+            }
             Op::Plugin { name, .. } if name.trim().is_empty() => Err("plugin necesita name".into()),
             _ => Ok(()),
         }

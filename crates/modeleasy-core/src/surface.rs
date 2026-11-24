@@ -1,5 +1,6 @@
 //! Ediciones a mano guardadas sobre la superficie: lo esculpido (`sculpt`),
-//! los pesos pintados de un esqueleto y la jaula retocada de un `bake`.
+//! las máscaras pintadas (`mask` con `paint`), los pesos pintados de un
+//! esqueleto y la jaula retocada de un `bake`.
 //!
 //! No se guardan por índice de vértice (cambiaría con cualquier op que añada
 //! o quite caras) sino como un trozo de la superficie que se editó (puntos y
@@ -160,6 +161,25 @@ impl CageOffsets {
     }
 }
 
+/// Máscara pintada a mano (op `mask` con `paint`): cuánto sube (o baja, si
+/// es negativo) la máscara en cada punto sobre lo que ya tenía, de -1 a 1.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MaskPaint {
+    pub surface: SurfacePatch,
+    pub values: Vec<f32>,
+}
+
+impl MaskPaint {
+    pub fn validate(&self) -> Result<(), String> {
+        self.surface.validate(self.values.len())?;
+        if !self.values.iter().all(|x| x.is_finite() && (-1.0..=1.0).contains(x)) {
+            return Err("paint.values van de -1 a 1".into());
+        }
+        Ok(())
+    }
+}
+
 /// Qué edita un pincel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -170,6 +190,8 @@ pub enum BrushTarget {
     Weights,
     /// La jaula de `bake` (`cage_offsets`).
     Cage,
+    /// Una máscara (op `mask` con `paint` al final de las ops).
+    Mask,
 }
 
 fn half() -> f64 {
@@ -183,7 +205,7 @@ fn half() -> f64 {
 pub struct BrushEdit {
     pub edit: BrushTarget,
     /// sculpt: inflate, deflate, smooth o erase; weights: add, subtract o
-    /// erase; cage: push, pull o erase.
+    /// erase; cage: push, pull o erase; mask: add, subtract, smooth o erase.
     pub tool: String,
     /// sculpt: la forma clave que se esculpe (sin ella, la malla).
     #[serde(default)]
@@ -191,6 +213,9 @@ pub struct BrushEdit {
     /// weights: el hueso que se pinta.
     #[serde(default)]
     pub bone: Option<String>,
+    /// mask: la máscara que se pinta (se crea si no existe).
+    #[serde(default)]
+    pub mask: Option<String>,
     /// Radio del pincel en metros (espacio del objeto).
     pub radius: f64,
     /// Fuerza de cada toque (0 a 1).

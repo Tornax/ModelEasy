@@ -1,5 +1,5 @@
-//! Pincel del visor: esculpir (la malla o una forma clave), pintar pesos y
-//! retocar la jaula de `bake` arrastrando sobre el objeto seleccionado. Las
+//! Pincel del visor: esculpir (la malla o una forma clave), pintar máscaras
+//! y pesos y retocar la jaula de `bake` arrastrando sobre el objeto seleccionado. Las
 //! sesiones y los cálculos son los de `modeleasy_geom::brush`; aquí solo se
 //! convierte el ratón en toques y se escribe el resultado en la escena (un
 //! paso de deshacer por trazo).
@@ -7,10 +7,11 @@
 use eframe::egui::{self, Color32, Id, Ui};
 use glam::{DMat4, DVec3};
 use modeleasy_core::{Document, Op};
-use modeleasy_geom::brush::{self as gb, Brush, CageTool, PaintTool, SculptTool};
+use modeleasy_geom::brush::{self as gb, Brush, CageTool, MaskTool, PaintTool, SculptTool};
 use modeleasy_geom::EvaluatedScene;
 
 use super::{ModelEasyApp, ERROR};
+use crate::geometry::Heat;
 use crate::gizmo::Projector;
 use crate::widgets::{row, Ed};
 
@@ -19,8 +20,18 @@ use crate::widgets::{row, Ed};
 pub(crate) enum Mode {
     #[default]
     Sculpt,
+    Mask,
     Weights,
     Cage,
+}
+
+/// Herramienta de máscaras (Ctrl invierte añadir).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MaskChoice {
+    #[default]
+    Add,
+    Smooth,
+    Erase,
 }
 
 /// Herramienta de esculpir (Ctrl invierte hinchar).
@@ -37,6 +48,9 @@ pub(crate) struct BrushSettings {
     pub active: bool,
     pub mode: Mode,
     pub sculpt: SculptChoice,
+    pub mask_tool: MaskChoice,
+    /// Máscara que se pinta (se crea si no existe).
+    pub mask: String,
     /// Añadir (Ctrl: quitar) o borrar lo pintado.
     pub paint_erase: bool,
     /// Separar (Ctrl: acercar) o borrar los retoques.
@@ -54,6 +68,8 @@ impl Default for BrushSettings {
             active: false,
             mode: Mode::Sculpt,
             sculpt: SculptChoice::Inflate,
+            mask_tool: MaskChoice::Add,
+            mask: String::new(),
             paint_erase: false,
             cage_erase: false,
             radius: 0.1,
@@ -65,6 +81,7 @@ impl Default for BrushSettings {
 
 enum Session {
     Sculpt(gb::SculptSession),
+    Mask(gb::MaskSession),
     Paint(gb::PaintSession, usize),
     Cage(gb::CageSession),
 }
@@ -73,6 +90,7 @@ enum Session {
 pub(crate) struct Stroke {
     object: String,
     shape_key: Option<String>,
+    mask: String,
     gesture: String,
     session: Session,
     world: DMat4,
@@ -94,13 +112,26 @@ impl ModelEasyApp {
         self.selected.as_deref()
     }
 
-    /// Opciones del visor que pide el pincel: el mapa de calor del hueso elegido.
-    pub(super) fn brush_view(&self) -> Option<(usize, usize)> {
-        let name = self.brush_target().filter(|_| self.brush.mode == Mode::Weights)?;
+    /// El mapa de calor del visor: el hueso o la máscara que pinta el pincel
+    /// o, sin él, la máscara elegida en la vista.
+    pub(super) fn heat_view(&self) -> Option<(usize, Heat)> {
         let doc = self.file.doc.as_ref()?;
-        let i = doc.object_index(name)?;
-        let sk = doc.skeleton_of(i)?;
-        Some((i, sk.bone_index(self.selected_bone.as_deref()?)?))
+        if let Some(name) = self.brush_target() {
+            let i = doc.object_index(name)?;
+            return match self.brush.mode {
+                Mode::Weights => {
+                    let sk = doc.skeleton_of(i)?;
+                    Some((i, Heat::Bone(sk.bone_index(self.selected_bone.as_deref()?)?)))
+                }
+                Mode::Mask if !self.brush.mask.trim().is_empty() => Some((i, Heat::Mask(self.brush.mask.clone()))),
+                _ => None,
+            };
+        }
+        // La de la vista, solo en el objeto elegido si la tiene.
+        let mask = self.mask_view.clone()?;
+        let name = self.selected.as_deref()?;
+        self.scene.as_ref()?.get(name)?.mesh.find_mask(&mask)?;
+        Some((doc.object_index(name)?, Heat::Mask(mask)))
     }
 
     /// Sección del inspector: modo, herramienta, radio y fuerza.
@@ -127,6 +158,7 @@ impl ModelEasyApp {
             let cage_ok = o.bake.as_ref().is_some_and(|b| !b.from.is_empty() && b.cage_object().is_none());
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.brush.mode, Mode::Sculpt, "Esculpir");
+                ui.selectable_value(&mut self.brush.mode, Mode::Mask, "Máscara");
                 ui.add_enabled_ui(has_skeleton, |ui| ui.selectable_value(&mut self.brush.mode, Mode::Weights, "Pesos"))
                     .response
                     .on_disabled_hover_text("Necesita un esqueleto");
@@ -164,6 +196,33 @@ impl ModelEasyApp {
                         ui.selectable_value(&mut self.brush.sculpt, SculptChoice::Grab, "Arrastrar");
                         ui.selectable_value(&mut self.brush.sculpt, SculptChoice::Erase, "Borrar");
                     });
+                }
+                Mode::Mask => {
+                    let masks = self.scene.as_ref().and_then(|s| s.get(&name)).map_or_else(Vec::new, |o| o.mesh.mask_names.clone());
+                    if self.brush.mask.trim().is_empty() {
+                        self.brush.mask = masks.first().cloned().unwrap_or_else(|| "pintada".into());
+                    }
+                    row(ui, "Máscara", "La que se pinta (op mask con paint al final de las ops); un nombre nuevo la crea", |ui| {
+                        let before = self.brush.mask.clone();
+                        ui.add(egui::TextEdit::singleline(&mut self.brush.mask).desired_width(90.0));
+                        if !masks.is_empty() {
+                            egui::ComboBox::from_id_salt(id.with("mascara")).selected_text("").width(24.0).show_ui(ui, |ui| {
+                                for m in &masks {
+                                    ui.selectable_value(&mut self.brush.mask, m.clone(), m);
+                                }
+                            });
+                        }
+                        if before != self.brush.mask {
+                            self.lines_dirty = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.brush.mask_tool, MaskChoice::Add, "Añadir").on_hover_text("Ctrl: quitar");
+                        ui.selectable_value(&mut self.brush.mask_tool, MaskChoice::Smooth, "Suavizar");
+                        ui.selectable_value(&mut self.brush.mask_tool, MaskChoice::Erase, "Borrar")
+                            .on_hover_text("Vuelve a lo que había sin pintar");
+                    });
+                    ui.weak("Azul 0 · verde · amarillo · rojo 1");
                 }
                 Mode::Weights => {
                     let bones: Vec<String> =
@@ -205,6 +264,7 @@ impl ModelEasyApp {
                     Some(k) => o.shape_keys.iter().any(|x| x.name == *k && x.sculpt.is_some()),
                     None => matches!(o.ops.last(), Some(Op::Sculpt { .. })),
                 },
+                Mode::Mask => gb::painted_mask_op(&o.ops, &self.brush.mask).is_some(),
                 Mode::Weights => o.skeleton.as_ref().is_some_and(|sk| sk.paint.is_some()),
                 Mode::Cage => o.bake.as_ref().is_some_and(|b| b.cage_offsets.is_some()),
             };
@@ -216,6 +276,11 @@ impl ModelEasyApp {
                             o.ops.pop();
                         }
                     },
+                    Mode::Mask => {
+                        if let Some(k) = gb::painted_mask_op(&o.ops, &self.brush.mask) {
+                            o.ops.remove(k);
+                        }
+                    }
                     Mode::Weights => o.skeleton.iter_mut().for_each(|sk| sk.paint = None),
                     Mode::Cage => o.bake.iter_mut().for_each(|b| b.cage_offsets = None),
                 }
@@ -297,6 +362,7 @@ impl ModelEasyApp {
                 Session::Paint(s, b)
             }
             Mode::Cage => Session::Cage(gb::cage_start(doc, scene, name)?),
+            Mode::Mask => Session::Mask(gb::mask_start(doc, name, self.brush.mask.trim())?),
         };
         if let Session::Sculpt(s) = &mut session {
             s.begin_grab();
@@ -305,6 +371,7 @@ impl ModelEasyApp {
         Ok(Stroke {
             object: name.to_string(),
             shape_key: key,
+            mask: self.brush.mask.trim().to_string(),
             gesture: format!("pincel#{}", self.gestures),
             session,
             world,
@@ -359,6 +426,15 @@ impl ModelEasyApp {
                         SculptChoice::Erase => SculptTool::Erase,
                     },
                 ),
+                Session::Mask(s) => s.stroke(
+                    &b,
+                    match (settings.mask_tool, ctrl) {
+                        (MaskChoice::Add, true) => MaskTool::Subtract,
+                        (MaskChoice::Add, false) => MaskTool::Add,
+                        (MaskChoice::Smooth, _) => MaskTool::Smooth,
+                        (MaskChoice::Erase, _) => MaskTool::Erase,
+                    },
+                ),
                 Session::Paint(s, bone) => {
                     let tool = match (settings.paint_erase, ctrl) {
                         (true, _) => PaintTool::Erase,
@@ -383,6 +459,13 @@ impl ModelEasyApp {
                 let r = s.result();
                 self.file.edit_gesture(&gesture, |d| {
                     let _ = gb::sculpt_store(d, &object, key.as_deref(), r);
+                });
+                return;
+            }
+            Session::Mask(s) => {
+                let (r, mask) = (s.result(), stroke.mask.clone());
+                self.file.edit_gesture(&gesture, |d| {
+                    let _ = gb::mask_store(d, &object, &mask, r);
                 });
                 return;
             }

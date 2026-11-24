@@ -199,6 +199,8 @@ pub struct ModelEasyApp {
     lod_view: usize,
     /// El visor muestra las piezas de colisión.
     show_collision: bool,
+    /// Máscara que se ve como mapa de calor en el objeto elegido.
+    mask_view: Option<String>,
     status: String,
     action: Option<Action>,
     library: crate::library::Library,
@@ -277,6 +279,7 @@ impl ModelEasyApp {
             checker: false,
             lod_view: 0,
             show_collision: false,
+            mask_view: None,
             status: String::new(),
             action: None,
             library: Default::default(),
@@ -326,6 +329,7 @@ impl ModelEasyApp {
             app.checker = crate::screenshot::checker();
             app.lod_view = crate::screenshot::lod();
             app.show_collision = crate::screenshot::collision();
+            app.mask_view = crate::screenshot::mask();
             if let Some((name, t)) = crate::screenshot::animation() {
                 app.anim = Some(name);
                 app.anim_time = t;
@@ -338,9 +342,12 @@ impl ModelEasyApp {
             }
             if let Some(mode) = crate::screenshot::brush() {
                 app.brush.active = true;
-                app.brush.mode = match mode.as_str() {
+                let (mode, mask) = mode.split_once(':').unwrap_or((&mode, ""));
+                app.brush.mask = mask.to_string();
+                app.brush.mode = match mode {
                     "weights" => brush::Mode::Weights,
                     "cage" => brush::Mode::Cage,
+                    "mask" => brush::Mode::Mask,
                     _ => brush::Mode::Sculpt,
                 };
             }
@@ -385,7 +392,7 @@ impl ModelEasyApp {
         let view = crate::geometry::ViewOptions {
             lod: self.lod_view,
             collision: self.show_collision,
-            weights: self.brush_view(),
+            heat: self.heat_view(),
         };
         // La animación elegida puede haber desaparecido de la escena.
         if self.anim.as_ref().is_some_and(|a| self.file.doc.as_ref().is_none_or(|d| d.animation(a).is_none())) {
@@ -394,7 +401,7 @@ impl ModelEasyApp {
         }
         let pose = self.anim.clone().map(|a| (a, self.anim_time));
         let bones = self.show_bones && self.file.doc.as_ref().is_some_and(|d| d.objects.iter().any(|o| o.skeleton.is_some()));
-        let key: ViewKey = (view, pose.clone().map(|(a, t)| (a, t.to_bits())), bones);
+        let key: ViewKey = (view.clone(), pose.clone().map(|(a, t)| (a, t.to_bits())), bones);
         let wanted = (self.generation, self.file.revision, key);
         if self.submitted != wanted {
             self.submitted = wanted;
@@ -853,6 +860,28 @@ impl ModelEasyApp {
             if self.file.doc.as_ref().is_some_and(|d| d.objects.iter().any(|o| o.collision.is_some())) {
                 ui.checkbox(&mut self.show_collision, "Colisión")
                     .on_hover_text("Las piezas de colisión de los objetos con collision, en verde translúcido");
+            }
+            // Las máscaras del objeto elegido, como mapa de calor.
+            let masks = self
+                .selected
+                .as_deref()
+                .and_then(|n| self.scene.as_ref()?.get(n))
+                .map_or_else(Vec::new, |o| o.mesh.mask_names.clone());
+            if !masks.is_empty() {
+                ui.separator();
+                egui::ComboBox::from_id_salt("ver-mascara")
+                    .selected_text(match &self.mask_view {
+                        Some(m) if masks.contains(m) => format!("Máscara {m}"),
+                        _ => "Sin máscara".into(),
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.mask_view, None, "Sin máscara");
+                        for m in &masks {
+                            ui.selectable_value(&mut self.mask_view, Some(m.clone()), m);
+                        }
+                    })
+                    .response
+                    .on_hover_text("Ver una máscara del objeto elegido: azul 0 · verde · amarillo · rojo 1");
             }
             if levels > 0 {
                 ui.separator();

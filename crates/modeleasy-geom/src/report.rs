@@ -400,8 +400,8 @@ pub fn skin_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option
     Some(s)
 }
 
-/// Ediciones a mano del objeto (lo esculpido, los pesos pintados y la
-/// jaula retocada) y dónde se han perdido porque la superficie se movió.
+/// Ediciones a mano del objeto (lo esculpido, las máscaras y los pesos
+/// pintados y la jaula retocada) y dónde se han perdido porque la superficie se movió.
 pub fn edits_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Option<String> {
     let o = scene.get(name)?;
     let src = &doc.objects[o.mesh_source];
@@ -418,10 +418,18 @@ pub fn edits_report(doc: &Document, scene: &EvaluatedScene, name: &str) -> Optio
         }
     };
     for (k, op) in src.ops.iter().enumerate() {
-        if let modeleasy_core::Op::Sculpt { surface, offsets } = op {
-            if let Ok(input) = crate::eval::evaluate_in(doc, o.mesh_source, Some(k)) {
-                check(format!("sculpt (op {k})"), surface, &input, &|p| offsets[p] != [0.0; 3]);
+        match op {
+            modeleasy_core::Op::Sculpt { surface, offsets } => {
+                if let Ok(input) = crate::eval::evaluate_in(doc, o.mesh_source, Some(k)) {
+                    check(format!("sculpt (op {k})"), surface, &input, &|p| offsets[p] != [0.0; 3]);
+                }
             }
+            modeleasy_core::Op::Mask { name, paint: Some(p), .. } => {
+                if let Ok(input) = crate::eval::evaluate_in(doc, o.mesh_source, Some(k)) {
+                    check(format!("máscara '{name}' pintada (op {k})"), &p.surface, &input, &|i| p.values[i] != 0.0);
+                }
+            }
+            _ => {}
         }
     }
     for key in &src.shape_keys {
