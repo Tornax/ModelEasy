@@ -10,6 +10,7 @@ mod document;
 mod geometry;
 mod gizmo;
 mod library;
+mod field_nodes;
 mod op_editor;
 mod render_window;
 mod screenshot;

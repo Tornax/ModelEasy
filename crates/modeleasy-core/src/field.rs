@@ -709,6 +709,228 @@ fn plural(lo: usize, hi: usize) -> String {
     }
 }
 
+// ---------- Árbol (nodos) ----------
+
+/// El campo como árbol de nodos, para editarlo como grafo: cada nodo es un
+/// número, una variable, una máscara, una operación o una función, y sus
+/// entradas son sus hijos. `Tree::parse` lo lee del texto y `to_source` lo
+/// vuelve a escribir (el texto sigue siendo lo que se guarda).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Tree {
+    Number(f64),
+    Var(String),
+    Mask(String),
+    Neg(Box<Tree>),
+    /// Operación entre dos: uno de `OPERATORS`.
+    Op(String, Box<Tree>, Box<Tree>),
+    Call(String, Vec<Tree>),
+    /// Componente de un vector (0 = x, 1 = y, 2 = z).
+    Component(Box<Tree>, usize),
+}
+
+/// Operaciones entre dos valores, como se escriben.
+pub const OPERATORS: &[&str] = &["+", "-", "*", "/", "^", "<", ">", "<=", ">=", "==", "!="];
+
+fn bin_symbol(b: Bin) -> &'static str {
+    match b {
+        Bin::Add => "+",
+        Bin::Sub => "-",
+        Bin::Mul => "*",
+        Bin::Div => "/",
+        Bin::Pow => "^",
+        Bin::Lt => "<",
+        Bin::Gt => ">",
+        Bin::Le => "<=",
+        Bin::Ge => ">=",
+        Bin::Eq => "==",
+        Bin::Ne => "!=",
+    }
+}
+
+fn bin_of(s: &str) -> Option<Bin> {
+    [Bin::Add, Bin::Sub, Bin::Mul, Bin::Div, Bin::Pow, Bin::Lt, Bin::Gt, Bin::Le, Bin::Ge, Bin::Eq, Bin::Ne]
+        .into_iter()
+        .find(|b| bin_symbol(*b) == s)
+}
+
+/// Precedencia al escribir: comparación 1, suma 2, producto 3, signo 4,
+/// potencia 5, componente 6 y valores sueltos 7.
+fn precedence(op: &str) -> u8 {
+    match op {
+        "+" | "-" => 2,
+        "*" | "/" => 3,
+        "^" => 5,
+        _ => 1,
+    }
+}
+
+impl Tree {
+    pub fn parse(src: &str) -> Result<Tree, String> {
+        Ok(Tree::from_expr(parse(src)?))
+    }
+
+    fn from_expr(e: Expr) -> Tree {
+        match e {
+            Expr::Num(x) => Tree::Number(x),
+            Expr::Var(v, _) => Tree::Var(v),
+            Expr::Mask(m, _) => Tree::Mask(m),
+            // Un número con signo es un número (va dentro de la entrada que lo usa).
+            Expr::Neg(x) => match Tree::from_expr(*x) {
+                Tree::Number(v) => Tree::Number(-v),
+                t => Tree::Neg(Box::new(t)),
+            },
+            Expr::Bin(b, x, y, _) => {
+                Tree::Op(bin_symbol(b).to_string(), Box::new(Tree::from_expr(*x)), Box::new(Tree::from_expr(*y)))
+            }
+            Expr::Call(f, args, _) => Tree::Call(f, args.into_iter().map(Tree::from_expr).collect()),
+            Expr::Component(x, axis, _) => Tree::Component(Box::new(Tree::from_expr(*x)), axis),
+        }
+    }
+
+    fn to_expr(&self) -> Result<Expr, String> {
+        Ok(match self {
+            Tree::Number(x) => Expr::Num(*x),
+            Tree::Var(v) => Expr::Var(v.clone(), 0),
+            Tree::Mask(m) => Expr::Mask(m.clone(), 0),
+            Tree::Neg(x) => Expr::Neg(Box::new(x.to_expr()?)),
+            Tree::Op(op, a, b) => {
+                let bin = bin_of(op).ok_or_else(|| format!("no existe la operación '{op}'"))?;
+                Expr::Bin(bin, Box::new(a.to_expr()?), Box::new(b.to_expr()?), 0)
+            }
+            Tree::Call(f, args) => Expr::Call(f.clone(), args.iter().map(Tree::to_expr).collect::<Result<_, _>>()?, 0),
+            Tree::Component(x, axis) => Expr::Component(Box::new(x.to_expr()?), *axis, 0),
+        })
+    }
+
+    /// Tipo del resultado; `masks` son las que existen (None: cualquiera).
+    /// Los errores no dicen posición (no hay texto).
+    pub fn kind(&self, masks: Option<&[String]>) -> Result<Kind, String> {
+        let lookup = |name: &str| match masks {
+            Some(m) => m.iter().position(|x| x == name),
+            None => Some(0),
+        };
+        kind_of(&self.to_expr()?, &lookup)
+            .map_err(|e| [" en la posición 0", " de la posición 0", " (posición 0)"].iter().fold(e, |e, s| e.replace(s, "")))
+    }
+
+    /// Las entradas del nodo.
+    pub fn children(&self) -> Vec<&Tree> {
+        match self {
+            Tree::Number(_) | Tree::Var(_) | Tree::Mask(_) => Vec::new(),
+            Tree::Neg(x) | Tree::Component(x, _) => vec![x],
+            Tree::Op(_, a, b) => vec![a, b],
+            Tree::Call(_, args) => args.iter().collect(),
+        }
+    }
+
+    pub fn children_mut(&mut self) -> Vec<&mut Tree> {
+        match self {
+            Tree::Number(_) | Tree::Var(_) | Tree::Mask(_) => Vec::new(),
+            Tree::Neg(x) | Tree::Component(x, _) => vec![x],
+            Tree::Op(_, a, b) => vec![a, b],
+            Tree::Call(_, args) => args.iter_mut().collect(),
+        }
+    }
+
+    /// El nodo al que lleva `path` (índices de entrada desde la raíz).
+    pub fn at(&self, path: &[usize]) -> Option<&Tree> {
+        match path.split_first() {
+            None => Some(self),
+            Some((i, rest)) => self.children().get(*i)?.at(rest),
+        }
+    }
+
+    pub fn at_mut(&mut self, path: &[usize]) -> Option<&mut Tree> {
+        match path.split_first() {
+            None => Some(self),
+            Some((i, rest)) => self.children_mut().into_iter().nth(*i)?.at_mut(rest),
+        }
+    }
+
+    /// Nombres de las entradas (los argumentos de una función).
+    pub fn input_names(&self) -> Vec<String> {
+        match self {
+            Tree::Neg(_) | Tree::Component(..) => vec!["v".into()],
+            Tree::Op(..) => vec!["a".into(), "b".into()],
+            Tree::Call(f, args) => {
+                let names: Vec<&str> =
+                    FUNCTIONS.iter().find(|(n, _)| n == f).map_or(Vec::new(), |(_, a)| a.split(", ").collect());
+                (0..args.len()).map(|i| names.get(i).map_or(format!("{}", i + 1), |s| s.to_string())).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// La función `name` con entradas de partida que ya tienen sentido
+    /// (`p` donde pide un vector).
+    pub fn call_template(name: &str) -> Tree {
+        let n = Tree::Number;
+        let p = || Tree::Var("p".into());
+        let args = match name {
+            "atan2" => vec![n(1.0), n(1.0)],
+            "pow" => vec![n(1.0), n(2.0)],
+            "mod" => vec![n(1.0), n(1.0)],
+            "min" | "max" => vec![n(0.0), n(1.0)],
+            "clamp" => vec![n(0.5), n(0.0), n(1.0)],
+            "mix" => vec![n(0.0), n(1.0), n(0.5)],
+            "step" => vec![n(0.5), n(0.0)],
+            "smoothstep" => vec![n(0.0), n(1.0), n(0.5)],
+            "if" => vec![Tree::Op(">".into(), Box::new(Tree::Component(Box::new(Tree::Var("n".into())), 1)), Box::new(n(0.5))), n(1.0), n(0.0)],
+            "vec" => vec![n(0.0), n(0.0), n(0.0)],
+            "length" | "normalize" | "noise" | "voronoi" | "cell" | "random" => vec![p()],
+            "distance" | "dot" | "cross" => vec![p(), Tree::Call("vec".into(), vec![n(0.0), n(1.0), n(0.0)])],
+            "fbm" => vec![p(), n(4.0)],
+            "mask" => return Tree::Mask(String::new()),
+            _ => vec![n(0.0)],
+        };
+        Tree::Call(name.to_string(), args)
+    }
+
+    /// El texto del campo, con los paréntesis justos.
+    pub fn to_source(&self) -> String {
+        self.write().0
+    }
+
+    /// Texto y su precedencia.
+    fn write(&self) -> (String, u8) {
+        let wrap = |t: &Tree, min: u8| {
+            let (s, p) = t.write();
+            if p < min {
+                format!("({s})")
+            } else {
+                s
+            }
+        };
+        match self {
+            Tree::Number(x) => {
+                let s = if *x == 0.0 { "0".to_string() } else { format!("{x}") };
+                let p = if s.starts_with('-') { 4 } else { 7 };
+                (s, p)
+            }
+            Tree::Var(v) => (v.clone(), 7),
+            Tree::Mask(m) => {
+                let q = if m.contains('"') { '\'' } else { '"' };
+                (format!("mask({q}{m}{q})"), 7)
+            }
+            Tree::Neg(x) => (format!("-{}", wrap(x, 4)), 4),
+            Tree::Component(x, axis) => (format!("{}.{}", wrap(x, 6), ["x", "y", "z"][(*axis).min(2)]), 6),
+            Tree::Call(f, args) => (format!("{f}({})", args.iter().map(Tree::to_source).collect::<Vec<_>>().join(", ")), 7),
+            Tree::Op(op, a, b) => {
+                let prec = precedence(op);
+                let (left, right) = match prec {
+                    // La potencia agrupa a la derecha: su base es un componente y el exponente, un signo.
+                    5 => (wrap(a, 6), wrap(b, 4)),
+                    // Las comparaciones no se encadenan.
+                    1 => (wrap(a, 2), wrap(b, 2)),
+                    _ => (wrap(a, prec), wrap(b, prec + 1)),
+                };
+                let s = if prec == 5 { format!("{left}^{right}") } else { format!("{left} {op} {right}") };
+                (s, prec)
+            }
+        }
+    }
+}
+
 // ---------- Evaluación ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1179,6 +1401,60 @@ mod tests {
         assert!(err("noise").contains("es una función"));
         assert_eq!(Field::new("noise(p)").check(), Ok(Kind::Number));
         assert_eq!(Field::new("mask('x') * n").check(), Ok(Kind::Vector));
+    }
+
+    #[test]
+    fn trees_round_trip_with_the_right_parentheses() {
+        for src in [
+            "1 + 2 * 3",
+            "(1 + 2) * 3",
+            "1 - (2 - 3)",
+            "1 - 2 - 3",
+            "-2^2",
+            "(-2)^2",
+            "2^-1",
+            "2^3^2",
+            "(2^3)^2",
+            "-p.x",
+            "(p * 2).y",
+            "1 < 2",
+            "(1 < 2) < 3",
+            "mix(0.2, 1, smoothstep(0.6, 0.9, n.y))",
+            "0.05 * fbm(p * 4, 5) * mask('musgo')",
+            "if(random(p) < 0.3, vec(1, 0, 0), -n)",
+            "a / (b * c)",
+            "1e-7 + 123456789",
+            "mask(\"pelo\") - -1",
+        ] {
+            let t = Tree::parse(src).unwrap();
+            let out = t.to_source();
+            assert_eq!(Tree::parse(&out).unwrap(), t, "{src} → {out}");
+        }
+        assert_eq!(Tree::parse("(1 + 2) * 3").unwrap().to_source(), "(1 + 2) * 3");
+        assert_eq!(Tree::parse("((p))").unwrap().to_source(), "p");
+        // Un número negativo puesto a mano en una entrada se escribe con paréntesis donde hace falta.
+        let t = Tree::Op("^".into(), Box::new(Tree::Number(-2.0)), Box::new(Tree::Number(2.0)));
+        assert_eq!(t.to_source(), "(-2)^2");
+        let t = Tree::Op("-".into(), Box::new(Tree::Number(1.0)), Box::new(Tree::Number(-2.0)));
+        assert_eq!(t.to_source(), "1 - -2");
+        assert_eq!(Tree::parse(&t.to_source()).unwrap(), t);
+        assert_eq!(Tree::parse("-p").unwrap(), Tree::Neg(Box::new(Tree::Var("p".into()))));
+        // Tipos por nodo, sin posiciones en los errores.
+        let t = Tree::parse("noise(p) + n").unwrap();
+        assert_eq!(t.kind(None), Ok(Kind::Vector));
+        assert_eq!(t.at(&[0]).unwrap().kind(None), Ok(Kind::Number));
+        let bad = Tree::parse("noise(1)").unwrap().kind(None).unwrap_err();
+        assert!(bad.contains("pide un vector") && !bad.contains("posición"), "{bad}");
+        assert!(Tree::parse("mask('x')").unwrap().kind(Some(&[])).unwrap_err().contains("'x'"));
+        // Las funciones nuevas salen ya bien escritas.
+        for (f, _) in FUNCTIONS {
+            let t = Tree::call_template(f);
+            if *f == "mask" {
+                continue;
+            }
+            t.kind(None).unwrap_or_else(|e| panic!("{f}: {e}"));
+            assert_eq!(t.input_names().len(), t.children().len(), "{f}");
+        }
     }
 
     #[test]

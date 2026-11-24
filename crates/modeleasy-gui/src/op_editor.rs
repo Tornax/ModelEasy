@@ -102,6 +102,8 @@ pub struct OpEnv<'a> {
     pub tags: &'a str,
     /// Carpeta de la escena (rutas de import).
     pub base_dir: Option<&'a std::path::Path>,
+    /// Máscaras de la malla final del objeto, para los nodos de los campos.
+    pub masks: &'a [String],
 }
 
 fn center_rotation(ui: &mut Ui, ed: &mut Ed, center: &mut [f64; 3], rotation: &mut [f64; 3]) {
@@ -866,7 +868,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 w::optional(ui, ed, density, 10.0, |ui, ed, d| w::number_in(ui, ed, "density", d, 0.1, 0.001..=100000.0))
             });
             row(ui, "Peso", "weight (op_doc fields): probabilidad de 0 a 1 de que quede una copia en cada punto", |ui| {
-                w::opt_field(ui, ed, id.with("weight"), weight, "todos")
+                w::opt_field(ui, ed, id.with("weight"), weight, "todos", "scatter weight", env.masks)
             });
             row(ui, "Separación", "spacing: distancia mínima entre copias, en metros", |ui| {
                 w::number_in(ui, ed, "spacing", spacing, 0.005, 0.0..=1000.0)
@@ -876,10 +878,10 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 w::choose_enum(ui, ed, id.with("align"), align, &[(Align::Normal, "normal"), (Align::Up, "arriba")])
             });
             row(ui, "Giro", "rotation (op_doc fields): grados; un número gira sobre el +Y de la copia, un vector es X→Y→Z", |ui| {
-                w::opt_field(ui, ed, id.with("rotation"), rotation, "0")
+                w::opt_field(ui, ed, id.with("rotation"), rotation, "0", "scatter rotation", env.masks)
             });
             row(ui, "Escala", "scale (op_doc fields): un número escala la copia entera; un vector, cada eje", |ui| {
-                w::opt_field(ui, ed, id.with("scale"), scale, "1")
+                w::opt_field(ui, ed, id.with("scale"), scale, "1", "scatter scale", env.masks)
             });
             tag_row(ui, ed, id.with("tag"), "Etiqueta", "tag: para las caras de las copias", tag);
             selection(ui, ed, id.with("select"), select, env);
@@ -906,7 +908,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
         }
         Op::Displace { by, select } => {
             row(ui, "Desplazar", "by (op_doc fields): un número mueve cada vértice por su normal; un vector, en los ejes del objeto", |ui| {
-                w::field(ui, ed, id.with("by"), by, "0.05 * fbm(p * 4)")
+                w::field(ui, ed, id.with("by"), by, "0.05 * fbm(p * 4)", "displace by", env.masks)
             });
             selection(ui, ed, id.with("select"), select, env);
         }
@@ -1041,7 +1043,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 w::optional(ui, ed, to, *color, |ui, ed, c| w::color(ui, ed, "to", c))
             });
             row(ui, "Campo", "field (op_doc fields): con to, un número de 0 a 1 que mezcla los dos colores; sin to, multiplica el color (un número o un vector RGB lineal)", |ui| {
-                w::opt_field(ui, ed, id.with("field"), field, "ninguno")
+                w::opt_field(ui, ed, id.with("field"), field, "ninguno", "field", env.masks)
             });
             if to.is_some() && field.is_none() {
                 row(ui, "Eje", "axis del degradado", |ui| {
@@ -1118,7 +1120,7 @@ pub fn op_fields(ui: &mut Ui, ed: &mut Ed, id: Id, op: &mut Op, env: &OpEnv) {
                 w::number_in(ui, ed, "value", value, 0.01, 0.0..=1.0)
             });
             row(ui, "Campo", "field (op_doc fields): valor de 0 a 1 en cada esquina, por value (en vez de to)", |ui| {
-                w::opt_field(ui, ed, id.with("field"), field, "ninguno")
+                w::opt_field(ui, ed, id.with("field"), field, "ninguno", "field", env.masks)
             });
             if field.is_none() {
                 row(ui, "Hasta", "to: degradado hasta este valor a lo largo del eje", |ui| {
@@ -1345,7 +1347,7 @@ fn selection(ui: &mut Ui, ed: &mut Ed, id: Id, sel: &mut Selection, env: &OpEnv)
                     w::opt_text(ui, ed, id.with("mask"), &mut sel.mask, "ninguna")
                 });
                 row(ui, "Campo", "field (op_doc fields): caras en las que vale 0.5 o más en su centro (n.y > 0.7, random(p) < 0.3)", |ui| {
-                    w::opt_field(ui, ed, id.with("field"), &mut sel.field, "ninguno")
+                    w::opt_field(ui, ed, id.with("field"), &mut sel.field, "ninguno", "select field", env.masks)
                 });
             });
         });
@@ -1404,6 +1406,7 @@ mod tests {
             objects: &["otro".into()],
             tags: "top(1)",
             base_dir: None,
+            masks: &[],
         };
         for frame in 0..3 {
             let mut edited = ops.clone();

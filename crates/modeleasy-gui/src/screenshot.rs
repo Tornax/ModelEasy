@@ -12,6 +12,8 @@
 //! oculta los huesos. `MODELEASY_SCREENSHOT_BRUSH=sculpt|weights|cage|mask:nombre` abre con el
 //! pincel activo en ese modo (pesos: el del hueso elegido con `objeto/hueso`) y
 //! `MODELEASY_SCREENSHOT_MASK=nombre` muestra esa máscara del objeto elegido.
+//! `MODELEASY_SCREENSHOT_NODES=1` abre los nodos de los campos que se ven (con
+//! `MODELEASY_SCREENSHOT_OP`, los de esa op).
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +80,12 @@ pub fn brush() -> Option<String> {
 pub fn mask() -> Option<String> {
     std::env::var_os("MODELEASY_SCREENSHOT")?;
     std::env::var("MODELEASY_SCREENSHOT_MASK").ok()
+}
+
+/// Abre los nodos de los campos que se ven (`MODELEASY_SCREENSHOT_NODES=1`).
+pub fn nodes() -> bool {
+    std::env::var_os("MODELEASY_SCREENSHOT").is_some()
+        && std::env::var("MODELEASY_SCREENSHOT_NODES").is_ok_and(|v| v == "1")
 }
 
 /// Cuadros UV al abrir (`MODELEASY_SCREENSHOT_CHECKER=1`).

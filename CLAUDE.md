@@ -66,6 +66,11 @@ MODELEASY_SCREENSHOT=/tmp/gui.png target/release/modeleasy-gui examples/casa.jso
   lo que importa la otra escena); los ciclos se cortan con la pila `OPEN` por
   hilo, así que la evaluación de objetos debe seguir siendo secuencial.
   `catalog`/`entries` alimentan `library` (MCP, CLI) y el menú de la interfaz.
+- Campos (`core/src/field.rs`): el texto es lo que se guarda; `field::Tree` lo
+  lee y lo reescribe (`to_source`) para los nodos de la interfaz
+  (`modeleasy-gui/src/field_nodes.rs`). Una función nueva va en `FUNCTIONS`,
+  `kind_of`, la evaluación, `Tree::call_template` y los `GROUPS` de los nodos
+  (los tests lo comprueban).
 - Plugins (`geom/src/plugin.rs`, op `plugin`): manifiesto con `ops` (macro con
   `$parámetros` y `"=expr"`) o `command` (programa por stdin/stdout, solo desde
   `plugin::user_folders`, nunca desde la carpeta de la escena). Su versión

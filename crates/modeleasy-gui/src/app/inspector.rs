@@ -977,6 +977,11 @@ impl ModelEasyApp {
         });
     }
 
+    /// Máscaras de la malla evaluada del objeto (para los nodos de los campos).
+    fn object_masks(&self, name: &str) -> Vec<String> {
+        self.scene.as_ref().and_then(|s| s.get(name)).map_or_else(Vec::new, |o| o.mesh.mask_names.clone())
+    }
+
     /// Formas clave del objeto: peso en reposo, ediciones y cambios de parámetros.
     fn shape_keys_section(&mut self, ui: &mut Ui, ed: &mut Ed, doc: &mut Document, index: usize, materials: &[String]) {
         let name = doc.objects[index].name.clone();
@@ -990,7 +995,8 @@ impl ModelEasyApp {
         let objects: Vec<String> = doc.objects.iter().filter(|o| o.name != name).map(|o| o.name.clone()).collect();
         let tags = self.selected_report(&name).map(|r| r.tags.clone()).unwrap_or_default();
         let base_dir = doc.base_dir.clone();
-        let env = OpEnv { materials, objects: &objects, tags: &tags, base_dir: base_dir.as_deref() };
+        let masks = self.object_masks(&name);
+        let env = OpEnv { materials, objects: &objects, tags: &tags, base_dir: base_dir.as_deref(), masks: &masks };
         let mut rename: Option<(String, String)> = None;
         egui::CollapsingHeader::new(title)
             .id_salt(id)
@@ -1180,11 +1186,13 @@ impl ModelEasyApp {
             .map(|o| o.name.clone())
             .collect();
         let base_dir = doc.base_dir.clone();
+        let masks = self.object_masks(&name);
         let env = OpEnv {
             materials,
             objects: &objects,
             tags: &tags,
             base_dir: base_dir.as_deref(),
+            masks: &masks,
         };
         // La op que hace fallar la evaluación, si es de este objeto.
         let failing = self

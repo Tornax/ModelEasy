@@ -1,12 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: máscaras pintadas. La op `mask` con `paint`
-(trozo de superficie que suma a lo que había) la escribe el pincel «Máscara»
-de la interfaz y `brush` `edit: mask` por MCP; el visor muestra una máscara
-del objeto elegido como mapa de calor (menú de la barra o el pincel).
+**2026-11-24.** Última tarea: los campos como nodos. Junto a cada campo del
+inspector, «Nodos» abre una ventana con su árbol (`field::Tree`) como grafo:
+números dentro de las entradas, cables con el color del tipo y menús para
+cambiar, envolver o quitar nodos; cada cambio reescribe el texto. Con esto y
+las máscaras pintadas se cierra la fase 8.
 
-**Siguiente:** los campos como nodos en la interfaz; con ellos se cierra la fase 8.
+**Siguiente:** Pendiente ya no tiene tareas abiertas: hay que decidir con el
+usuario la próxima fase (p. ej. vista previa de valores en los nodos).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -74,11 +76,10 @@ diario completo que había aquí).
   transformaciones, `smooth`, `assign` del esqueleto, `.glb` y vistas.
 - **Fase 8, máscaras pintadas:** `mask` con `paint` (pincel de la interfaz y
   `brush` `edit: mask`) y vista de máscaras en el visor.
+- **Fase 8, campos como nodos:** ventana de nodos de cada campo en la
+  interfaz (`field_nodes.rs`) sobre `field::Tree`.
 
 ## Pendiente
-
-**Fase 8, ecosistema**
-- [ ] Los campos como nodos en la interfaz (hoy, texto con su error debajo)
 
 **Fase 10, reestructuración contra las limitaciones**
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
@@ -318,6 +319,10 @@ diario completo que había aquí).
   menos de 45°; el `smooth_angle` del objeto no llega a las ops); en un
   vértice, la media de sus caras, y en un punto de `scatter`, la de su cara.
   `displace` solo mueve vértices: hace falta malla (segments, subdivide).
+  Los nodos de la interfaz son un árbol (como el texto: un valor que se usa
+  dos veces son dos nodos), se colocan solos y no muestran valores; editarlos
+  reescribe el texto con sus paréntesis justos (se pierden espacios y
+  paréntesis de más).
 - Plugins: una macro no puede llevar `import` ni ops que lean otros objetos
   (`boolean` con `object`, `scatter`, `ao` con `objects`). Un programa recibe
   las caras con agujeros ya partidas y sin máscaras ni sombreado (`from` los

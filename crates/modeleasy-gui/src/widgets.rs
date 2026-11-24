@@ -238,22 +238,44 @@ pub fn opt_text(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut Option<String>, hi
 
 /// Campo (expresión por punto, op_doc fields): se aplica como `text` y,
 /// debajo, dice en rojo lo que no se entiende.
-pub fn field(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut modeleasy_core::Field, hint: &str) {
+/// Campo (op_doc fields) como texto, con el botón que abre sus nodos.
+/// `title` lo nombra en la ventana y `masks` son las del objeto.
+pub fn field(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut modeleasy_core::Field, hint: &str, title: &str, masks: &[String]) {
     ui.vertical(|ui| {
-        text(ui, ed, id, &mut value.0, hint);
+        ui.horizontal(|ui| {
+            text(ui, ed, id, &mut value.0, hint);
+            crate::field_nodes::button(ui, id);
+        });
         field_error(ui, Some(&*value));
     });
+    crate::field_nodes::window(ui, ed, id, value, title, masks);
 }
 
 /// Campo opcional: vacío = sin campo.
-pub fn opt_field(ui: &mut Ui, ed: &mut Ed, id: Id, value: &mut Option<modeleasy_core::Field>, hint: &str) {
+pub fn opt_field(
+    ui: &mut Ui,
+    ed: &mut Ed,
+    id: Id,
+    value: &mut Option<modeleasy_core::Field>,
+    hint: &str,
+    title: &str,
+    masks: &[String],
+) {
     ui.vertical(|ui| {
-        let mut s = value.as_ref().map(|f| f.0.clone()).unwrap_or_default();
-        if text(ui, ed, id, &mut s, hint) {
-            *value = (!s.is_empty()).then_some(modeleasy_core::Field(s));
-        }
+        ui.horizontal(|ui| {
+            let mut s = value.as_ref().map(|f| f.0.clone()).unwrap_or_default();
+            if text(ui, ed, id, &mut s, hint) {
+                *value = (!s.is_empty()).then_some(modeleasy_core::Field(s));
+            }
+            if value.is_some() {
+                crate::field_nodes::button(ui, id);
+            }
+        });
         field_error(ui, value.as_ref());
     });
+    if let Some(v) = value {
+        crate::field_nodes::window(ui, ed, id, v, title, masks);
+    }
 }
 
 fn field_error(ui: &mut Ui, value: Option<&modeleasy_core::Field>) {
