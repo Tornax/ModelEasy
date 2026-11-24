@@ -661,6 +661,10 @@ pub fn write_glb_with(
     let mut lod_triangles = 0usize;
     // Nodos con la malla de cada objeto con esqueleto (llevan su skin).
     let mut skin_nodes: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Malla con esqueleto de cada objeto: va en la raíz de la escena (glTF
+    // ignora la transformación de los padres de una malla con skin y
+    // gltf-validator avisa si tiene alguno).
+    let mut skinned_mesh: HashMap<usize, usize> = HashMap::new();
     // Nodos con la malla de cada objeto con formas clave (se animan sus pesos).
     let mut morph_nodes: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut shape_count = 0usize;
@@ -1008,12 +1012,12 @@ pub fn write_glb_with(
                     morph_nodes.entry(o.index).or_default().push(lod0);
                 }
             }
-            // Con esqueleto, la malla va en un hijo junto a los huesos (como
-            // exporta Blender): el nodo del objeto hace de armadura.
+            // Con esqueleto, el nodo del objeto hace de armadura (los huesos
+            // cuelgan de él) y la malla va aparte, en la raíz.
             Some(m) if o.skin.is_some() => {
                 nodes.push(json!({"name": format!("{}_malla", o.name), "mesh": m}));
                 let child = nodes.len() - 1;
-                node["children"] = json!([child]);
+                skinned_mesh.insert(o.index, child);
                 skin_nodes.entry(o.index).or_default().push(child);
                 if o.shapes.is_some() {
                     morph_nodes.entry(o.index).or_default().push(child);
@@ -1178,6 +1182,7 @@ pub fn write_glb_with(
             }
             None => roots.push(node),
         }
+        roots.extend(skinned_mesh.get(&o.index));
     }
 
     let frames = Frames { pivots: &pivots, bone_rest: &bone_rest, parent_origin: &parent_origin, parent_frame: &parent_frame };

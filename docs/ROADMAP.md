@@ -1,15 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: Fase 10 h), máscaras por vértice: la op `mask`
-(valor, degradado y caída) guarda hasta 4 máscaras con nombre por esquina de
-cara, que siguen a las caras por todas las ops; las leen `select` `mask`,
-translate/rotate/scale/smooth `mask`, el `assign` del esqueleto (suave), el
-`.glb` (`_NOMBRE`) y `render_views weights`.
+**2026-11-24.** Última tarea: tests de motores ejecutados por primera vez
+(gltf-validator, three.js y Godot 4.7.2): la malla con skin del `.glb` va
+ahora en la raíz (el validador avisaba) y se corrigieron los propios tests
+(caja en Godot fuera del árbol, reposo sin restricciones, vidrio fino, formas clave).
 
-**Siguiente:** el grafo de nodos (Fase 8), que ya tiene atributos que leer, o
-ejecutar los tests de motores (9.5). Pendiente menor: pintar máscaras con el
-pincel y verlas en la interfaz.
+**Siguiente:** el grafo de nodos (Fase 8), que ya tiene atributos que leer.
+Pendiente menor: pintar máscaras con el pincel y verlas en la interfaz.
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -45,6 +43,9 @@ diario completo que había aquí).
   rápidas y visor, y el sol en el `.glb`; el suelo del trazado, difuso en los
   rebotes y con la luz rebotada de los objetos; filtro guiado por la sombra
   del sol y entorno sin puntos sueltos.
+- **Fase 9.5, motores:** `tests/motores.rs` importa los ejemplos en
+  gltf-validator, three.js y Godot (`sh crates/modeleasy-io/tests/motores/instalar.sh`
+  y `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`).
 - **Fase 10 a):** caché de mallas por prefijo de ops (en memoria, para todo el
   proceso) e `import` de escenas que evalúa solo lo que necesita su objeto.
 - **Fase 10 b):** sombreado por cara (ángulo y grupos de suavizado) con la op
@@ -72,12 +73,6 @@ diario completo que había aquí).
 **Fase 8, ecosistema**
 - [ ] Grafo de nodos
 - [ ] Plugins
-
-**9.5 Render y exportación**
-- [ ] Tests opcionales que importan de verdad (Godot sin interfaz, three.js
-  `GLTFLoader` en Node, `gltf-validator`): escritos en `tests/motores.rs`,
-  falta ejecutarlos (`sh crates/modeleasy-io/tests/motores/instalar.sh` y
-  `MODELEASY_ENGINES=~/.cache/modeleasy-engines cargo test -p modeleasy-io --test motores`)
 
 **Fase 10, reestructuración contra las limitaciones**
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
@@ -186,7 +181,8 @@ diario completo que había aquí).
   claves de posición y giro del propio objeto siguen siendo las de la escena.
 - Los avisos de `target` se basan en el comportamiento documentado de cada
   importador (Godot 4, glTFast/Unity, Interchange/Unreal 5, GLTFLoader); no
-  importan el archivo en el motor.
+  importan el archivo en el motor (los tests opcionales de `motores.rs` sí
+  pasan los ejemplos por Godot y three.js, no por Unity ni Unreal).
 - Los mapas de un material siguen las UV de las caras sin `repeat`. Los que
   llevan su propia transformación (`map_transforms`) se hornean en la
   cuadrícula del material: exacto si las UV caben en [0, 1] o si la relación

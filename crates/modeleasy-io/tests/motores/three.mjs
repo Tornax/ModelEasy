@@ -65,11 +65,15 @@ function bbox(root) {
 
 function describe(gltf) {
     const d = { cameras: 0, lights: 0, collisions: [], morphs: [], skins: 0, materials: {} };
+    // Una malla de varios materiales llega como un grupo (el nodo) con una
+    // malla por primitiva: se cuentan los nodos con skin.
+    const skinned = new Set();
+    const nodeOf = (o) => (gltf.parser.associations.get(o)?.nodes !== undefined ? o : o.parent);
     gltf.scene.traverse((o) => {
         if (o.isCamera) d.cameras++;
         if (o.isLight && !o.isAmbientLight) d.lights++;
         if (o.userData?.collision !== undefined) d.collisions.push(o.userData.collision);
-        if (o.isSkinnedMesh) d.skins++;
+        if (o.isSkinnedMesh) skinned.add(nodeOf(o));
         if (o.isMesh) {
             for (const name of Object.keys(o.morphTargetDictionary ?? {})) {
                 if (!d.morphs.includes(name)) d.morphs.push(name);
@@ -87,6 +91,7 @@ function describe(gltf) {
             }
         }
     });
+    d.skins = skinned.size;
     d.animations = gltf.animations.map((a) => ({ name: a.name, duration: a.duration, tracks: a.tracks.length }));
     return d;
 }

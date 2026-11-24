@@ -688,7 +688,8 @@ Por MCP: `skeleton` y `bone` en `add_object`/`update_object`, `set_animation`
 para las pistas y `render_views` con `animation`, `times` (segundos) y `bones`
 para ver las poses, todas con el mismo encuadre. En la CLI, `render --anim
 andar --at 0,0.25 --bones` y `-o andar.gif --anim andar --fps 15`. El `.glb` lleva
-los huesos como nodos (bajo el del objeto, con la malla en `<objeto>_malla`;
+los huesos como nodos (bajo el del objeto, y la malla en `<objeto>_malla`, en
+la raíz, porque glTF ignora los padres de una malla con skin;
 cada nodo en la cabeza de su hueso y girado para que su +Y apunte a la punta,
 como los exporta Blender, que así los dibuja donde están),
 `JOINTS_0`/`WEIGHTS_0`, el skin y las animaciones (las curvas suaves y los giros en

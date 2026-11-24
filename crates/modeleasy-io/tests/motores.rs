@@ -150,15 +150,29 @@ fn run(mut cmd: Command, input: &str) -> String {
     stdout
 }
 
-/// Caja de las mallas visibles de la escena (en pose si hay animación).
-fn scene_box(e: &Export, anim: Option<&str>, t: f64) -> Option<(DVec3, DVec3)> {
-    let posed = modeleasy_geom::anim::pose_scene(&e.doc, &e.scene, anim.and_then(|a| e.doc.animation(a)), t);
+/// Caja de las mallas visibles de `doc` en la pose de `anim` en `t`.
+fn posed_box(doc: &Document, scene: &EvaluatedScene, anim: Option<&str>, t: f64) -> Option<(DVec3, DVec3)> {
+    let posed = modeleasy_geom::anim::pose_scene(doc, scene, anim.and_then(|a| doc.animation(a)), t);
     posed
         .objects
         .iter()
         .filter(|o| o.visible)
         .filter_map(|o| modeleasy_geom::report::world_bbox(&posed, &o.name))
         .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+}
+
+fn scene_box(e: &Export, anim: &str, t: f64) -> Option<(DVec3, DVec3)> {
+    posed_box(&e.doc, &e.scene, Some(anim), t)
+}
+
+/// Caja en reposo como la guarda el `.glb`: sin las restricciones, que en
+/// ModelEasy actúan también sin animación (las poses animadas sí las llevan).
+fn rest_box(e: &Export) -> Option<(DVec3, DVec3)> {
+    let mut doc = e.doc.clone();
+    for sk in doc.objects.iter_mut().filter_map(|o| o.skeleton.as_mut()) {
+        sk.constraints.clear();
+    }
+    posed_box(&doc, &e.scene, None, 0.0)
 }
 
 fn vec3(v: &Value) -> DVec3 {
@@ -230,12 +244,12 @@ fn threejs_loads_and_plays_like_the_preview() {
         let warnings = r["warnings"].as_array().unwrap();
         assert!(warnings.is_empty(), "{what}: avisos de GLTFLoader {warnings:?}");
 
-        assert_box(&r["rest"], scene_box(e, None, 0.0), &format!("{what} en reposo"));
+        assert_box(&r["rest"], rest_box(e), &format!("{what} en reposo"));
         for p in r["poses"].as_array().unwrap() {
             let (anim, t) = (p["anim"].as_str().unwrap(), p["t"].as_f64().unwrap());
             assert!(p["missing"].is_null(), "{what}: three no encuentra la animación {anim}");
             let name = e.doc.animations.iter().find(|a| exported_animation(e, &a.name) == anim).unwrap().name.clone();
-            assert_box(&p["box"], scene_box(e, Some(&name), t), &format!("{what} {anim} t={t}"));
+            assert_box(&p["box"], scene_box(e, &name, t), &format!("{what} {anim} t={t}"));
         }
 
         let names: Vec<&str> = r["animations"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
@@ -265,7 +279,9 @@ fn threejs_loads_and_plays_like_the_preview() {
             assert_eq!(seen["type"], "MeshPhysicalMaterial", "{what} {}", m.name);
             assert!((seen["transmission"].as_f64().unwrap() - m.transmission as f64).abs() < 1e-6, "{what} {}: {seen}", m.name);
             assert!((seen["ior"].as_f64().unwrap() - m.ior as f64).abs() < 1e-6, "{what} {}: {seen}", m.name);
-            assert!(seen["thickness"].as_f64().unwrap() > 0.0, "{what} {}: {seen}", m.name);
+            // thickness 0 pide vidrio de pared fina (sin volumen).
+            let thick = seen["thickness"].as_f64().unwrap() > 0.0;
+            assert_eq!(thick, m.thickness != Some(0.0), "{what} {}: {seen}", m.name);
         }
     }
 }
@@ -338,11 +354,12 @@ fn godot_imports_what_was_exported() {
         assert!(bones as usize >= joints.min(1), "{what}: {bones} huesos para {joints} articulaciones");
         assert_eq!(r["cameras"].as_u64().unwrap() as usize, e.count_nodes(|n| n.get("camera").is_some()), "{what}: cámaras");
 
-        // La caja de lo que no tiene skin, en reposo (los LOD de Godot son suyos).
-        if skins == 0 && e.options.lods != LodExport::Nodes {
+        // La caja en reposo de lo que no tiene skin (los LOD de Godot son
+        // suyos y su caja de una malla con formas clave las abarca todas).
+        if skins == 0 && e.options.lods != LodExport::Nodes && e.morph_names().is_empty() {
             let b = &r["box"];
             let seen = if b.is_null() { Value::Null } else { json!({"lo": [b[0], b[1], b[2]], "hi": [b[3], b[4], b[5]]}) };
-            assert_box(&seen, scene_box(e, None, 0.0), &format!("{what} en Godot"));
+            assert_box(&seen, rest_box(e), &format!("{what} en Godot"));
         }
     }
 }

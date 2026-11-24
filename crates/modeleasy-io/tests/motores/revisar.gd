@@ -16,21 +16,23 @@ func describe(f: String) -> Dictionary:
 	var packed = load("res://" + f)
 	if not packed is PackedScene:
 		return {"error": "no se carga como escena"}
+	# Sin añadirla al árbol (en _initialize aún no tiene ventana): las
+	# transformaciones globales se acumulan al recorrerla.
 	var root: Node = packed.instantiate()
-	get_root().add_child(root)
 	var d := {"meshes": 0, "skinned": 0, "bones": [], "animations": {}, "bodies": 0,
 		"shapes": [], "cameras": 0, "lights": 0, "box": null, "materials": {}}
-	walk(root, d)
+	walk(root, d, Transform3D.IDENTITY)
 	if d.box != null:
 		d.box = _box(d.box)
 	root.free()
 	return d
 
-func walk(n: Node, d: Dictionary) -> void:
+func walk(n: Node, d: Dictionary, parent: Transform3D) -> void:
+	var xf: Transform3D = parent * n.transform if n is Node3D else parent
 	if n is MeshInstance3D and n.mesh != null:
 		d.meshes += 1
 		if n.skin == null:
-			var box: AABB = n.global_transform * n.get_aabb()
+			var box: AABB = xf * n.get_aabb()
 			d.box = box if d.box == null else d.box.merge(box)
 		else:
 			d.skinned += 1
@@ -55,7 +57,7 @@ func walk(n: Node, d: Dictionary) -> void:
 	elif n is Light3D:
 		d.lights += 1
 	for c in n.get_children():
-		walk(c, d)
+		walk(c, d, xf)
 
 func _box(b: AABB) -> Array:
 	return [b.position.x, b.position.y, b.position.z, b.end.x, b.end.y, b.end.z]
