@@ -1,15 +1,13 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-23.** Última tarea: Fase 10 g), primera parte de los arreglos
-sueltos: escala del mapa de normales, fuerza de la oclusión y UV propias por
-mapa; tangentes en los morph targets y JOINTS_1 en el `.glb`; giro de
-`twist_segments` seguido en el tiempo; vidrio anidado en el trazado; `.gif` y
-`.apng` por MCP (`render_views save`).
+**2026-11-24.** Última tarea: Fase 10 g), sombras del visor en cascadas: tres
+capas de 2048 px, dos ajustadas a tramos de lo que ve la cámara (rehechas al
+moverla, en pasos fijos para que no tiemblen) y la escena entera para lo
+demás; PCSS con vueltas más cerradas para piezas finas.
 
-**Siguiente:** el resto de los arreglos sueltos (sombras del visor en
-cascadas, empaquetado de `unwrap`, búsqueda de `convex`). Siguen sin ejecutar
-los tests de motores (9.5).
+**Siguiente:** lo que queda de los arreglos sueltos (empaquetado de `unwrap`,
+búsqueda de `convex`). Siguen sin ejecutar los tests de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -61,7 +59,8 @@ diario completo que había aquí).
 - **Fase 10 g) (parte):** `normal_scale`, `occlusion_strength` y
   `map_transforms` (también al importar glTF), tangentes en los morph targets,
   hasta 8 huesos por vértice (JOINTS_1), `twist_segments` de más de media
-  vuelta, volúmenes de vidrio anidados y `render_views save` (.gif/.apng).
+  vuelta, volúmenes de vidrio anidados, `render_views save` (.gif/.apng) y
+  sombras del visor en cascadas ajustadas a la cámara.
 
 ## Pendiente
 
@@ -79,8 +78,8 @@ diario completo que había aquí).
 - [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
   por vértice (deformar con caída, grafo de nodos) y `assign` como op que
   marca caras, en vez de selecciones en el esqueleto).
-- [ ] Arreglos sueltos: sombras del visor en cascadas ajustadas a la cámara;
-  mejor empaquetado en `unwrap` y más búsqueda en `convex`.
+- [ ] Arreglos sueltos: mejor empaquetado en `unwrap` y más búsqueda en
+  `convex`.
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
   skinning lineal en glTF, gizmos bajo escala no uniforme (cizalla), `Ni` en
   `.obj`. Caros aunque posibles: cáusticas (otro algoritmo de trazado) y un
@@ -197,8 +196,10 @@ diario completo que había aquí).
   dominante del entorno (lo que pasa de una décima del pico y de cuatro veces
   la media a menos de 30° de él; el resto del cielo solo da SSAO, que no ve lo
   que queda fuera de la pantalla), las hace lo opaco y lo recortado (no lo
-  transparente ni el vidrio) y el mapa de 2048 px abarca toda la escena, así
-  que en escenas muy grandes los detalles pequeños pierden su sombra. Sin
+  transparente ni el vidrio). En las vistas rápidas, el mapa de 2048 px
+  abarca toda la escena, así que en escenas muy grandes los detalles pequeños
+  pierden su sombra; el visor usa dos capas más ajustadas a lo que ve la
+  cámara (cerca y a media distancia) y solo lo lejano la pierde. Sin
   entorno no hay sombras ni oclusión (la luz neutra de siempre). En el `.glb`
   solo va esa luz (el resto del cielo no tiene estándar en glTF).
 - Vidrio (`transmission`): el trazado no hace cáusticas; las sombras del

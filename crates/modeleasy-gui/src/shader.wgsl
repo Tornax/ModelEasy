@@ -9,8 +9,16 @@ struct Globals {
     view_proj: mat4x4<f32>,
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
-    // Del mundo al mapa de sombras (profundidad 0 en lo más cercano a la luz).
-    light_view_proj: mat4x4<f32>,
+    // Del mundo a cada capa del mapa de sombras (profundidad 0 en lo más
+    // cercano a la luz): dos ajustadas a tramos de lo que ve la cámara y la
+    // última, la escena entera.
+    cascades: array<mat4x4<f32>, 3>,
+    // Metros por píxel de cada capa (xyz).
+    cascade_texel: vec4<f32>,
+    // Metros de profundidad que abarca cada capa (xyz).
+    cascade_range: vec4<f32>,
+    // Profundidad en la vista hasta la que vale cada una de las dos primeras (xy).
+    cascade_split: vec4<f32>,
     eye: vec4<f32>,
     // xz = centro de la rejilla, z = radio en el que se desvanece, w = 1 si es ortográfica.
     grid: vec4<f32>,
@@ -20,8 +28,7 @@ struct Globals {
     mode: vec4<f32>,
     // Luz dominante del entorno: rgb = color (con la intensidad), w = 1 si la hay.
     sun_color: vec4<f32>,
-    // x = 1 si hay sombras, y = metros por píxel del mapa, z = tangente del
-    // radio de la luz, w = metros de profundidad que abarca el mapa.
+    // x = 1 si hay sombras, z = tangente del radio de la luz.
     shadow: vec4<f32>,
     // Suelo que recoge sombras: centro (x, z), radio y altura.
     ground: vec4<f32>,
@@ -54,7 +61,7 @@ struct EnvParams {
 @group(1) @binding(3) var env_sampler: sampler;
 
 // Mapa de sombras de la luz dominante y oclusión ambiente de la vista (por píxel).
-@group(2) @binding(0) var shadow_map: texture_depth_2d;
+@group(2) @binding(0) var shadow_map: texture_depth_2d_array;
 @group(2) @binding(1) var shadow_cmp: sampler_comparison;
 @group(2) @binding(2) var ao_map: texture_2d<f32>;
 
@@ -174,7 +181,8 @@ fn noise_angle(p: vec2<f32>) -> f32 {
 }
 
 // Cuánto se ve la luz dominante desde `world` (0 a 1): PCSS sobre el mapa de
-// sombras (búsqueda de bloqueadores y filtro del ancho de la penumbra).
+// sombras (búsqueda de bloqueadores y filtro del ancho de la penumbra), en la
+// capa más detallada que cubre el punto.
 fn shadow_visibility(world: vec3<f32>, n: vec3<f32>, pixel: vec2<f32>) -> f32 {
     if (g.shadow.x < 0.5) {
         return 1.0;
@@ -184,12 +192,31 @@ fn shadow_visibility(world: vec3<f32>, n: vec3<f32>, pixel: vec2<f32>) -> f32 {
     if (nl <= 0.0) {
         return 0.0;
     }
-    let texel = g.shadow.y;
-    let range = g.shadow.w;
-    let clip = g.light_view_proj * vec4<f32>(world + n * texel * 1.5, 1.0);
-    let uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
-    if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0) {
-        return 1.0;
+    let depth = -(g.view * vec4<f32>(world, 1.0)).z;
+    var layer = 2;
+    if (depth < g.cascade_split.x) {
+        layer = 0;
+    } else if (depth < g.cascade_split.y) {
+        layer = 1;
+    }
+    var texel = 1.0;
+    var range = 1.0;
+    var clip = vec4<f32>(0.0);
+    var uv = vec2<f32>(0.0);
+    // Si el punto se sale de su capa (con el margen del filtro), la siguiente.
+    loop {
+        texel = g.cascade_texel[layer];
+        range = g.cascade_range[layer];
+        clip = g.cascades[layer] * vec4<f32>(world + n * texel * 1.5, 1.0);
+        uv = vec2<f32>(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+        let margin = select(48.0 / SHADOW_SIZE, 0.0, layer == 2);
+        if (all(uv >= vec2<f32>(margin)) && all(uv <= vec2<f32>(1.0 - margin))) {
+            break;
+        }
+        if (layer == 2) {
+            return 1.0;
+        }
+        layer += 1;
     }
     // Lo que queda más lejos que todo lo que hace sombra, en el fondo del mapa.
     let z = min(clip.z, 1.0);
@@ -201,15 +228,29 @@ fn shadow_visibility(world: vec3<f32>, n: vec3<f32>, pixel: vec2<f32>) -> f32 {
     let search_bias = texel * (1.0 + slope * (1.0 + search)) / range;
     var sum = 0.0;
     var count = 0.0;
-    for (var k = 0; k < 16; k++) {
-        let px = vec2<i32>(floor(uv * SHADOW_SIZE + rot * poisson[k] * search));
-        if (px.x < 0 || px.y < 0 || px.x >= i32(SHADOW_SIZE) || px.y >= i32(SHADOW_SIZE)) {
-            continue;
+    // Con un radio grande, vueltas más cerradas (cada una a la quinta parte):
+    // las piezas finas cerca del punto (las patas de una mesa) caen entre las
+    // muestras de la primera. La penumbra sale de la más cerrada que encuentra
+    // algo (junto al contacto, la sombra es nítida).
+    let rounds = 1 + i32(search > 8.0) + i32(search > 40.0);
+    for (var r = 0; r < rounds; r++) {
+        let reach = max(search * pow(0.2, f32(r)), 1.5);
+        var round_sum = 0.0;
+        var round_count = 0.0;
+        for (var k = 0; k < 16; k++) {
+            let px = vec2<i32>(floor(uv * SHADOW_SIZE + rot * poisson[k] * reach));
+            if (px.x < 0 || px.y < 0 || px.x >= i32(SHADOW_SIZE) || px.y >= i32(SHADOW_SIZE)) {
+                continue;
+            }
+            let d = textureLoad(shadow_map, px, layer, 0);
+            if (d < z - search_bias) {
+                round_sum += d;
+                round_count += 1.0;
+            }
         }
-        let d = textureLoad(shadow_map, px, 0);
-        if (d < z - search_bias) {
-            sum += d;
-            count += 1.0;
+        if (round_count > 0.5) {
+            sum = round_sum;
+            count = round_count;
         }
     }
     if (count < 0.5) {
@@ -220,9 +261,19 @@ fn shadow_visibility(world: vec3<f32>, n: vec3<f32>, pixel: vec2<f32>) -> f32 {
     var lit = 0.0;
     for (var k = 0; k < 16; k++) {
         let o = rot * poisson[k] * (radius / SHADOW_SIZE);
-        lit += textureSampleCompareLevel(shadow_map, shadow_cmp, uv + o, z - bias);
+        lit += textureSampleCompareLevel(shadow_map, shadow_cmp, uv + o, layer, z - bias);
     }
-    return lit / 16.0;
+    if (radius <= 4.0) {
+        return lit / 16.0;
+    }
+    // Penumbra ancha: el doble de muestras (el disco girado 45° y algo más
+    // cerrado), para que las sombras de las piezas finas no salgan moteadas.
+    let turn = mat2x2<f32>(0.6364, 0.6364, -0.6364, 0.6364);
+    for (var k = 0; k < 16; k++) {
+        let o = rot * (turn * poisson[k]) * (radius / SHADOW_SIZE);
+        lit += textureSampleCompareLevel(shadow_map, shadow_cmp, uv + o, layer, z - bias);
+    }
+    return lit / 32.0;
 }
 
 // Oclusión ambiente del píxel (1 = nada la tapa).
@@ -424,9 +475,10 @@ struct ShadowOut {
 };
 
 @vertex
-fn vs_shadow(v: MeshIn) -> ShadowOut {
+fn vs_shadow(v: MeshIn, @builtin(instance_index) layer: u32) -> ShadowOut {
     var out: ShadowOut;
-    out.clip = g.light_view_proj * vec4<f32>(v.pos, 1.0);
+    // Cada capa se dibuja con su número de instancia.
+    out.clip = g.cascades[layer] * vec4<f32>(v.pos, 1.0);
     out.tex_uv = v.tex_uv;
     out.layer = v.layer;
     out.alpha = vec3<f32>(v.alpha, v.color.a);
