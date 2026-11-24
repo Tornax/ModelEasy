@@ -1,13 +1,14 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: Fase 10 g), sombras del visor en cascadas: tres
-capas de 2048 px, dos ajustadas a tramos de lo que ve la cámara (rehechas al
-moverla, en pasos fijos para que no tiemblen) y la escena entera para lo
-demás; PCSS con vueltas más cerradas para piezas finas.
+**2026-11-24.** Última tarea: Fase 10 g), fin de los arreglos sueltos:
+`unwrap` prueba rejillas partidas de antemano en trozos iguales (cilindro del
+60 al 69 %) y `convex` corta hasta el doble de piezas y junta las que menos
+aire añaden (silla con 6: de 123 a 102 % del volumen).
 
-**Siguiente:** lo que queda de los arreglos sueltos (empaquetado de `unwrap`,
-búsqueda de `convex`). Siguen sin ejecutar los tests de motores (9.5).
+**Siguiente:** los atributos por vértice de la Fase 10 (pesos o máscaras y
+`assign` como op) o el grafo de nodos (Fase 8). Siguen sin ejecutar los tests
+de motores (9.5).
 
 El historial de cada sesión está en `git log` (el primer commit conserva el
 diario completo que había aquí).
@@ -56,11 +57,12 @@ diario completo que había aquí).
 - **Fase 10 f):** ediciones a mano sobre la superficie (no por índice): op y
   formas clave esculpidas, pesos pintados y jaula de `bake` retocada, con
   pincel en la interfaz y por MCP (`brush`), y vista de pesos.
-- **Fase 10 g) (parte):** `normal_scale`, `occlusion_strength` y
+- **Fase 10 g), arreglos sueltos:** `normal_scale`, `occlusion_strength` y
   `map_transforms` (también al importar glTF), tangentes en los morph targets,
   hasta 8 huesos por vértice (JOINTS_1), `twist_segments` de más de media
-  vuelta, volúmenes de vidrio anidados, `render_views save` (.gif/.apng) y
-  sombras del visor en cascadas ajustadas a la cámara.
+  vuelta, volúmenes de vidrio anidados, `render_views save` (.gif/.apng),
+  sombras del visor en cascadas ajustadas a la cámara, rejillas partidas de
+  antemano en `unwrap` y `convex` que corta de más y junta.
 
 ## Pendiente
 
@@ -78,8 +80,6 @@ diario completo que había aquí).
 - [ ] Más atributos en la malla cuando haya quien los use: pesos o máscaras
   por vértice (deformar con caída, grafo de nodos) y `assign` como op que
   marca caras, en vez de selecciones en el esqueleto).
-- [ ] Arreglos sueltos: mejor empaquetado en `unwrap` y más búsqueda en
-  `convex`.
 - Sin arreglo (formato o matemáticas): 256 colores del GIF, una sola luz y
   skinning lineal en glTF, gizmos bajo escala no uniforme (cizalla), `Ni` en
   `.obj`. Caros aunque posibles: cáusticas (otro algoritmo de trazado) y un
@@ -159,11 +159,13 @@ diario completo que había aquí).
   (no con una jaula objeto, que se hace con ops). El primer horneado
   de cada versión tarda (≈0.5 s por objeto a 1024 px); la caché en disco
   guarda solo los 8 más recientes.
-- La descomposición `convex` es voraz: corta solo por planos (los de las
-  aristas cóncavas y los perpendiculares a los ejes del objeto, a los
-  principales y a las caras grandes) y mira como mucho tres cortes adelante,
-  así que formas curvas muy cóncavas pueden necesitar más `max_hulls` que una
-  descomposición óptima (taza de pared fina con 16: 125 % del volumen).
+- La descomposición `convex` corta solo por planos (los de las aristas
+  cóncavas y los perpendiculares a los ejes del objeto, a los principales y a
+  las caras grandes), de forma voraz y mirando como mucho tres cortes
+  adelante, hasta el doble de `max_hulls`; después junta los trozos que menos
+  aire añaden. Formas curvas muy cóncavas pueden necesitar más `max_hulls`
+  que una descomposición óptima (taza de pared fina con 8: 143 % del volumen;
+  con 16 para en 12 piezas y 125 %, porque cada una ya cabe en `concavity`).
 - `simplify`: en una costura o un borde, el vértice solo va a lo largo de la
   arista; donde se juntan tres o más islas UV no se mueve, así que una malla
   con muchas islas pequeñas no baja tanto (esfera desplegada de 3968
@@ -174,7 +176,9 @@ diario completo que había aquí).
 - `unwrap` despliega las rejillas de cuadriláteros en rectángulos con el ancho
   medio de cada columna y fila (deformación media hasta 1.15 por isla); lo
   demás se reparte por ángulo de normales y se aplana con LSCM, en islas curvas
-  que empaquetan peor (cilindro 58 %, esfera 67 %, toro 81 %, cubo 72 %).
+  que empaquetan peor (cilindro 69 %, esfera 78 %, toro 87 %, cubo 75 %). Los
+  trozos de una rejilla miden al menos su alto (un cuadrado no se parte), y
+  los márgenes pesan en mallas de muchas islas pequeñas (480 islas: 52 %).
 - Los gizmos de girar y escalar bajo un padre con escala no uniforme son
   aproximados (la rotación no se puede representar exacta).
 - `.obj` y `.stl` van en coordenadas del mundo (sin pivote) salvo con `export`

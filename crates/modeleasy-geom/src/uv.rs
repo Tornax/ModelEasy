@@ -536,6 +536,9 @@ mod tests {
         unwrap(&mut m, &mask, 60.0, 0.01).unwrap();
         let st = uv_stats(&m).unwrap();
         assert!(st.islands <= 4 && (st.stretch - 1.0).abs() < 1e-6, "{st:?}");
+        // El lateral partido en dos mitades, cada una junto a una tapa (~69 %;
+        // entero y voraz, ~60 %).
+        assert!(st.coverage > 0.66, "{st:?}");
         let side: Vec<&crate::mesh::Face> = m.faces.iter().filter(|f| f.verts.len() == 4).collect();
         assert!(side.len() == 24 && side.iter().all(|f| is_upright_rect(&f.uv)));
 

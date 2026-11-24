@@ -13,9 +13,12 @@
 //! las aristas con el plano, `hull::hull_volume`). Si ningún corte quita
 //! bastante aire de una vez (un anillo), se mira hasta tres cortes adelante.
 //! Solo el corte elegido lo hace Manifold, así que cada mitad sigue siendo un
-//! sólido cerrado.
+//! sólido cerrado. Se corta hasta el doble de `max_hulls` y, desde cada paso
+//! con más trozos de los pedidos, se juntan los que menos volumen añaden
+//! (`merge`): gana el resultado con menos volumen.
 
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -216,13 +219,15 @@ struct Part {
     volume: f64,
     /// Ya no mejora al cortarlo.
     done: bool,
+    /// La pieza suelta de la malla de la que sale (solo se juntan trozos de la misma).
+    origin: usize,
 }
 
 impl Part {
-    fn of_solid(m: Manifold) -> Part {
+    fn of_solid(m: Manifold, origin: usize) -> Part {
         let points = vertices(&m);
         let hull = hull_volume(&points);
-        Part { volume: m.volume(), solid: Some(m), points, hull, done: false }
+        Part { volume: m.volume(), solid: Some(m), points, hull, done: false, origin }
     }
 
     fn air(&self) -> f64 {
@@ -239,13 +244,13 @@ fn decompose(mesh: &Mesh, max_hulls: usize, concavity: f64, volume: Option<f64>)
     let all = vec![true; mesh.faces.len()];
     let pieces = crate::ops::connected_regions(mesh, &all, &mesh.edge_faces());
     let mut parts: Vec<Part> = Vec::new();
-    for piece in &pieces {
+    for (origin, piece) in pieces.iter().enumerate() {
         let solid = crate::boolean::is_closed(mesh, piece)
             .then(|| crate::boolean::to_manifold(mesh, piece).ok())
             .flatten()
             .filter(|m| !m.is_empty() && m.volume() > 0.0);
         match solid {
-            Some(m) => parts.push(Part::of_solid(m)),
+            Some(m) => parts.push(Part::of_solid(m, origin)),
             None => {
                 let mut points: Vec<DVec3> = piece
                     .iter()
@@ -253,12 +258,33 @@ fn decompose(mesh: &Mesh, max_hulls: usize, concavity: f64, volume: Option<f64>)
                     .collect();
                 points.dedup();
                 let hull = hull_volume(&points);
-                parts.push(Part { solid: None, points, hull, volume: hull, done: true });
+                parts.push(Part { solid: None, points, hull, volume: hull, done: true, origin });
             }
         }
     }
     let reference = volume.unwrap_or_else(|| parts.iter().map(|p| p.hull).sum());
-    while parts.len() < max_hulls {
+    // Se corta hasta el doble de envolventes y, desde cada paso que pasa de
+    // `max_hulls`, se juntan los trozos que menos aire añaden: el orden voraz
+    // de los cortes no siempre gasta bien las piezas (una silla con 6 no
+    // quedaba en asiento, respaldo y patas). Gana lo que deje menos volumen,
+    // cortar sin más incluido.
+    let limit = if max_hulls <= 1 { max_hulls } else { 2 * max_hulls };
+    let mut best: Option<(f64, Vec<Vec<DVec3>>)> = None;
+    let mut consider = |parts: &[Part]| {
+        let mut copy: Vec<Part> = parts
+            .iter()
+            .map(|p| Part { solid: None, points: p.points.clone(), done: true, ..*p })
+            .collect();
+        merge(&mut copy, max_hulls);
+        let total: f64 = copy.iter().map(|p| p.hull).sum();
+        if best.as_ref().is_none_or(|b| total < b.0 * (1.0 - 1e-9)) {
+            best = Some((total, copy.into_iter().map(|p| p.points).collect()));
+        }
+    };
+    while parts.len() < limit {
+        if parts.len() >= max_hulls {
+            consider(&parts);
+        }
         let Some((i, air)) =
             parts.iter().enumerate().map(|(i, p)| (i, p.air())).max_by(|a, b| a.1.total_cmp(&b.1))
         else {
@@ -267,15 +293,64 @@ fn decompose(mesh: &Mesh, max_hulls: usize, concavity: f64, volume: Option<f64>)
         if air <= concavity * reference {
             break;
         }
-        match split_part(&parts[i], max_hulls - parts.len() + 1) {
+        let origin = parts[i].origin;
+        match split_part(&parts[i], limit - parts.len() + 1) {
             Some((a, b)) => {
-                parts[i] = Part::of_solid(a);
-                parts.push(Part::of_solid(b));
+                parts[i] = Part::of_solid(a, origin);
+                parts.push(Part::of_solid(b, origin));
             }
             None => parts[i].done = true,
         }
     }
-    parts.into_iter().map(|p| p.points).filter(|p| p.len() >= 4).collect()
+    consider(&parts);
+    let points = best.map(|b| b.1).unwrap_or_default();
+    points.into_iter().filter(|p| p.len() >= 4).collect()
+}
+
+/// Junta trozos de la misma pieza, el par cuya envolvente común añade menos
+/// volumen cada vez, hasta que queden `max` (o no haya pares).
+fn merge(parts: &mut Vec<Part>, max: usize) {
+    if parts.len() <= max {
+        return;
+    }
+    let union = |a: &Part, b: &Part| -> (f64, Vec<DVec3>) {
+        let points: Vec<DVec3> = a.points.iter().chain(&b.points).copied().collect();
+        (hull_volume(&points), points)
+    };
+    // Lo que añade juntar cada par (i < j).
+    let mut cost: HashMap<(usize, usize), f64> = HashMap::new();
+    for i in 0..parts.len() {
+        for j in i + 1..parts.len() {
+            if parts[i].origin == parts[j].origin {
+                cost.insert((i, j), union(&parts[i], &parts[j]).0 - parts[i].hull - parts[j].hull);
+            }
+        }
+    }
+    while parts.len() > max {
+        let Some((&(i, j), _)) = cost.iter().min_by(|a, b| a.1.total_cmp(b.1).then(a.0.cmp(b.0))) else {
+            return;
+        };
+        let (hull, points) = union(&parts[i], &parts[j]);
+        let b = parts.swap_remove(j);
+        let a = &mut parts[i];
+        *a = Part { solid: None, points, hull, volume: a.volume + b.volume, done: true, origin: a.origin };
+        // Los índices: j desaparece y el último pasa a j.
+        let last = parts.len();
+        cost.retain(|&(x, y), _| x != i && y != i && x != j && y != j);
+        cost = cost
+            .into_iter()
+            .map(|((x, y), c)| {
+                let (x, y) = (if x == last { j } else { x }, if y == last { j } else { y });
+                ((x.min(y), x.max(y)), c)
+            })
+            .collect();
+        for k in 0..parts.len() {
+            if k != i && parts[k].origin == parts[i].origin {
+                let c = union(&parts[i], &parts[k]).0 - parts[i].hull - parts[k].hull;
+                cost.insert((i.min(k), i.max(k)), c);
+            }
+        }
+    }
 }
 
 /// Direcciones de corte de una pieza: los ejes del objeto, los ejes
@@ -722,6 +797,47 @@ mod tests {
         assert!(collision_shapes(&cup, &Collision::default()).coverage.unwrap() > 3.5);
         let c = convex_parts(&cup, 16).coverage.unwrap();
         assert!(c < 1.4, "{c}");
+    }
+
+    /// Una silla de tablas: asiento, respaldo y cuatro patas.
+    const CHAIR: &str = r#"[{"op": "cube", "size": [0.44, 0.04, 0.44], "center": [0, 0.45, 0]},
+        {"op": "cube", "size": [0.04, 0.45, 0.04], "center": [0.2, 0.225, 0.2]},
+        {"op": "cube", "size": [0.04, 0.45, 0.04], "center": [-0.2, 0.225, 0.2]},
+        {"op": "cube", "size": [0.04, 0.45, 0.04], "center": [0.2, 0.225, -0.2]},
+        {"op": "cube", "size": [0.04, 0.45, 0.04], "center": [-0.2, 0.225, -0.2]},
+        {"op": "cube", "size": [0.44, 0.4, 0.04], "center": [0, 0.67, -0.2]},
+        {"op": "boolean", "operation": "union"}]"#;
+
+    #[test]
+    fn convex_decomposition_merges_back_what_greedy_cut_badly() {
+        // Con 6 piezas, cortando sin más salía 1.23 de volumen; cortando
+        // hasta 12 y juntando, asiento, respaldo y patas.
+        let s = convex_parts(&mesh(CHAIR), 6);
+        let c = s.coverage.unwrap();
+        assert!(s.parts.len() == 6 && c < 1.06, "{} {c}", s.parts.len());
+    }
+
+    /// Aire y tiempo de la descomposición en varias formas (`--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn convex_quality() {
+        let cup = r#"[{"op": "lathe", "points": [[0,0],[0.5,0],[0.5,1],[0.45,1],[0.45,0.1],[0,0.1]], "segments": 24}]"#;
+        let chair = CHAIR;
+        let cases = [
+            ("toro", r#"[{"op": "torus", "radius": 1, "tube": 0.25}]"#.to_string(), [4, 8, 16]),
+            ("taza", cup.to_string(), [8, 16, 32]),
+            ("silla", chair.to_string(), [4, 6, 8]),
+            ("arco", r#"[{"op": "torus", "radius": 1, "tube": 0.2, "rotation": [90, 0, 0]}, {"op": "cube", "size": [3, 1.5, 1], "center": [0, -0.75, 0], "tag": "c"}, {"op": "boolean", "operation": "difference", "select": "c"}]"#.to_string(), [3, 6, 12]),
+            ("anillo", r#"[{"op": "torus", "radius": 1, "tube": 0.2}, {"op": "cube", "size": [3, 1.5, 1], "center": [0, -0.75, 0], "tag": "c"}, {"op": "boolean", "operation": "difference", "select": "c"}]"#.to_string(), [3, 6, 12]),
+        ];
+        for (name, ops, hulls) in cases {
+            let m = mesh(&ops);
+            for h in hulls {
+                let t = std::time::Instant::now();
+                let s = convex_parts(&m, h);
+                println!("{name} {h}: {} piezas, {:.3} — {:?}", s.parts.len(), s.coverage.unwrap(), t.elapsed());
+            }
+        }
     }
 
     #[test]

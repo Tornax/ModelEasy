@@ -12,6 +12,9 @@
 //! 3. Las islas se empaquetan en [0, 1] sobre un mapa de bits (`pack`):
 //!    cada una se rasteriza con su forma real en cuatro giros y va al primer
 //!    hueco libre, así que las pequeñas rellenan los huecos de las grandes.
+//!    Las islas en rejilla se pueden partir por columnas: al vuelo, por donde
+//!    llenan el hueco, o de antemano en dos o tres trozos iguales; también se
+//!    prueba por estantes y, casi a la par, gana lo que tenga menos trozos.
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
@@ -1396,6 +1399,12 @@ struct Piece {
     to: usize,
 }
 
+impl Piece {
+    fn same(&self, other: &Piece) -> bool {
+        (self.chart, self.from, self.to) == (other.chart, other.from, other.to)
+    }
+}
+
 /// Dónde va cada trozo: giro, celda y tamaño de su mapa sin girar.
 struct Placement {
     piece: Piece,
@@ -1540,21 +1549,46 @@ impl Packing<'_> {
         bm
     }
 
-    /// Intenta colocar todas las islas a la escala `s` (UV por metro), en el
-    /// orden dado, partiendo como mucho `budget` veces las islas en rejilla:
-    /// cada una pone en el hueco más bajo el trozo más largo que quepa allí
-    /// (`split`) y sigue con el resto.
-    fn attempt(&self, order: &[usize], s: f64, budget: usize) -> Option<Vec<Placement>> {
+    /// Los trozos de la isla `c` partida por sus columnas en `parts` de largo
+    /// parecido, cada uno al menos de su alto (entera si no se puede).
+    fn presplit(&self, c: usize, parts: usize) -> Vec<Piece> {
+        let cuts = &self.cuts[c];
+        let whole = self.whole(c);
+        if parts <= 1 || cuts.len() < 3 {
+            return vec![whole];
+        }
+        let (a, b, min) = (cuts[0], cuts[cuts.len() - 1], self.heights[c]);
+        let mut out = Vec::new();
+        let mut from = 0;
+        for i in 1..parts {
+            let target = a + (b - a) * i as f64 / parts as f64;
+            let Some(j) = (from + 1..cuts.len() - 1)
+                .min_by(|&x, &y| (cuts[x] - target).abs().total_cmp(&(cuts[y] - target).abs()))
+            else {
+                return vec![whole];
+            };
+            if cuts[j] - cuts[from] < min || b - cuts[j] < min {
+                return vec![whole];
+            }
+            out.push(Piece { chart: c, from, to: j });
+            from = j;
+        }
+        out.push(Piece { chart: c, from, to: cuts.len() - 1 });
+        out
+    }
+
+    /// Intenta colocar todos los trozos `start` a la escala `s` (UV por
+    /// metro), en ese orden, partiendo como mucho `budget` veces más las islas
+    /// en rejilla: cada una pone en el hueco más bajo el trozo más largo que
+    /// quepa allí (`split`) y sigue con el resto.
+    fn attempt(&self, start: &[Piece], s: f64, budget: usize) -> Option<Vec<Placement>> {
         let res = self.res;
         let mut grid = Bitmap::new(res, res);
         let mut free = vec![res; res];
         let k = s * res as f64;
         let mut out = Vec::new();
         let mut splits = 0;
-        let mut queue: std::collections::VecDeque<Piece> = order
-            .iter()
-            .map(|&c| Piece { chart: c, from: 0, to: self.cuts[c].len().saturating_sub(1) })
-            .collect();
+        let mut queue: std::collections::VecDeque<Piece> = start.iter().copied().collect();
         while let Some(p) = queue.pop_front() {
             let cuts = &self.cuts[p.chart];
             // Un rectángulo solo tiene dos giros distintos.
@@ -1813,9 +1847,29 @@ fn pack(mut charts: Vec<Chart>, margin: f64) -> Result<(Vec<Chart>, f64), String
         by(&|i| sizes[i].x + sizes[i].y),
     ];
     let top = (room / area.sqrt()).min(room / longest);
+    // Además de enteras, las islas en rejilla largas partidas de antemano en
+    // dos o tres trozos iguales: el reparto voraz (el trozo más largo que
+    // cabe) deja a veces una franja entera donde dos medias encajan junto a
+    // otras islas (el lateral de un cilindro junto a sus tapas).
+    let parts_of = |k: usize, c: usize| -> usize {
+        if !charts[c].grid || sizes[c].y <= 0.0 {
+            return 1;
+        }
+        k.min((sizes[c].x / sizes[c].y).floor() as usize).max(1)
+    };
+    let mut starts: Vec<Vec<Piece>> = Vec::new();
+    for k in 1..=3 {
+        // Partidas, solo con los dos primeros órdenes (por caja y por lado).
+        for order in orders.iter().take(if k == 1 { orders.len() } else { 2 }) {
+            let start: Vec<Piece> = order.iter().flat_map(|&c| packing.presplit(c, parts_of(k, c))).collect();
+            if !starts.iter().any(|s| s.iter().zip(&start).all(|(a, b)| a.same(b)) && s.len() == start.len()) {
+                starts.push(start);
+            }
+        }
+    }
     let mut best: Option<(f64, Vec<Placement>)> = None;
-    for order in &orders {
-        let attempt = |s: f64| packing.attempt(order, s, budget);
+    for start in &starts {
+        let attempt = |s: f64| packing.attempt(start, s, budget);
         let (mut lo, mut hi) = match &best {
             // Solo interesa si mejora la escala ya conseguida.
             Some((s, _)) => {
@@ -1863,9 +1917,13 @@ fn pack(mut charts: Vec<Chart>, margin: f64) -> Result<(Vec<Chart>, f64), String
     let m = 2.0 * pad as f64 / res as f64;
     let tall = by(&|i| sizes[i].y + sizes[i].x * 1e-9);
     let shelf = |s: f64| packing.shelves(&sizes, &tall, s, m);
+    // Desde un poco por debajo del mapa de bits: casi a la par, gana lo que
+    // tenga menos trozos (menos costuras).
     let mut shelved: Option<(f64, Vec<Shelved>)> = None;
-    let (mut lo, mut hi) = (best.as_ref().map_or(0.0, |b| b.0), top);
-    if shelf(lo * 1.002).is_some() {
+    let bitmap = best.as_ref().map_or((0.0, usize::MAX), |b| (b.0, b.1.len()));
+    let (mut lo, mut hi) = (bitmap.0 * 0.99, top);
+    if let Some(p) = shelf(lo) {
+        shelved = Some((lo, p));
         while hi - lo > hi * 0.002 {
             let mid = (lo + hi) * 0.5;
             match shelf(mid) {
@@ -1877,7 +1935,8 @@ fn pack(mut charts: Vec<Chart>, margin: f64) -> Result<(Vec<Chart>, f64), String
             }
         }
     }
-    let piece_of = |Piece { chart, from, to }: Piece| -> Chart {
+    shelved = shelved.filter(|(s, p)| *s > bitmap.0 || (*s >= bitmap.0 * 0.99 && p.len() < bitmap.1));
+    let piece_of =|Piece { chart, from, to }: Piece| -> Chart {
         let cuts = &packing.cuts[chart];
         if cuts.is_empty() || (from == 0 && to + 1 == cuts.len()) {
             let c = &charts[chart];
