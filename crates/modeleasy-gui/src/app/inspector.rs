@@ -661,7 +661,7 @@ impl ModelEasyApp {
                     );
                     if !from_file.is_empty() {
                         ui.weak(format!(
-                            "{} huesos vienen del import: se rehacen con la op (sus cambios a mano se pierden)",
+                            "{} huesos vienen del import: se rehacen con la op (se conservan roll, giro repartido y límites)",
                             from_file.len()
                         ));
                     }
@@ -851,7 +851,7 @@ impl ModelEasyApp {
                             w::integer(ui, ed, "chain", &mut n, 1);
                             ik.chain = n.max(1) as usize;
                         });
-                        row(ui, "Objetivo", "target: hueso de control a cuya cabeza llega la punta (hijo de la raíz, fuera de la cadena)", |ui| {
+                        row(ui, "Objetivo", "target: hueso de control a cuya cabeza llega la punta (fuera de la cadena; sigue a sus padres)", |ui| {
                             let mut target = Some(ik.target.clone());
                             w::choose(ui, ed, kid.with("target"), &mut target, &names, None);
                             ik.target = target.unwrap_or_default();
@@ -859,6 +859,17 @@ impl ModelEasyApp {
                         row(ui, "Pole", "pole: hueso hacia el que se dobla (rodilla, codo); sin él, hacia donde ya se dobla", |ui| {
                             w::choose(ui, ed, kid.with("pole"), &mut ik.pole, &names, Some("ninguno"));
                         });
+                        row(
+                            ui,
+                            "Doblez",
+                            "bend: hacia dónde va la articulación (en la malla, en reposo) si la cadena está recta; \
+                             sin él, hacia el pole en reposo o hacia delante (+Z). Un codo: [0, 0, -1]",
+                            |ui| {
+                                w::optional(ui, ed, &mut ik.bend, [0.0, 0.0, -1.0], |ui, ed, v| {
+                                    w::numbers(ui, ed, "bend", v, 0.05);
+                                });
+                            },
+                        );
                     }
                     Constraint::LookAt(la) => {
                         row(ui, "Hueso", "target: hueso del esqueleto al que mira", |ui| {
@@ -911,7 +922,8 @@ impl ModelEasyApp {
                         row(
                             ui,
                             "Espacio",
-                            "space: local copia lo que gira desde su reposo; world, su orientación final (con la de sus padres)",
+                            "space: local copia lo que gira desde su reposo respecto a su padre; world, lo que gira desde su reposo \
+                             con sus padres (en la malla), gire lo que gire el padre de este",
                             |ui| {
                                 w::choose_enum(
                                     ui,

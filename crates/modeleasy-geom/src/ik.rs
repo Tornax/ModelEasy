@@ -51,7 +51,10 @@ pub fn solve_chain(sk: &Skeleton, ik: &IkChain, poses: &mut [BonePose], weight: 
     let start = joints(&globals);
     let goal = head(&globals, target);
     let pole = ik.pole.as_deref().and_then(|p| sk.bone_index(p)).map(|p| head(&globals, p));
-    let Some((turn, solved)) = place(&start, goal, pole) else {
+    // Hacia dónde dobla si está recta: el lado de reposo, girado con la raíz.
+    let root_turn = globals[chain[0]].to_scale_rotation_translation().1;
+    let hinge = rest_hinge(sk, ik, &chain).map(|h| root_turn * h);
+    let Some((turn, solved)) = place(&start, goal, pole, hinge) else {
         return;
     };
     // Cada hueso, de la raíz a la punta, hacia su nueva dirección.
@@ -82,6 +85,25 @@ pub fn solve_chain(sk: &Skeleton, ik: &IkChain, poses: &mut [BonePose], weight: 
             poses[b].rotation = limit(&sk.bones[b], before[k].slerp(poses[b].rotation, weight).normalize());
         }
     }
+}
+
+/// Hacia dónde se dobla la cadena en reposo (en la malla, perpendicular a
+/// la recta raíz → punta): `bend`, el lado al que ya se dobla o el del
+/// `pole`. None si no hay nada que lo diga (recta y sin pole).
+fn rest_hinge(sk: &Skeleton, ik: &IkChain, chain: &[usize]) -> Option<DVec3> {
+    let end = &sk.bones[*chain.last()?];
+    let mut p: Vec<DVec3> = chain.iter().map(|&i| DVec3::from(sk.bones[i].head)).collect();
+    p.push(DVec3::from(end.tail));
+    let total: f64 = p.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+    let u = (p[p.len() - 1] - p[0]).try_normalize()?;
+    if let Some(b) = ik.bend {
+        return across(DVec3::from(b), u, 1.0);
+    }
+    if let Some(side) = bent_side(&p, u, total) {
+        return Some(side);
+    }
+    let pole = sk.bone(ik.pole.as_deref()?)?;
+    across(DVec3::from(pole.head) - p[0], u, total)
 }
 
 /// Gira el hueso `bone` con `delta` (en los ejes de la malla, sobre su
@@ -167,8 +189,8 @@ fn across(v: DVec3, u: DVec3, scale: f64) -> Option<DVec3> {
 }
 
 /// Hacia dónde se dobla la cadena `p` (perpendicular a `u`): la articulación
-/// más separada de la recta raíz → `u`; recta, hacia delante (+Z) o arriba.
-fn bend_side(p: &[DVec3], u: DVec3, scale: f64) -> DVec3 {
+/// más separada de la recta raíz → `u`. None si está recta.
+fn bent_side(p: &[DVec3], u: DVec3, scale: f64) -> Option<DVec3> {
     let root = p[0];
     let far = p[1..p.len() - 1]
         .iter()
@@ -176,15 +198,23 @@ fn bend_side(p: &[DVec3], u: DVec3, scale: f64) -> DVec3 {
         .map(|d| d - u * d.dot(u))
         .max_by(|a, b| a.length().total_cmp(&b.length()));
     far.and_then(|d| across(d, u, scale))
+}
+
+/// Hacia dónde se dobla la cadena `p` (perpendicular a `u`): hacia donde ya
+/// lo está; recta, hacia `hinge` y, sin él, hacia delante (+Z) o arriba.
+fn bend_side(p: &[DVec3], u: DVec3, scale: f64, hinge: Option<DVec3>) -> DVec3 {
+    bent_side(p, u, scale)
+        .or_else(|| hinge.and_then(|h| across(h, u, 1.0)))
         .or_else(|| across(DVec3::Z, u, 1.0))
         .unwrap_or_else(|| across(DVec3::Y, u, 1.0).unwrap_or(DVec3::X))
 }
 
 /// Nuevas posiciones de las articulaciones `p` (cabezas y la punta final)
 /// para que la punta llegue a `goal`, y el giro de toda la cadena sobre su
-/// raíz que las lleva al plano en que se resuelve. None si no hay nada que
-/// hacer (objetivo en la raíz, cadena sin longitud).
-pub fn place(p: &[DVec3], goal: DVec3, pole: Option<DVec3>) -> Option<(DQuat, Vec<DVec3>)> {
+/// raíz que las lleva al plano en que se resuelve. `hinge` es hacia dónde se
+/// dobla si está recta. None si no hay nada que hacer (objetivo en la raíz,
+/// cadena sin longitud).
+pub fn place(p: &[DVec3], goal: DVec3, pole: Option<DVec3>, hinge: Option<DVec3>) -> Option<(DQuat, Vec<DVec3>)> {
     let n = p.len() - 1;
     let lengths: Vec<f64> = p.windows(2).map(|w| (w[1] - w[0]).length()).collect();
     let total: f64 = lengths.iter().sum();
@@ -196,13 +226,13 @@ pub fn place(p: &[DVec3], goal: DVec3, pole: Option<DVec3>) -> Option<(DQuat, Ve
     let u = reach.normalize();
     // 1. El plano de la cadena hacia el objetivo y el pole.
     let u_old = (p[n] - root).try_normalize().unwrap_or_else(|| (p[1] - root).normalize());
-    let v_old = bend_side(p, u_old, total);
+    let v_old = bend_side(p, u_old, total, hinge);
     let v = if n == 1 {
         across(v_old, u, 1.0)
     } else {
         pole.and_then(|q| across(q - root, u, total)).or_else(|| across(v_old, u, 1.0))
     }
-    .unwrap_or_else(|| bend_side(&[root, root + u], u, total));
+    .unwrap_or_else(|| bend_side(&[root, root + u], u, total, None));
     let basis = |u: DVec3, v: DVec3| DMat3::from_cols(u, v, u.cross(v));
     let turn = DQuat::from_mat3(&(basis(u, v) * basis(u_old, v_old).transpose())).normalize();
     let mut q: Vec<DVec3> = p.iter().map(|&x| root + turn * (x - root)).collect();
@@ -264,7 +294,7 @@ fn fabrik(q: &mut [DVec3], lengths: &[f64], goal: DVec3, total: f64) {
 mod tests {
     use super::*;
     use crate::anim::{bone_globals, bone_poses};
-    use modeleasy_core::Animation;
+    use modeleasy_core::{Animation, Constraint};
 
     /// Pierna: muslo y espinilla algo doblados hacia delante, pie, un control
     /// colgado de la cadera y un pole delante de la rodilla.
@@ -438,6 +468,96 @@ mod tests {
         let goal = DVec3::new(0.0, 0.6, 0.1);
         let (limited, unlimited) = ((tip(&sk, &a) - goal).length(), (tip(&free, &a) - goal).length());
         assert!(unlimited < 1e-6 && limited > 0.05 && limited < 0.6, "{limited} {unlimited}");
+    }
+
+    /// Brazo izquierdo recto a lo largo de +X colgado del pecho, mano y un
+    /// control colgado del pecho; `extra` va en la cadena IK.
+    fn straight_arm(extra: &str) -> Skeleton {
+        let sk: Skeleton = serde_json::from_str(&format!(
+            r#"{{"bones": [
+                {{"name": "cadera", "head": [0, 1, 0], "tail": [0, 1.2, 0]}},
+                {{"name": "pecho", "parent": "cadera", "head": [0, 1.2, 0], "tail": [0, 1.5, 0]}},
+                {{"name": "brazo", "parent": "pecho", "head": [0.2, 1.4, 0], "tail": [0.5, 1.4, 0]}},
+                {{"name": "antebrazo", "parent": "brazo", "head": [0.5, 1.4, 0], "tail": [0.8, 1.4, 0]}},
+                {{"name": "mano", "parent": "antebrazo", "head": [0.8, 1.4, 0], "tail": [0.9, 1.4, 0]}},
+                {{"name": "control", "parent": "pecho", "head": [0.8, 1.4, 0], "tail": [0.8, 1.4, 0.1], "deform": false}},
+                {{"name": "codo", "parent": "pecho", "head": [0.5, 1.4, -0.4], "tail": [0.5, 1.4, -0.3], "deform": false}}],
+                "constraints": [{{"type": "ik", "bone": "antebrazo", "target": "control"{extra}}}]}}"#
+        ))
+        .unwrap();
+        assert!(sk.validate().is_ok(), "{:?}", sk.validate());
+        sk
+    }
+
+    #[test]
+    fn targets_follow_their_parents() {
+        // El control cuelga del pecho y es el pecho el que gira (y la cadera
+        // se mueve): la mano llega a donde lo deja el pecho.
+        let sk = straight_arm("");
+        let a = anim(
+            r#"{"object": "o", "bone": "cadera", "position": [[0, [0, -0.2, 0.1]]], "rotation": [[0, [10, 0, 0]]]},
+               {"object": "o", "bone": "pecho", "rotation": [[0, [0, 30, 20]]]},
+               {"object": "o", "bone": "control", "position": [[0, [-0.2, -0.1, 0.1]]]}"#,
+        );
+        let g = bone_globals(&sk, Some(&a), "o", 0.0);
+        let goal = point(&g, &sk, "control", false);
+        assert!((point(&g, &sk, "antebrazo", true) - goal).length() < 1e-9);
+        // La posición de las claves va en los ejes del padre (girados con él).
+        let still = bone_globals(&sk, None, "o", 0.0);
+        let chest = g[1].to_scale_rotation_translation().1;
+        let moved = goal - g[1].transform_point3(still[1].inverse().transform_point3(DVec3::new(0.8, 1.4, 0.0)));
+        assert!((moved - chest * DVec3::new(-0.2, -0.1, 0.1)).length() < 1e-9, "{moved}");
+    }
+
+    /// Cuánto gira el brazo sobre su propio eje en la pose (grados).
+    fn arm_twist(sk: &Skeleton, a: &Animation) -> f64 {
+        let poses = bone_poses(sk, Some(a), "o", 0.0);
+        let g = crate::anim::pose_globals(sk, &poses);
+        let dir = (point(&g, sk, "brazo", true) - point(&g, sk, "brazo", false)).normalize();
+        // Sin giro sobre el eje, el arco más corto desde el reposo basta.
+        let q = g[2].to_scale_rotation_translation().1;
+        let swing = DQuat::from_rotation_arc(DVec3::X, dir);
+        (swing.inverse() * q).angle_between(DQuat::IDENTITY).to_degrees()
+    }
+
+    #[test]
+    fn straight_chains_bend_toward_the_rest_pole_or_bend() {
+        // La mano se acerca al hombro: el codo tiene que doblarse.
+        let a = anim(r#"{"object": "o", "bone": "control", "position": [[0, [-0.3, 0, 0.2]]]}"#);
+        let elbow = |sk: &Skeleton| {
+            let g = bone_globals(sk, Some(&a), "o", 0.0);
+            assert!((point(&g, sk, "antebrazo", true) - point(&g, sk, "control", false)).length() < 1e-9);
+            point(&g, sk, "antebrazo", false)
+        };
+        // Sin nada que lo diga, la articulación va hacia delante (+Z).
+        assert!(elbow(&straight_arm("")).z > 0.1);
+        // Con el pole detrás en reposo, hacia atrás y sin retorcer el brazo.
+        let pole = straight_arm(r#", "pole": "codo""#);
+        assert!(elbow(&pole).z < -0.05, "{}", elbow(&pole));
+        assert!(arm_twist(&pole, &a) < 1.0, "{}", arm_twist(&pole, &a));
+        // Antes se retorcía media vuelta: el lado por defecto (+Z) mira al pole.
+        let mut old = pole.clone();
+        if let Constraint::Ik(ik) = &mut old.constraints[0] {
+            ik.bend = Some([0.0, 0.0, 1.0]);
+        }
+        assert!(arm_twist(&old, &a) > 170.0, "{}", arm_twist(&old, &a));
+        // bend sin pole: el codo va hacia abajo (en z, a medio camino del objetivo).
+        let down = straight_arm(r#", "bend": [0, -1, 0]"#);
+        let e = elbow(&down);
+        assert!(e.y < 1.3 && (e.z - 0.1).abs() < 1e-9, "{e}");
+        // Gira con la raíz de la cadena: con el brazo girado 90° sobre su eje, el codo va hacia +Z.
+        let a = anim(
+            r#"{"object": "o", "bone": "control", "position": [[0, [-0.3, 0, 0]]]},
+               {"object": "o", "bone": "brazo", "rotation": [[0, [-90, 0, 0]]]}"#,
+        );
+        let g = bone_globals(&down, Some(&a), "o", 0.0);
+        let e = point(&g, &down, "antebrazo", false);
+        assert!(e.z > 0.1 && (e.y - 1.4).abs() < 1e-9, "{e}");
+        let mut zero = down.clone();
+        if let Constraint::Ik(ik) = &mut zero.constraints[0] {
+            ik.bend = Some([0.0; 3]);
+        }
+        assert!(zero.validate().unwrap_err().contains("bend"));
     }
 
     #[test]

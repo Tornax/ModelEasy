@@ -199,13 +199,16 @@ set: {campo: valor}}] (cambia ops del objeto), ops: [...] (ediciones al final: t
 formas clave (morph targets del .glb): misma topología, solo mueven vértices. Se animan con shapes en las pistas."),
     ("constraints", "campo constraints del skeleton: pila que se resuelve en orden tras las claves. Todas: {type, \
 bone (el que gira), weight=1 (0-1; se anima con constraints en la pista del objeto: {name: [[t, peso]]}, 0 la apaga), \
-name (=bone; distinto si dos giran el mismo hueso)}. ik: {bone (último de la cadena), target (hueso de control, hijo \
-de la raíz: la punta de bone va a su cabeza), pole (hueso hacia el que se dobla rodilla o codo; sin él, hacia donde ya \
-se dobla), chain=2 (huesos contando bone; 2 exacta, más FABRIK, 1 apunta)}: anima el target (y el pole); en reposo pon \
+name (=bone; distinto si dos giran el mismo hueso)}. ik: {bone (último de la cadena), target (hueso de control fuera \
+de la cadena, de la raíz o de otro hueso cuya pose sigue: la punta de bone va a su cabeza), pole (hueso hacia el que se \
+dobla rodilla o codo; sin él, hacia donde ya se dobla), bend (si la cadena está recta en reposo, hacia dónde va la \
+articulación: codo [0,0,-1]; sin él, hacia el pole en reposo o +Z), chain=2 (huesos contando bone; 2 exacta, más \
+FABRIK, 1 apunta)}: anima el target (y el pole); en reposo pon \
 el target en la punta; el pie suele colgar del target. look_at: {target (hueso) u object (otro objeto, no uno que \
 cuelgue de este), axis (dirección en reposo que apunta; sin ella, la del hueso; cabeza: [0,0,1])}: gira lo justo \
 para apuntar ahí (cabeza, ojos, cañón). copy_rotation: {from (hueso), axes=\"xyz\" \
-(los que copia), space=local (lo que gira from desde su reposo) | world (su orientación final), add=false (suma al \
+(los que copia), space=local (lo que gira from desde su reposo, sobre su padre) | world (lo que gira desde su \
+reposo con sus padres; orientados igual en reposo, quedan igual), add=false (suma al \
 suyo)}. En un hueso, limits: {min: [x,y,z], max} grados en los ejes de sus claves: claves y restricciones no lo giran \
 fuera (la IK llega lo más cerca que le dejan; rodilla: solo X). El .glb lleva los giros horneados."),
     ("sculpt", "{op: sculpt, surface: {points, triangles}, offsets} lo esculpido a mano (pincel de la interfaz o \
@@ -368,11 +371,12 @@ fn parse_skeleton(value: Value) -> Result<modeleasy_core::Skeleton, String> {
 
 fn tracks_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "array", "items": {"type": "object"}, "description": "{object, bone (sin él, el objeto), \
-interpolation=linear (step | smooth: curva que frena en las claves), rotation_mode=euler (quat: \
+interpolation=linear (step | smooth: frena en las claves), rotation_mode=euler (quat: \
 camino más corto, claves directas al .glb), position, rotation (grados), scale: \
 [[t, [x,y,z]], ...], shapes: {forma clave: [[t, peso], ...]}, constraints: {restricción: [[t, peso]]}, clip: animación del archivo de su op import \
 (mueve sus huesos; los que tengan pista propia usan la suya)} t en s, en aumento. Objeto: valores de su transformación. Hueso: se suman al reposo \
-(rotation gira sobre su head, en ejes del objeto; con roll, rotation y scale en los del hueso)."})
+(position en ejes del padre; rotation sobre su head en los del objeto; con roll, rotation y scale en \
+los suyos)."})
 }
 
 fn parse_lod(value: Value) -> Result<Lod, String> {

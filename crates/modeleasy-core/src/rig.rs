@@ -12,7 +12,7 @@
 //! Una animación guarda claves (tiempo en segundos y valor) de la posición,
 //! rotación y escala de objetos y huesos. En un objeto, los valores sustituyen
 //! a su `position`, `rotation` y `scale`; en un hueso, se suman a su reposo
-//! (desplazamiento, giro y escala desde la cabeza).
+//! (desplazamiento en los ejes del padre, giro y escala desde la cabeza).
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -282,12 +282,19 @@ pub struct IkChain {
     /// Último hueso de la cadena (espinilla, antebrazo).
     pub bone: String,
     /// Hueso de control (normalmente `deform: false`, fuera de la cadena) a
-    /// cuya cabeza llega la punta de `bone`; se anima con claves.
+    /// cuya cabeza llega la punta de `bone`; se anima con claves. Puede colgar
+    /// de cualquier hueso de fuera de la cadena (del pecho, para que las manos
+    /// vayan con el torso): cuenta su posición con la de sus padres.
     pub target: String,
     /// Hueso hacia cuya cabeza se dobla la cadena (rodilla, codo). Sin él, se
-    /// dobla hacia donde ya lo está y, si está recta, hacia delante (+Z).
+    /// dobla hacia donde ya lo está.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pole: Option<String>,
+    /// Hacia dónde va la articulación (en la malla, en reposo) cuando la
+    /// cadena está recta: [0, 0, -1] para un codo. Sin él, hacia el `pole` en
+    /// reposo y, sin `pole`, hacia delante (+Z). Gira con la raíz de la cadena.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bend: Option<[f64; 3]>,
     /// Huesos de la cadena contando `bone`.
     #[serde(default = "two", skip_serializing_if = "is_two")]
     pub chain: usize,
@@ -295,7 +302,7 @@ pub struct IkChain {
 
 impl IkChain {
     pub fn new(bone: impl Into<String>, target: impl Into<String>) -> IkChain {
-        IkChain { name: None, weight: 1.0, bone: bone.into(), target: target.into(), pole: None, chain: 2 }
+        IkChain { name: None, weight: 1.0, bone: bone.into(), target: target.into(), pole: None, bend: None, chain: 2 }
     }
 }
 
@@ -306,8 +313,10 @@ pub enum Space {
     /// Lo que gira `from` desde su reposo respecto a su padre (sus claves).
     #[default]
     Local,
-    /// La orientación final de `from` con la de sus padres: `bone` queda
-    /// orientado igual, gire lo que gire su padre.
+    /// Lo que gira `from` desde su reposo con lo que giran sus padres (en la
+    /// malla): `bone` acaba girado eso mismo desde su reposo, gire lo que
+    /// gire su padre. Si los dos huesos estaban orientados igual en reposo,
+    /// quedan orientados igual.
     World,
 }
 
@@ -790,7 +799,7 @@ impl Skeleton {
                     // Un control que cuelga de la cadena se movería al resolverla.
                     if self.is_under(target, chain[0]) {
                         return Err(format!(
-                            "{who}: target '{}' no puede ser de la cadena ni colgar de ella (hazlo hijo de la raíz)",
+                            "{who}: target '{}' no puede ser de la cadena ni colgar de ella (cuélgalo de la raíz o de otro hueso de fuera)",
                             ik.target
                         ));
                     }
@@ -802,6 +811,9 @@ impl Skeleton {
                         if self.is_under(pole_i, chain[0]) {
                             return Err(format!("{who}: pole '{pole}' no puede ser de la cadena ni colgar de ella"));
                         }
+                    }
+                    if ik.bend.is_some_and(|b| !b.iter().all(|x| x.is_finite()) || DVec3::from(b).length() < 1e-9) {
+                        return Err(format!("{who}: bend es una dirección (no nula)"));
                     }
                 }
                 Constraint::CopyRotation(cr) => {

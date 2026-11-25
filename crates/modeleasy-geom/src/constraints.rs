@@ -187,6 +187,15 @@ mod tests {
         );
         let g = bone_globals(&w, Some(&a), "o", 0.0);
         assert!(rotation_of(&g[4]).angle_between(rotation_of(&g[2])) < 1e-6);
+        // Lo que copia es el giro desde el reposo, no los ejes: el ojo derecho
+        // (con roll) gira lo mismo que el foco desde su reposo, en la malla.
+        let w = head(r#"{"type": "copy_rotation", "bone": "ojo.R", "from": "foco", "space": "world"}"#);
+        let a = anim(
+            r#"{"object": "o", "bone": "cabeza", "rotation": [[0, [0, 40, 0]]]},
+               {"object": "o", "bone": "foco", "rotation": [[0, [0, 0, 25]]]}"#,
+        );
+        let g = bone_globals(&w, Some(&a), "o", 0.0);
+        assert!(rotation_of(&g[3]).angle_between(euler_quat([0.0, 0.0, 25.0])) < 1e-6);
     }
 
     #[test]

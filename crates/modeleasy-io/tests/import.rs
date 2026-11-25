@@ -587,6 +587,30 @@ fn library_assets_bring_their_rig_and_animations() {
     modeleasy_geom::import::refresh(&mut doc, None);
     let (_, after, ..) = posed_surface(&doc, "saludar", 0.5);
     assert!(before.distance(after) > 1e-3, "{before} → {after}");
+
+    // Un roll propio en un hueso del archivo se queda y el clip pasa a sus
+    // ejes: se mueve igual (también sin roll, en los del objeto).
+    let roll_of = |doc: &Document| doc.objects[0].skeleton.as_ref().unwrap().bone("b").unwrap().roll;
+    let (area, center, lo, hi) = posed_surface(&doc, "saludar", 0.3);
+    for roll in [Some(-50.0), None] {
+        let before = doc.clone();
+        let sk = doc.objects[0].skeleton.as_mut().unwrap();
+        sk.bones.iter_mut().find(|b| b.name == "b").unwrap().roll = roll;
+        modeleasy_geom::import::adopt(&mut doc, Some(&before));
+        assert_eq!(roll_of(&doc), roll);
+        modeleasy_geom::import::refresh(&mut doc, None);
+        assert_eq!(roll_of(&doc), roll, "al cargar");
+        let (a, c, l, h) = posed_surface(&doc, "saludar", 0.3);
+        assert!((a - area).abs() / area < 1e-6, "{roll:?}: área {area} → {a}");
+        let err = c.distance(center).max(l.distance(lo)).max(h.distance(hi));
+        assert!(err < 1e-6, "{roll:?}: centro {center} → {c}");
+    }
+    // Si la op recoloca los huesos, vuelve el del archivo.
+    let before = doc.clone();
+    let Op::Import { scale, .. } = &mut doc.objects[0].ops[0] else { panic!() };
+    *scale = 2.0;
+    modeleasy_geom::import::adopt(&mut doc, Some(&before));
+    assert_eq!(roll_of(&doc), Some(30.0));
 }
 
 #[test]

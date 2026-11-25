@@ -1,10 +1,11 @@
 # Hoja de ruta
 
 ## Estado actual
-**2026-11-24.** Última tarea: lanzador de escritorio. `scripts/install.sh`
-instala la interfaz y la CLI en `~/.local/bin` con un `.desktop` e icono
-(`assets/`); la interfaz tiene «Abrir…» (Ctrl+O, diálogo del portal con `rfd`)
-y sin argumento reabre la última escena.
+**2026-11-25.** Última tarea: arreglos del rig que encontró Cubeshot. La IK de
+una cadena recta dobla hacia el pole en reposo o hacia `bend` (antes retorcía
+la cadena desde +Z); el `roll` de un hueso importado se conserva (las pistas
+de los clips pasan a sus ejes); docs de `target`, `copy_rotation` world y
+claves de posición de huesos corregidas.
 
 **Siguiente:** Pendiente ya no tiene tareas abiertas: hay que decidir con el
 usuario la próxima fase (p. ej. vista previa de valores en los nodos).
@@ -76,6 +77,8 @@ usuario la próxima fase (p. ej. vista previa de valores en los nodos).
   interfaz (`field_nodes.rs`) sobre `field::Tree`.
 - **Escritorio:** lanzador e icono (`scripts/install.sh`), «Abrir…» y última
   escena en la interfaz.
+- **Rig:** `bend` y pole en reposo para cadenas IK rectas, `roll` propio en
+  huesos importados.
 
 ## Pendiente
 
@@ -123,6 +126,9 @@ usuario la próxima fase (p. ej. vista previa de valores en los nodos).
   forma clave cambia el peso `morphs` de la op y el archivo sigue siendo la fuente.
 - Con pesos de piel, `merge` solo junta polígonos de más de 4 lados donde los
   vértices pesan igual (los que cruzaban una articulación se doblaban).
+- `copy_rotation` `world` copia el giro desde el reposo, no los ejes del
+  hueso: igualar ejes haría que una mano con `roll` (todas las importadas lo
+  llevan) apuntase a donde apunta un control sin él.
 - `bake` con jaula `smooth` inclina los rayos hasta 45° en las aristas duras:
   `examples/horneado.json` va sin jaula a propósito.
 

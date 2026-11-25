@@ -7,14 +7,18 @@
 //!
 //! Los huesos derivados se guardan en el `skeleton` del objeto (se ven y se
 //! nombran como los demás); los que no vienen del archivo, `weights`,
-//! `assign` e `ik` son del usuario y se conservan. Las pistas de los clips no
-//! se guardan (`Animation::resolved`).
+//! `assign` y las restricciones son del usuario y se conservan, igual que el
+//! `roll`, los segmentos de giro y los límites de un hueso del archivo (el
+//! `roll` vuelve al del archivo si la op lo recoloca). Las pistas de los clips
+//! no se guardan (`Animation::resolved`) y van en los ejes de los huesos del
+//! objeto.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use modeleasy_core::{Animation, Document, Op, Skeleton, WeightMode};
+use glam::{DMat3, DMat4};
+use modeleasy_core::{continuous_euler, euler_quat, Animation, Bone, Document, Op, Skeleton, Track, WeightMode};
 
 use super::{file_stamp, load_shaped, placement, Shape, Stamp};
 
@@ -125,10 +129,14 @@ fn sync_skeleton(doc: &mut Document, i: usize, builds: &[Arc<Built>], old: &[Str
                 continue;
             }
             let mut bone = bone.clone();
-            // Los segmentos de giro y los límites los pone el usuario.
+            // Los segmentos de giro, los límites y el roll los pone el usuario
+            // (el roll, mientras la op no mueva el hueso).
             if let Some(prev) = o.skeleton.as_ref().and_then(|s| s.bone(&bone.name)) {
                 bone.twist_segments = prev.twist_segments;
                 bone.limits = prev.limits;
+                if old.is_empty() || (prev.head == bone.head && prev.tail == bone.tail) {
+                    bone.roll = prev.roll;
+                }
             }
             bones.push(bone);
         }
@@ -185,6 +193,11 @@ fn resolve_clips(doc: &mut Document, builds: &HashMap<usize, Vec<Arc<Built>>>) {
                     }
                     let mut tr = tr.clone();
                     tr.object = t.object.clone();
+                    if let (Some(n), Some(sk)) = (bone, sk) {
+                        if let (Some(from), Some(to)) = (b.skeleton.bone(n), sk.bone(n)) {
+                            reframe(&mut tr, from, to);
+                        }
+                    }
                     out.push(tr);
                 }
             }
@@ -193,6 +206,28 @@ fn resolve_clips(doc: &mut Document, builds: &HashMap<usize, Vec<Arc<Built>>>) {
     }
     for (a, out) in doc.animations.iter_mut().zip(all) {
         a.resolved = out;
+    }
+}
+
+/// Pasa las claves de giro y escala de una pista de los ejes del hueso del
+/// archivo (`from`) a los del hueso del objeto (`to`, otro `roll`). El giro es
+/// exacto; una escala distinta en cada eje, aproximada (la de cada eje nuevo).
+fn reframe(track: &mut Track, from: &Bone, to: &Bone) {
+    let (a, b) = (from.key_frame(), to.key_frame());
+    if a.angle_between(b) < 1e-9 {
+        return;
+    }
+    // Lleva los ejes del archivo a los nuevos.
+    let r = b.inverse() * a;
+    let mut prev = [0.0; 3];
+    for key in &mut track.rotation {
+        key.1 = continuous_euler(prev, r * euler_quat(key.1) * r.inverse());
+        prev = key.1;
+    }
+    let m = DMat3::from_quat(r);
+    for key in &mut track.scale {
+        let s = m * DMat3::from_diagonal(key.1.into()) * m.transpose();
+        key.1 = DMat4::from_mat3(s).to_scale_rotation_translation().0.into();
     }
 }
 
